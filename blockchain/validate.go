@@ -140,7 +140,7 @@ func IsAnchorTx(msgTx *wire.MsgTx) bool {
 // is a special transaction created by lnd that freeze some assets in op_return output
 func IsDeAnchorTx(msgTx *wire.MsgTx) bool {
 	// 目前限制deanchor的输出，最多三个输出
-	if len(msgTx.TxOut) > 3 {
+	if msgTx.HasSUTXOOutputs() || len(msgTx.TxOut) > 3 {
 		return false
 	}
 	// 第一个输出可能是正常输出
@@ -264,6 +264,9 @@ func CalcBlockSubsidy(height int32, chainParams *chaincfg.Params) int64 {
 func CheckTransactionSanity(tx *btcutil.Tx) error {
 	// A transaction must have at least one input.
 	msgTx := tx.MsgTx()
+	if msgTx.HasSUTXOOutputs() {
+		return ruleError(ErrBadTxOutValue, wire.ErrUnencodedSUTXOOutput.Error())
+	}
 	if len(msgTx.TxIn) == 0 {
 		return ruleError(ErrNoTxInputs, "transaction has no inputs")
 	}

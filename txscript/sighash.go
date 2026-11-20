@@ -76,6 +76,10 @@ func shallowCopyTx(tx *wire.MsgTx) wire.MsgTx {
 // does not accept a script version, the results are undefined for other script
 // versions.
 func CalcSignatureHash(script []byte, hashType SigHashType, tx *wire.MsgTx, idx int) ([]byte, error) {
+	if tx.HasSUTXOOutputs() {
+		return nil, wire.ErrUnencodedSUTXOOutput
+	}
+
 	const scriptVersion = 0
 	if err := checkScriptParses(scriptVersion, script); err != nil {
 		return nil, err
@@ -196,6 +200,9 @@ func calcSignatureHash(sigScript []byte, hashType SigHashType, tx *wire.MsgTx, i
 // the produced signature to be invalid.
 func calcWitnessSignatureHashRaw(subScript []byte, sigHashes *TxSigHashes,
 	hashType SigHashType, tx *wire.MsgTx, idx int, amt int64, assets wire.TxAssets) ([]byte, error) {
+	if tx.HasSUTXOOutputs() {
+		return nil, wire.ErrUnencodedSUTXOOutput
+	}
 
 	// As a sanity check, ensure the passed input index for the transaction
 	// is valid.
@@ -470,6 +477,9 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 	tx *wire.MsgTx, idx int,
 	prevOutFetcher PrevOutputFetcher,
 	sigHashOpts ...TaprootSigHashOption) ([]byte, error) {
+	if tx.HasSUTXOOutputs() {
+		return nil, wire.ErrUnencodedSUTXOOutput
+	}
 
 	opts := defaultTaprootSighashOptions()
 	for _, sigHashOpt := range sigHashOpts {

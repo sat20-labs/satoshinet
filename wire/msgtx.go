@@ -341,6 +341,7 @@ type TxOut struct {
 	Value    int64
 	Assets   TxAssets // TxOut.Value必须大于等于Assets的GetBindingSatAmout
 	PkScript []byte
+	SUTXO    *SUTXOOutput // nil denotes the historical Value/Assets output type
 }
 
 // SerializeSize returns the number of bytes it would take to serialize the
@@ -403,6 +404,11 @@ func (msg *MsgTx) AddTxOut(to *TxOut) {
 
 // TxHash generates the Hash for the transaction.
 func (msg *MsgTx) TxHash() chainhash.Hash {
+	// DoubleHashRaw ignores encoder errors. Do not turn an unencoded
+	// in-memory draft into the hash of an empty/partial legacy transaction.
+	if msg.HasSUTXOOutputs() {
+		return chainhash.Hash{}
+	}
 	return chainhash.DoubleHashRaw(msg.SerializeNoWitness)
 }
 
@@ -417,6 +423,9 @@ func (msg *MsgTx) TxID() string {
 // within a block. If a transaction has no witness data, then the witness hash,
 // is the same as its txid.
 func (msg *MsgTx) WitnessHash() chainhash.Hash {
+	if msg.HasSUTXOOutputs() {
+		return chainhash.Hash{}
+	}
 	if msg.HasWitness() {
 		return chainhash.DoubleHashRaw(msg.Serialize)
 	}
@@ -505,6 +514,7 @@ func (msg *MsgTx) Copy() *MsgTx {
 			Value:    oldTxOut.Value,
 			Assets:   newTxAssets,
 			PkScript: newScript,
+			SUTXO:    oldTxOut.SUTXO.clone(),
 		}
 		newTx.TxOut = append(newTx.TxOut, &newTxOut)
 	}
@@ -775,6 +785,9 @@ func (msg *MsgTx) BtcEncode(w io.Writer, pver uint32, enc MessageEncoding) error
 func (msg *MsgTx) btcEncode(w io.Writer, pver uint32, enc MessageEncoding,
 	buf []byte) error {
 
+	if msg.HasSUTXOOutputs() {
+		return ErrUnencodedSUTXOOutput
+	}
 	littleEndian.PutUint32(buf[:4], uint32(msg.Version))
 	if _, err := w.Write(buf[:4]); err != nil {
 		return err
@@ -1202,6 +1215,8 @@ func ReadTxOut(r io.Reader, pver uint32, version int32, to *TxOut) error {
 func readTxOutBuf(r io.Reader, pver uint32, version int32, to *TxOut,
 	buf, s []byte) error {
 
+	// This legacy reader cannot produce a native output, even when reused.
+	to.SUTXO = nil
 	// 8 bytes for value
 	_, err := io.ReadFull(r, buf)
 	if err != nil {
@@ -1244,6 +1259,9 @@ func WriteTxOut(w io.Writer, pver uint32, version int32, to *TxOut) error {
 func WriteTxOutBuf(w io.Writer, pver uint32, version int32, to *TxOut,
 	buf []byte) error {
 
+	if to.SUTXO != nil {
+		return ErrUnencodedSUTXOOutput
+	}
 	littleEndian.PutUint64(buf, uint64(to.Value))
 	_, err := w.Write(buf)
 	if err != nil {
