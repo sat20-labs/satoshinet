@@ -341,7 +341,7 @@ type TxOut struct {
 	Value    int64
 	Assets   TxAssets // TxOut.Value必须大于等于Assets的GetBindingSatAmout
 	PkScript []byte
-	SUTXO    *SUTXOOutput // nil denotes the historical Value/Assets output type
+	SAssets  *SOutput // nil denotes the ordinary enUTXO (Value/Assets) output type
 }
 
 // SerializeSize returns the number of bytes it would take to serialize the
@@ -514,7 +514,7 @@ func (msg *MsgTx) Copy() *MsgTx {
 			Value:    oldTxOut.Value,
 			Assets:   newTxAssets,
 			PkScript: newScript,
-			SUTXO:    oldTxOut.SUTXO.clone(),
+			SAssets:  oldTxOut.SAssets.clone(),
 		}
 		newTx.TxOut = append(newTx.TxOut, &newTxOut)
 	}
@@ -1216,7 +1216,7 @@ func readTxOutBuf(r io.Reader, pver uint32, version int32, to *TxOut,
 	buf, s []byte) error {
 
 	// This legacy reader cannot produce a native output, even when reused.
-	to.SUTXO = nil
+	to.SAssets = nil
 	// 8 bytes for value
 	_, err := io.ReadFull(r, buf)
 	if err != nil {
@@ -1259,7 +1259,7 @@ func WriteTxOut(w io.Writer, pver uint32, version int32, to *TxOut) error {
 func WriteTxOutBuf(w io.Writer, pver uint32, version int32, to *TxOut,
 	buf []byte) error {
 
-	if to.SUTXO != nil {
+	if to.SAssets != nil {
 		return ErrUnencodedSUTXOOutput
 	}
 	littleEndian.PutUint64(buf, uint64(to.Value))

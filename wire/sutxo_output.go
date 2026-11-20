@@ -9,7 +9,7 @@ import (
 // output. There is not yet an activated wire encoding for that alternative.
 var ErrUnencodedSUTXOOutput = errors.New("SatoshiNet sUTXO output has no activated wire encoding")
 
-// SUTXOOutput is the native in-memory alternative to the ordinary asset
+// SOutput is the native in-memory alternative to the ordinary asset
 // fields. It lives on the actual TxOut, so its only output number is that
 // TxOut's position, including when the output is sent to another chain.
 //
@@ -18,14 +18,14 @@ var ErrUnencodedSUTXOOutput = errors.New("SatoshiNet sUTXO output has no activat
 // this in-memory type. A TxOut retains its own PkScript field. DeAnchor
 // metadata must not duplicate Disclosure, Commitment or Recovery; its
 // physical script placement is not specified by this in-memory type.
-type SUTXOOutput struct {
+type SOutput struct {
 	SpendChain uint32
 	Commitment [32]byte
 	Disclosure []byte
 	Recovery   []byte
 }
 
-func (s *SUTXOOutput) clone() *SUTXOOutput {
+func (s *SOutput) clone() *SOutput {
 	if s == nil {
 		return nil
 	}
@@ -38,18 +38,18 @@ func (s *SUTXOOutput) clone() *SUTXOOutput {
 // NewSUTXOTxOut constructs one native, as-yet unencoded output. It does not
 // allocate a parallel output or insert a second copy in Value or Assets.
 // A nil sUTXO is not a native output.
-func NewSUTXOTxOut(sutxo *SUTXOOutput, pkScript []byte) *TxOut {
+func NewSUTXOTxOut(sutxo *SOutput, pkScript []byte) *TxOut {
 	if sutxo == nil {
 		return nil
 	}
-	return &TxOut{PkScript: bytes.Clone(pkScript), SUTXO: sutxo.clone()}
+	return &TxOut{PkScript: bytes.Clone(pkScript), SAssets: sutxo.clone()}
 }
 
 // HasSUTXOOutputs lets legacy validation reject an in-memory draft without
 // classifying a departure script as an old STP DeAnchor.
 func (msg *MsgTx) HasSUTXOOutputs() bool {
 	for _, out := range msg.TxOut {
-		if out != nil && out.SUTXO != nil {
+		if out != nil && out.SAssets != nil {
 			return true
 		}
 	}
