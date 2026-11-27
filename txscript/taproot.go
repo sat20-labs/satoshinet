@@ -60,6 +60,9 @@ const (
 func VerifyTaprootKeySpend(witnessProgram []byte, rawSig []byte, tx *wire.MsgTx,
 	inputIndex int, prevOuts PrevOutputFetcher, hashCache *TxSigHashes,
 	sigCache *SigCache) error {
+	if tx.IsNativeXAP() {
+		return wire.ErrNativeXAPWireDisabled
+	}
 
 	// First, we'll need to extract the public key from the witness
 	// program.

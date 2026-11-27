@@ -46,6 +46,7 @@ import (
 	contractframework "github.com/sat20-labs/satoshinet/contract/framework"
 	contractnode "github.com/sat20-labs/satoshinet/contract/node"
 	"github.com/sat20-labs/satoshinet/database"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/indexer/indexer"
 	"github.com/sat20-labs/satoshinet/mempool"
 	"github.com/sat20-labs/satoshinet/mining"
@@ -209,6 +210,9 @@ var rpcHandlersBeforeInit = map[string]commandHandler{
 	"getblockstats":          handleGetBlockStats,
 	"estimatesmartfee":       handleEstimateSmartFee,
 	"getanchortxinfo":        handleGetAnchorTxInfo,
+
+	"getxapcombinedregistration":   handleGetXAPCombinedRegistration,
+	"getxapbtcnativemregistration": handleGetXAPBTCNativeMRegistration,
 }
 
 // list of commands that we recognize, but for which btcd has no support because
@@ -313,6 +317,9 @@ var rpcLimited = map[string]struct{}{
 	"validateaddress":       {},
 	"verifymessage":         {},
 	"version":               {},
+
+	"getxapcombinedregistration":   {},
+	"getxapbtcnativemregistration": {},
 }
 
 // builderScript is a convenience function which is used for hard-coded scripts
@@ -812,12 +819,39 @@ func createTxRawResult(chainParams *chaincfg.Params, mtx *wire.MsgTx,
 		Size:     int32(mtx.SerializeSize()),
 		Vsize:    int32(mempool.GetTxVirtualSize(btcutil.NewTx(mtx))),
 		Weight:   int32(blockchain.GetTransactionWeight(btcutil.NewTx(mtx))),
-		Vin:      createVinList(mtx),
-		Vout:     createVoutList(mtx, chainParams, nil),
 		Version:  uint32(mtx.Version),
 		LockTime: mtx.LockTime,
 	}
-	attachContractTxView(txReply, mtx, chainParams)
+	if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeMAnchorForLegacyIndex(mtx) {
+		// The native input is an external Anchor and the output carries a
+		// typed asset. Leave vin/vout explicitly null instead of presenting
+		// them as an ordinary local prevout and a zero-sat asset-free output.
+		txReply.NativeXAP = "btc-inbound-m"
+	} else if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeFAnchorForLegacyIndex(mtx) {
+		// The complete F frame is witnessless; its actual TxID and
+		// WitnessHash must agree. Do not project its fixed lock or ASCEND.
+		if txReply.Txid != txReply.Hash {
+			return nil, internalRPCError("native BTC inbound F transaction ID mismatch", "Failed to map native XAP transaction")
+		}
+		txReply.NativeXAP = "btc-inbound-f"
+	} else if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeTAnchorForLegacyIndex(mtx) {
+		// Keep the actual frame and both IDs without projecting the external
+		// input and transparent asset output as an ordinary local transfer.
+		if txReply.Txid != txReply.Hash {
+			return nil, internalRPCError("native BTC inbound T transaction ID mismatch", "Failed to map native XAP transaction")
+		}
+		txReply.NativeXAP = "btc-inbound-t"
+	} else if chainParams.Net == wire.RegNet && scommon.IsDevETHNativeTAnchorForLegacyIndex(mtx) {
+		// Keep the literal Ethereum Anchor and both IDs without ordinary vin/vout.
+		if txReply.Txid != txReply.Hash {
+			return nil, internalRPCError("native ETH inbound T transaction ID mismatch", "Failed to map native XAP transaction")
+		}
+		txReply.NativeXAP = "eth-inbound-t"
+	} else {
+		txReply.Vin = createVinList(mtx)
+		txReply.Vout = createVoutList(mtx, chainParams, nil)
+		attachContractTxView(txReply, mtx, chainParams)
+	}
 
 	if blkHeader != nil {
 		// This is not a typo, they are identical in bitcoind as well.
@@ -899,7 +933,10 @@ func handleDecodeRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 		return nil, rpcDecodeHexError(hexStr)
 	}
 	var mtx wire.MsgTx
-	err = mtx.Deserialize(bytes.NewReader(serializedTx))
+	err = mtx.DeserializeBytes(serializedTx)
+	if err == nil && mtx.IsNativeXAP() {
+		err = wire.ErrNativeXAPWireDisabled
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -2099,6 +2136,40 @@ func handleGetBlockHash(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	return hash.String(), nil
 }
 
+// handleGetXAPCombinedRegistration reads only the receipt atomically
+// committed with canonical chain state. It does not look in the txindex.
+func handleGetXAPCombinedRegistration(s *rpcServer, cmd interface{}, _ <-chan struct{}) (interface{}, error) {
+	c := cmd.(*btcjson.GetXAPCombinedRegistrationCmd)
+	h, err := chainhash.NewHashFromStr(c.HostTxID)
+	if err != nil || h.String() != c.HostTxID || *h == (chainhash.Hash{}) {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: "expected a lowercase Bitcoin host txid"}
+	}
+	result, err := s.cfg.Chain.ReadDevXAPCombinedRegistration(*h)
+	if err != nil {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: err.Error()}
+	}
+	return result, nil
+}
+
+// handleGetXAPBTCNativeMRegistration exposes only the read-only development
+// snapshot to the existing authenticated RPC clients. No native admission
+// or production startup policy is changed by registering this handler.
+func handleGetXAPBTCNativeMRegistration(s *rpcServer, cmd interface{}, _ <-chan struct{}) (interface{}, error) {
+	c := cmd.(*btcjson.GetXAPBTCNativeMRegistrationCmd)
+	h, err := chainhash.NewHashFromStr(c.HostTxID)
+	if err != nil || h.String() != c.HostTxID || *h == (chainhash.Hash{}) {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: "expected a lowercase Bitcoin host txid"}
+	}
+	result, err := s.cfg.Chain.ReadDevBTCNativeMRegistration(*h)
+	if err == blockchain.ErrDevBTCNativeMRegistrationDisabled {
+		return nil, btcjson.ErrRPCMethodNotFound
+	}
+	if err != nil {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "development native M canonical registration unavailable"}
+	}
+	return result, nil
+}
+
 // handleGetBlockHeader implements the getblockheader command.
 func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockHeaderCmd)
@@ -2334,7 +2405,17 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	var targetDifficulty string
 	latestHash := &s.cfg.Chain.BestSnapshot().Hash
 	template := state.template
-	if template == nil || state.prevHash == nil ||
+	devXAP := s.cfg.Chain.DevXAPCombinedEnabled()
+	refreshDevXAP := false
+	if devXAP && template != nil && time.Since(state.lastGenerated) >= gbtRegenerateSeconds*time.Second {
+		for _, tx := range template.Block.Transactions {
+			if scommon.IsDevBTCETHCombinedMetadata(tx) {
+				refreshDevXAP = true
+				break
+			}
+		}
+	}
+	if refreshDevXAP || template == nil || state.prevHash == nil ||
 		!state.prevHash.IsEqual(latestHash) ||
 		(state.lastTxUpdate != lastTxUpdate &&
 			time.Now().After(state.lastGenerated.Add(time.Second*
@@ -2343,7 +2424,9 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// Reset the previous best hash the block template was generated
 		// against so any errors below cause the next invocation to try
 		// again.
-		state.prevHash = nil
+		if !devXAP {
+			state.prevHash = nil
+		}
 
 		// Choose a payment address at random if the caller requests a
 		// full coinbase as opposed to only the pertinent details needed
@@ -2358,7 +2441,26 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// block template doesn't include the coinbase, so the caller
 		// will ultimately create their own coinbase which pays to the
 		// appropriate address(es).
+		generated := state.lastGenerated
+		if devXAP {
+			state.Unlock()
+		}
 		blkTemplate, err := generator.NewBlockTemplate(payAddr)
+		if devXAP {
+			state.Lock()
+			current := s.cfg.Chain.BestSnapshot().Hash
+			if !generated.Equal(state.lastGenerated) {
+				if state.template != nil && state.prevHash != nil && *state.prevHash == current &&
+					(useCoinbaseValue || state.template.ValidPayAddress) {
+					return nil // another request already published matching work
+				}
+				return internalRPCError("Template work changed during preparation; retry", "")
+			}
+			state.prevHash = nil
+			if err == nil && (current != *latestHash || blkTemplate.Block.Header.PrevBlock != current) {
+				return internalRPCError("Template parent changed during preparation; retry", "")
+			}
+		}
 		if err != nil {
 			return internalRPCError("Failed to create new block "+
 				"template: "+err.Error(), "")
@@ -2905,7 +3007,7 @@ func handleGetBlockTemplateProposal(s *rpcServer, request *btcjson.TemplateReque
 		}
 	}
 	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(dataBytes)); err != nil {
+	if err := msgBlock.BtcDecodeLegacy(bytes.NewReader(dataBytes), 0, wire.WitnessEncoding); err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
 			Message: "Block decode failed: " + err.Error(),
@@ -3235,7 +3337,7 @@ func handleEstimateSmartFee(s *rpcServer, cmd interface{}, closeChan <-chan stru
 func handleGetAnchorTxInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetAnchorTxInfoCmd)
 	anchorInfo, err := s.cfg.Chain.FetchAnchorTx(c.LockedUtxo)
-	if err != nil {
+	if err != nil || anchorInfo == nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCNoTxInfo,
 			Message: "Lock tx Not found.",
@@ -3558,7 +3660,7 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 
 		// Deserialize the transaction
 		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
+		err = msgTx.DeserializeBytes(txBytes)
 		if err != nil {
 			context := "Failed to deserialize transaction"
 			return nil, internalRPCError(err.Error(), context)
@@ -3605,7 +3707,9 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 	if err != nil {
 		return nil, err
 	}
-	if blockchain.IsAnchorTx(mtx) {
+	devPureXAP := rawTxn.NativeXAP != "" ||
+		(s.cfg.ChainParams.Net == wire.RegNet && scommon.IsDevBTCETHCombinedMetadata(mtx))
+	if blockchain.IsAnchorTx(mtx) && !devPureXAP {
 		ascendInfo, err := anchortx.ParseAnchorScript(mtx.TxIn[0].SignatureScript)
 		if err != nil {
 			rpcsLog.Errorf("handleGetRawTransaction err: %s", err.Error())
@@ -3639,6 +3743,8 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	var pkScript []byte
 	var isCoinbase bool
 	var address string
+	var nativeM bool
+	regtest := s.cfg.ChainParams.Net == wire.RegNet
 	includeMempool := true
 	if c.IncludeMempool != nil {
 		includeMempool = *c.IncludeMempool
@@ -3652,6 +3758,9 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 
 		mtx := tx.MsgTx()
+		if regtest && scommon.IsDevBTCETHCombinedMetadata(mtx) {
+			return nil, nil // R:0 is metadata, never an unspent output
+		}
 		if c.Vout > uint32(len(mtx.TxOut)-1) {
 			return nil, &btcjson.RPCError{
 				Code: btcjson.ErrRPCInvalidTxVout,
@@ -3674,9 +3783,10 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		assets = txOut.Assets
 		pkScript = txOut.PkScript
 		isCoinbase = blockchain.IsCoinBaseTx(mtx)
+		nativeM = regtest && txOut.SAssets != nil
 	} else {
 		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
-		entry, err := s.cfg.Chain.FetchUtxoEntry(out)
+		entry, best, err := s.cfg.Chain.FetchUtxoEntrySnapshot(out)
 		if err != nil {
 			return nil, rpcNoTxInfoError(txHash)
 		}
@@ -3690,13 +3800,18 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			return nil, nil
 		}
 
-		best := s.cfg.Chain.BestSnapshot()
 		bestBlockHash = best.Hash.String()
 		confirmations = 1 + best.Height - entry.BlockHeight()
 		value = entry.Amount()
 		assets = entry.TxAssets()
 		pkScript = entry.PkScript()
 		isCoinbase = entry.IsCoinBase()
+		nativeM = regtest && (entry.IsNativeXAPTransparent() || entry.SAssets() != nil)
+	}
+	if nativeM {
+		// Legacy gettxout must not present a native output as an ordinary
+		// spendable balance or as a missing or spent output (null).
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCUnimplemented, "native XAP output is not available through legacy gettxout")
 	}
 
 	// Disassemble script into single line printable format.
@@ -3872,7 +3987,7 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 
 		// Deserialize the transaction
 		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
+		err = msgTx.DeserializeBytes(txBytes)
 		if err != nil {
 			context := "Failed to deserialize transaction"
 			return nil, internalRPCError(err.Error(), context)
@@ -4267,7 +4382,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		if rtx.tx == nil {
 			// Deserialize the transaction.
 			mtx = new(wire.MsgTx)
-			err := mtx.Deserialize(bytes.NewReader(rtx.txBytes))
+			err := mtx.DeserializeBytes(rtx.txBytes)
 			if err != nil {
 				context := "Failed to deserialize transaction"
 				return nil, internalRPCError(err.Error(),
@@ -4347,7 +4462,10 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 		return nil, rpcDecodeHexError(hexStr)
 	}
 	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+	err = msgTx.DeserializeBytes(serializedTx)
+	if err == nil && msgTx.IsNativeXAP() {
+		err = wire.ErrNativeXAPWireDisabled
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -4547,6 +4665,9 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	}
 
 	block, err := btcutil.NewBlockFromBytes(serializedBlock)
+	if err == nil && block.MsgBlock().HasNativeXAPTransactions() {
+		err = wire.ErrNativeXAPWireDisabled
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -5560,6 +5681,8 @@ func (s *rpcServer) Start() {
 		// Read and respond to the request.
 		s.jsonRPCRead(w, r, isAdmin)
 	})
+
+	s.mountDevBTCNativeFRegistration(rpcServeMux)
 
 	// Websocket endpoint.
 	rpcServeMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {

@@ -5,7 +5,6 @@
 package indexers
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/sat20-labs/satoshinet/blockchain"
@@ -486,7 +485,7 @@ func dbFetchTx(dbTx database.Tx, hash *chainhash.Hash) (*wire.MsgTx, error) {
 
 	// Deserialize the transaction.
 	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(txBytes))
+	err = msgTx.DeserializeBytes(txBytes)
 	if err != nil {
 		return nil, err
 	}

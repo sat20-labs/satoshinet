@@ -21,7 +21,7 @@ import (
 // their documentation for how the flags modify their behavior.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags, xap *devXAPCombinedBlock) (bool, error) {
 	// The height of this block is one more than the referenced previous
 	// block.
 	prevHash := &block.MsgBlock().Header.PrevBlock
@@ -36,6 +36,11 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 
 	blockHeight := prevNode.height + 1
 	block.SetHeight(blockHeight)
+	blockHeader := &block.MsgBlock().Header
+	newNode := newBlockNode(blockHeader, prevNode)
+	if err := b.checkDevXAPPlanBinding(newNode, block, xap); err != nil {
+		return false, err
+	}
 
 	// Ordinary peers cannot replace an approved POS suffix. Reject competing
 	// branches before storing bytes or an index node: legacy headers have no
@@ -57,17 +62,15 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 	// readiness failures retryable and keeps permanently invalid blocks out of
 	// ffldb. Reexecute contracts even after a successful proposal: a hash does
 	// not bind the witness, and retained execution state may have been released.
-	blockHeader := &block.MsgBlock().Header
-	newNode := newBlockNode(blockHeader, prevNode)
 	prevalidated := false
-	if b.contractBlockValidator != nil && prevNode == b.bestChain.Tip() {
+	if xap != nil || (b.contractBlockValidator != nil && prevNode == b.bestChain.Tip()) {
 		if err := b.requireContractParentReadyLocked(block); err != nil {
 			return false, err
 		}
 		b.takePreparedBlock(*block.Hash(), *prevHash)
 		view := NewUtxoViewpoint()
 		view.SetBestHash(prevHash)
-		if err := b.checkConnectBlock(newNode, block, view, nil); err != nil {
+		if err := b.checkConnectBlockForPrepared(newNode, block, view, nil, false, xap); err != nil {
 			b.releaseContractPostState(block.Hash())
 			b.cacheRejectedBlock(*block.Hash(), err)
 			return false, err
@@ -92,9 +95,26 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 	// such as making blocks that never become part of the main chain or
 	// blocks that fail to connect available for further analysis.
 	err = b.db.Update(func(dbTx database.Tx) error {
+		if b.DevBTCETHFullCombinedEnabled() && xap.contains(1) {
+			// Same exact-byte fence as native retries, but R is stock,
+			// witnessless metadata; nothing is deposited on SatoshiNet.
+			if _, err := b.requireDevBTCETHFullScope(dbTx); err != nil {
+				return err
+			}
+			return dbStoreDevBTCNativeMBlock(dbTx, block)
+		}
+		if xap.hasNativeM() {
+			if b.devBTCNativeM.pinsDevBTCNativeRawScope() {
+				return b.dbStoreDevBTCNativeScopedBlock(dbTx, prevNode, block)
+			}
+			return dbStoreDevBTCNativeMBlock(dbTx, block)
+		}
 		return dbStoreBlock(dbTx, block)
 	})
 	if err != nil {
+		if err == errDevBTCNativeMUnavailable {
+			return false, err // a raw-only approval raced preparation; no state was applied
+		}
 		return false, b.posStorageError(block.Height(), err)
 	}
 
@@ -112,7 +132,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 	// Connect the passed block to the chain while respecting proper chain
 	// selection according to the chain with the most proof of work.  This
 	// also handles validation of the transaction scripts.
-	isMainChain, err := b.connectBestChain(newNode, block, flags)
+	isMainChain, err := b.connectBestChain(newNode, block, flags, xap)
 	if err != nil {
 		return false, err
 	}

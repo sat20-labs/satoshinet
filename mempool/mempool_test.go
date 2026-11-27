@@ -17,6 +17,7 @@ import (
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 )
@@ -1886,4 +1887,85 @@ func TestSaveAndLoadMemPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	
+}
+
+// TestXAPRegistrationDoesNotFallThrough checks the real pool entry points
+// with the existing chain harness, not a successful regtest registration.
+func TestXAPRegistrationDoesNotFallThrough(t *testing.T) {
+	locator := make([]byte, 2+chainhash.HashSize)
+	locator[1], locator[2] = byte(scommon.DevXAPBTCChain), 1
+	ascend, err := scommon.EncodePureXAPAscendScript(locator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d3, err := scommon.DescendD3Script(scommon.DescendD3Payload{
+		Kind: scommon.DescendD3XAP, Destination: scommon.DevXAPETHChain,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badD3 := append(append([]byte(nil), d3...), txscript.OP_TRUE)
+	noncanonicalD3 := append([]byte{d3[0], d3[1], txscript.OP_DATA_1, 2}, d3[3:]...)
+	for _, params := range []*chaincfg.Params{&chaincfg.RegressionNetParams, &chaincfg.MainNetParams} {
+		t.Run(params.Name, func(t *testing.T) {
+			h, _, err := newPoolHarness(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc := &testContext{t, h}
+			for _, c := range []struct {
+				name string
+				anchor bool
+				sig, script []byte
+			}{
+				{"combined without provider", true, ascend, d3},
+				{"malformed locator", true, append(append([]byte(nil), ascend...), txscript.OP_TRUE), d3},
+				{"malformed D3 with unreadable locator", true, []byte{txscript.OP_0}, badD3},
+				{"standalone D3 missing parent", false, nil, d3},
+				{"malformed standalone D3 missing parent", false, nil, badD3},
+				{"noncanonical D3 wrapper", false, nil, noncanonicalD3},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					msg := wire.NewMsgTx(wire.TxVersion)
+					prev := wire.OutPoint{Hash: chainhash.Hash{99}}
+					if c.anchor {
+						prev = wire.OutPoint{Index: wire.AnchorTxOutIndex}
+					}
+					in := wire.NewTxIn(&prev, c.sig, nil)
+					if c.anchor {
+						in.Sequence = wire.AnchorTxOutIndex
+					}
+					msg.AddTxIn(in)
+					msg.AddTxOut(wire.NewTxOut(0, nil, c.script))
+					if !c.anchor {
+						// Keep the ordinary candidate above the size floor,
+						// with a missing parent and a separate change output.
+						msg.AddTxOut(wire.NewTxOut(330, nil, h.payScript))
+					}
+					tx := btcutil.NewTx(msg)
+					if _, err := h.txPool.CheckMempoolAcceptance(tx); err == nil {
+						t.Fatal("unauthenticated XAP accepted by check")
+					}
+					if accepted, err := h.txPool.ProcessTransaction(tx, true, false, 0); err == nil || len(accepted) != 0 {
+						t.Fatalf("unauthenticated XAP accepted or orphaned: %v, %v", accepted, err)
+					}
+					testPoolMembership(tc, tx, false, false)
+					if c.name == "combined without provider" {
+						// The named combined path still needs to parse the
+						// canonical frame before performing source checks.
+						if err := blockchain.CheckTransactionSanity(tx); err != nil {
+							t.Fatalf("canonical combined frame failed syntax check: %v", err)
+						}
+					} else if err := blockchain.CheckTransactionSanity(tx); err == nil {
+						t.Fatal("malformed or standalone XAP passed ordinary syntax checks")
+					}
+					_, _, err := blockchain.CheckTransactionInputs(tx, true, 1, blockchain.NewUtxoViewpoint(), params)
+					rule, ok := err.(blockchain.RuleError)
+					if !ok || rule.ErrorCode != blockchain.ErrDevXAPCombinedInvalid {
+						t.Fatalf("expected XAP admission rejection, got %v", err)
+					}
+				})
+			}
+		})
+	}
 }

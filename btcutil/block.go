@@ -39,6 +39,9 @@ type Block struct {
 	blockHeight              int32           // Height in the main block chain
 	transactions             []*Tx           // Transactions
 	txnsGenerated            bool            // ALL wrapped transactions generated
+	rawTxnsCached            bool            // Raw cache attempted for all slots
+	nativeTxLocs             []wire.TxLoc    // Exact raw offsets for mixed native blocks
+	rawPairErr               error           // A supplied pair could not be checked
 }
 
 // MsgBlock returns the underlying wire.MsgBlock for the Block.
@@ -51,6 +54,9 @@ func (b *Block) MsgBlock() *wire.MsgBlock {
 // calling Serialize on the underlying wire.MsgBlock, however it caches the
 // result so subsequent calls are more efficient.
 func (b *Block) Bytes() ([]byte, error) {
+	if b.rawPairErr != nil {
+		return nil, b.rawPairErr
+	}
 	// Return the cached serialized bytes if it has already been generated.
 	if len(b.serializedBlock) != 0 {
 		return b.serializedBlock, nil
@@ -72,6 +78,9 @@ func (b *Block) Bytes() ([]byte, error) {
 // BytesNoWitness returns the serialized bytes for the block with transactions
 // encoded without any witness data.
 func (b *Block) BytesNoWitness() ([]byte, error) {
+	if b.rawPairErr != nil {
+		return nil, b.rawPairErr
+	}
 	// Return the cached serialized bytes if it has already been generated.
 	if len(b.serializedBlockNoWitness) != 0 {
 		return b.serializedBlockNoWitness, nil
@@ -145,7 +154,8 @@ func (b *Block) Transactions() []*Tx {
 	// Return transactions if they have ALL already been generated.  This
 	// flag is necessary because the wrapped transactions are lazily
 	// generated in a sparse fashion.
-	if b.txnsGenerated {
+	haveRaw := len(b.serializedBlock) > 0
+	if b.txnsGenerated && (!haveRaw || b.rawTxnsCached) {
 		return b.transactions
 	}
 
@@ -154,7 +164,17 @@ func (b *Block) Transactions() []*Tx {
 		b.transactions = make([]*Tx, len(b.msgBlock.Transactions))
 	}
 
-	// Offset of each tx.  80 accounts for the block header size.
+	// Mixed blocks use actual consumed offsets, not sizes re-derived from
+	// adjacent decoded legacy transactions. The pure legacy path retains
+	// its size-based cache, advancing across previously wrapped slots too.
+	mixed := haveRaw && b.msgBlock.HasNativeXAPTransactions()
+	var locs []wire.TxLoc
+	if mixed {
+		locs = b.nativeTxLocs
+		if locs == nil {
+			locs, _ = b.TxLoc()
+		}
+	}
 	offset := 80 + wire.VarIntSerializeSize(
 		uint64(len(b.msgBlock.Transactions)),
 	)
@@ -163,28 +183,30 @@ func (b *Block) Transactions() []*Tx {
 	// already been done.
 	for i, tx := range b.transactions {
 		if tx == nil {
-			newTx := NewTx(b.msgBlock.Transactions[i])
-			newTx.SetIndex(i)
-
-			size := b.msgBlock.Transactions[i].SerializeSize()
-
-			// The block may not always have the serializedBlock.
-			if len(b.serializedBlock) > 0 {
-				// This allows for the reuse of the already
-				// serialized tx.
-				newTx.setBytes(
-					b.serializedBlock[offset : offset+size],
-				)
-
-				// Increment offset for this block.
-				offset += size
+			tx = NewTx(b.msgBlock.Transactions[i])
+			tx.SetIndex(i)
+			b.transactions[i] = tx
+		}
+		if !haveRaw {
+			continue
+		}
+		var loc wire.TxLoc
+		if mixed {
+			if len(locs) != len(b.transactions) {
+				continue // never infer an unverified mixed raw slice
 			}
-
-			b.transactions[i] = newTx
+			loc = locs[i]
+		} else {
+			loc = wire.TxLoc{TxStart: offset, TxLen: tx.MsgTx().SerializeSize()}
+			offset += loc.TxLen
+		}
+		if loc.TxStart >= 0 && loc.TxLen > 0 && loc.TxLen <= len(b.serializedBlock)-loc.TxStart {
+			tx.setBytes(b.serializedBlock[loc.TxStart : loc.TxStart+loc.TxLen])
 		}
 	}
 
 	b.txnsGenerated = true
+	b.rawTxnsCached = haveRaw
 	return b.transactions
 }
 
@@ -211,6 +233,9 @@ func (b *Block) TxHash(txNum int) (*chainhash.Hash, error) {
 // It is used to allow fast indexing into transactions within the raw byte
 // stream.
 func (b *Block) TxLoc() ([]wire.TxLoc, error) {
+	if b.nativeTxLocs != nil {
+		return append([]wire.TxLoc(nil), b.nativeTxLocs...), nil
+	}
 	rawMsg, err := b.Bytes()
 	if err != nil {
 		return nil, err
@@ -222,7 +247,10 @@ func (b *Block) TxLoc() ([]wire.TxLoc, error) {
 	if err != nil {
 		return nil, err
 	}
-	return txLocs, err
+	if mblock.HasNativeXAPTransactions() {
+		b.nativeTxLocs = append([]wire.TxLoc(nil), txLocs...)
+	}
+	return txLocs, nil
 }
 
 // Height returns the saved height of the block in the block chain.  This value
@@ -248,12 +276,15 @@ func NewBlock(msgBlock *wire.MsgBlock) *Block {
 // NewBlockFromBytes returns a new instance of a bitcoin block given the
 // serialized bytes.  See Block.
 func NewBlockFromBytes(serializedBlock []byte) (*Block, error) {
-	br := bytes.NewReader(serializedBlock)
-	b, err := NewBlockFromReader(br)
+	var msgBlock wire.MsgBlock
+	locs, err := msgBlock.DeserializeTxLoc(bytes.NewBuffer(serializedBlock))
 	if err != nil {
 		return nil, err
 	}
-	b.serializedBlock = serializedBlock
+	b := &Block{msgBlock: &msgBlock, serializedBlock: serializedBlock, blockHeight: BlockHeightUnknown}
+	if msgBlock.HasNativeXAPTransactions() {
+		b.nativeTxLocs = locs
+	}
 
 	// This initializes []btcutil.Tx to have the serialized raw
 	// transactions cached.  Helps speed up things like generating the
@@ -289,6 +320,38 @@ func NewBlockFromBlockAndBytes(msgBlock *wire.MsgBlock,
 		msgBlock:        msgBlock,
 		serializedBlock: serializedBlock,
 		blockHeight:     BlockHeightUnknown,
+	}
+	projectedNative := msgBlock.HasNativeXAPTransactions()
+	// The default peer decoder already found all slots in its verified
+	// legacy payload. For any other pair, only the block reader can tell
+	// whether a possible marker starts a real slot (coinbase also has 00 FF).
+	if projectedNative || (!msgBlock.MatchesFramedLegacyPayload(serializedBlock) &&
+		(bytes.Contains(serializedBlock, []byte{wire.TxFlagMarker, byte(wire.NativeXAPBaseForm)}) ||
+			bytes.Contains(serializedBlock, []byte{wire.TxFlagMarker, byte(wire.NativeXAPFullForm)}))) {
+		var decoded wire.MsgBlock
+		locs, err := decoded.DeserializeTxLoc(bytes.NewBuffer(serializedBlock))
+		if err == nil {
+			switch {
+			case projectedNative != decoded.HasNativeXAPTransactions():
+				err = wire.ErrInvalidNativeXAPFrame
+			case projectedNative:
+				var canonical bytes.Buffer
+				err = msgBlock.Serialize(&canonical)
+				if err == nil {
+					if bytes.Equal(canonical.Bytes(), serializedBlock) {
+						b.nativeTxLocs = locs
+					} else {
+						err = wire.ErrInvalidNativeXAPFrame
+					}
+				}
+			}
+		}
+		if err != nil {
+			// Preserve failure through Bytes/TxLoc; a failed native pair
+			// must have no alternate serialization or raw cache.
+			b.serializedBlock = nil
+			b.rawPairErr = err
+		}
 	}
 
 	// This initializes []btcutil.Tx to have the serialized raw

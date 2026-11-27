@@ -18,6 +18,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/mempool"
 	peerpkg "github.com/sat20-labs/satoshinet/peer"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -660,9 +661,17 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	delete(sm.requestedTxns, *txHash)
 
 	if err != nil {
+		if errors.Is(err, blockchain.ErrDevXAPCombinedUnavailable) {
+			// No invalidity verdict: let a later inventory re-request R.
+			log.Debugf("Deferred development XAP transaction %v: %v", txHash, err)
+			return
+		}
 		// Do not request this transaction again until a new block
 		// has been processed.
-		limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
+		// A malformed witness for R must not poison the same base TxID.
+		if !sm.chain.DevXAPCombinedEnabled() || !scommon.HasDevXAPCombinedHint(tmsg.tx.MsgTx()) {
+			limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
+		}
 
 		// When the error is a rule error, it means the transaction was
 		// simply rejected as opposed to something actually going wrong,
@@ -780,6 +789,10 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	}
 	_, isOrphan, err := sm.chain.ProcessBlock(bmsg.block, behaviorFlags)
 	if err != nil {
+		if errors.Is(err, blockchain.ErrDevXAPCombinedUnavailable) {
+			log.Debugf("Deferred development XAP block %v: %v", blockHash, err)
+			return
+		}
 		// When the error is a rule error, it means the block was simply
 		// rejected as opposed to something actually going wrong, so log
 		// it as such.  Otherwise, something really did go wrong, so log
@@ -1571,6 +1584,11 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// Reinsert all of the transactions (except the coinbase) into
 		// the transaction pool.
 		for _, tx := range block.Transactions()[1:] {
+			// The notification registry is read-locked here. XAP metadata
+			// may be rebroadcast after rollback, with fresh source proof.
+			if sm.chain.DevXAPCombinedEnabled() && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
+				continue
+			}
 			_, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
 				false, false)
 			if err != nil {

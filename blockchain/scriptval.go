@@ -281,6 +281,9 @@ func ValidateTxScriptsAtHeight(tx *btcutil.Tx, utxoView *UtxoViewpoint,
 
 func validateTxScripts(tx *btcutil.Tx, utxoView *UtxoViewpoint, flags txscript.ScriptFlags,
 	sigCache *txscript.SigCache, hashCache *txscript.HashCache, prefix string) error {
+	if err := checkLegacyScriptInputTypes(tx.MsgTx(), utxoView); err != nil {
+		return err
+	}
 
 	// First determine if segwit is active according to the scriptFlags. If
 	// it isn't then we don't need to interact with the HashCache.
@@ -328,6 +331,18 @@ func validateTxScripts(tx *btcutil.Tx, utxoView *UtxoViewpoint, flags txscript.S
 	return validator.Validate(txValItems)
 }
 
+// Never build ordinary sighash snapshots from a typed previous output.
+func checkLegacyScriptInputTypes(tx *wire.MsgTx, view *UtxoViewpoint) error {
+	for _, in := range tx.TxIn {
+		if in != nil {
+			if err := rejectLegacyNativeMInput(view.LookupEntry(in.PreviousOutPoint)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // checkBlockScripts executes and validates the scripts for all transactions in
 // the passed block using multiple goroutines.
 func checkBlockScripts(block *btcutil.Block, utxoView *UtxoViewpoint,
@@ -350,6 +365,9 @@ func checkBlockScripts(block *btcutil.Block, utxoView *UtxoViewpoint,
 		// has no previous output for ordinary witness sighash calculation.
 		if IsAnchorTx(tx.MsgTx()) {
 			continue
+		}
+		if err := checkLegacyScriptInputTypes(tx.MsgTx(), utxoView); err != nil {
+			return err
 		}
 		hash := tx.Hash()
 

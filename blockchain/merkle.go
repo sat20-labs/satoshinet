@@ -320,11 +320,20 @@ func validateWitnessCommitment(blk *btcutil.Block, witnessItems int, required bo
 		return nil
 	}
 
+	return checkWitnessCommitment(witnessCommitment, coinbaseTx.MsgTx().TxIn[0].Witness,
+		witnessItems, func() chainhash.Hash { return CalcMerkleRoot(blk.Transactions(), true) })
+}
+
+// checkWitnessCommitment shares the stock nonce and commitment layout for
+// callers that already selected the coinbase commitment and witness mode.
+// The root is computed only after the coinbase witness shape passes.
+func checkWitnessCommitment(witnessCommitment []byte, coinbaseWitness wire.TxWitness,
+	witnessItems int, witnessRoot func() chainhash.Hash) error {
+
 	// At this point the block contains a witness commitment, so the
 	// coinbase transaction MUST have the expected witness item count.
 	// Its first item is the reserved value and must be exactly
 	// CoinbaseWitnessDataLen bytes.
-	coinbaseWitness := coinbaseTx.MsgTx().TxIn[0].Witness
 	if len(coinbaseWitness) != witnessItems {
 		str := fmt.Sprintf("the coinbase transaction has %d items in "+
 			"its witness stack, expected %d",
@@ -343,7 +352,7 @@ func validateWitnessCommitment(blk *btcutil.Block, witnessItems int, required bo
 	// the extracted witnessCommitment is equal to:
 	// SHA256(witnessMerkleRoot || witnessNonce). Where witnessNonce is the
 	// coinbase transaction's first witness item.
-	witnessMerkleRoot := CalcMerkleRoot(blk.Transactions(), true)
+	witnessMerkleRoot := witnessRoot()
 
 	var witnessPreimage [chainhash.HashSize * 2]byte
 	copy(witnessPreimage[:], witnessMerkleRoot[:])

@@ -18,6 +18,7 @@ const internalTipPollInterval = 25 * time.Millisecond
 // mutating the live compiling/rpcService state.
 type ValidationAssetView struct {
 	compiling *base_indexer.BaseIndexer
+	owner     *IndexerMgr
 }
 
 // GetSeqMgr exposes only this isolated parent-branch sorter for POS validation.
@@ -38,7 +39,7 @@ func (b *IndexerMgr) NewValidationAssetView() (*ValidationAssetView, error) {
 	// deliberately excluded from the branch replay.
 	compiling.SetBlockCallback(func(*common.Block) {})
 	compiling.Init()
-	return &ValidationAssetView{compiling: compiling}, nil
+	return &ValidationAssetView{compiling: compiling, owner: b}, nil
 }
 
 func (v *ValidationAssetView) GetInternalTip() (int, chainhash.Hash, bool) {
@@ -76,7 +77,7 @@ func (v *ValidationAssetView) ConnectBlock(block *wire.MsgBlock, height, tip int
 		return fmt.Errorf("invalid asset validation block")
 	}
 	return runValidationAssetReplay(func() error {
-		return v.compiling.SyncBlock(block, height, tip, false)
+		return v.owner.syncValidationBaseSatsBlock(v.compiling, block, height, tip)
 	})
 }
 

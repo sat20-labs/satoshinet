@@ -22,6 +22,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/mining"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -80,6 +81,10 @@ type Config struct {
 	// FetchAnchorTx defines the function to use to fetch an anchor
 	// transaction is in the blockchain.
 	FetchAnchorTx func(string) (*blockchain.AnchorTxInfo, error)
+
+	// PrepareDevXAPCombined is only supplied by an isolated development
+	// node. It must never be called while the mempool mutex is held.
+	PrepareDevXAPCombined func(*btcutil.Tx) (*blockchain.DevXAPCombinedRelay, error)
 
 	// BestHeight defines the function to use to access the block height of
 	// the current best chain.
@@ -195,6 +200,7 @@ type TxPool struct {
 	orphansByPrev   map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
 	outpoints       map[wire.OutPoint]*btcutil.Tx
 	anchorOutpoints map[string]*btcutil.Tx
+	devXAPByHost    map[chainhash.Hash]chainhash.Hash
 	pennyTotal      float64 // exponentially decaying total for penny spends.
 	lastPennyUnix   int64   // unix time of last ``penny spend''
 
@@ -484,6 +490,16 @@ func (mp *TxPool) HaveTransaction(hash *chainhash.Hash) bool {
 // This function MUST be called with the mempool lock held (for writes).
 func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 	txHash := tx.Hash()
+	if mp.cfg.PrepareDevXAPCombined != nil {
+		if desc := mp.pool[*txHash]; desc != nil {
+			if host, ok := scommon.DevBTCXAPAscendHint(desc.Tx.MsgTx()); ok && mp.devXAPByHost[host] == *txHash {
+				delete(mp.devXAPByHost, host)
+				delete(mp.pool, *txHash)
+				atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
+				return
+			}
+		}
+	}
 	if removeRedeemers {
 		// Remove any transactions which rely on this one.
 		for i := uint32(0); i < uint32(len(tx.MsgTx().TxOut)); i++ {
@@ -542,6 +558,14 @@ func (mp *TxPool) RemoveTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 func (mp *TxPool) RemoveDoubleSpends(tx *btcutil.Tx) {
 	// Protect concurrent access.
 	mp.mtx.Lock()
+	if mp.cfg.PrepareDevXAPCombined != nil && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
+		host, _ := scommon.DevBTCXAPAscendHint(tx.MsgTx())
+		if pending := mp.pool[mp.devXAPByHost[host]]; pending != nil && *pending.Tx.Hash() != *tx.Hash() {
+			mp.removeTransaction(pending.Tx, false)
+		}
+		mp.mtx.Unlock()
+		return
+	}
 	for _, txIn := range tx.MsgTx().TxIn {
 		if txRedeemer, ok := mp.outpoints[txIn.PreviousOutPoint]; ok {
 			if !txRedeemer.Hash().IsEqual(tx.Hash()) {
@@ -1009,6 +1033,10 @@ func (mp *TxPool) maybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit,
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) ([]string, *TxDesc, error) {
+	if mp.isDevXAPCombinedCandidate(tx) {
+		_, desc, err := mp.checkOrAcceptDevXAPCombined(tx, true)
+		return nil, desc, err
+	}
 	// Protect concurrent access.
 	mp.mtx.Lock()
 	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true)
@@ -1132,6 +1160,13 @@ func (mp *TxPool) ProcessOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool, tag Tag) ([]*TxDesc, error) {
 	log.Tracef("Processing transaction %v", tx.Hash())
 
+	if mp.isDevXAPCombinedCandidate(tx) {
+		_, desc, err := mp.checkOrAcceptDevXAPCombined(tx, true)
+		if err != nil {
+			return nil, err
+		}
+		return []*TxDesc{desc}, nil // R cannot have ordinary redeemers or orphans
+	}
 	// Protect concurrent access.
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()
@@ -1343,6 +1378,10 @@ type MempoolAcceptResult struct {
 func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 	*MempoolAcceptResult, error) {
 
+	if mp.isDevXAPCombinedCandidate(tx) {
+		result, _, err := mp.checkOrAcceptDevXAPCombined(tx, false)
+		return result, err
+	}
 	mp.mtx.RLock()
 	defer mp.mtx.RUnlock()
 
@@ -1428,6 +1467,12 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 
 	if !mp.cfg.ChainParams.ContractsActive(nextBlockHeight) && mp.isContractTx(tx) {
 		return nil, txRuleError(wire.RejectNonstandard, "native contracts are not active at the next block height")
+	}
+
+	// The internal orphan walk has no source preflight and may not
+	// accept or downgrade a development XAP locator via legacy STP.
+	if mp.isDevXAPCombinedCandidate(tx) {
+		return nil, blockchain.ErrDevXAPCombinedUnavailable
 	}
 
 	// Anchor verify tx from BTC Network.
@@ -1932,7 +1977,7 @@ func (mp *TxPool) Load(dataDir string) error {
 			continue
 		}
 		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+		err = msgTx.DeserializeBytes(serializedTx)
 		if err != nil {
 			log.Errorf("Failed to deserialize transaction %v: %v", txCacheItem.Txid, err)
 			continue
@@ -1968,5 +2013,6 @@ func New(cfg *Config) *TxPool {
 		nextExpireScan:  time.Now().Add(orphanExpireScanInterval),
 		outpoints:       make(map[wire.OutPoint]*btcutil.Tx),
 		anchorOutpoints: make(map[string]*btcutil.Tx),
+		devXAPByHost:    make(map[chainhash.Hash]chainhash.Hash),
 	}
 }

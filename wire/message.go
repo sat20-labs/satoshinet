@@ -326,6 +326,19 @@ func WriteMessageWithEncodingN(w io.Writer, msg Message, pver uint32,
 	}
 	copy(command[:], []byte(cmd))
 
+	// The direct Tx/Block codec can store native syntax, but the default
+	// peer envelope has not negotiated or enabled it in either direction.
+	switch msg := msg.(type) {
+	case *MsgTx:
+		if msg.IsNativeXAP() {
+			return totalBytes, ErrNativeXAPWireDisabled
+		}
+	case *MsgBlock:
+		if msg.HasNativeXAPTransactions() {
+			return totalBytes, ErrNativeXAPWireDisabled
+		}
+	}
+
 	// Encode the message payload.
 	var bw bytes.Buffer
 	err := msg.BtcEncode(&bw, pver, encoding)
@@ -452,7 +465,8 @@ func ReadMessageWithEncodingN(r io.Reader, pver uint32, btcnet BitcoinNet,
 	}
 
 	// Test checksum.
-	checksum := chainhash.DoubleHashB(payload)[0:4]
+	payloadHash := chainhash.DoubleHashH(payload)
+	checksum := payloadHash[:4]
 	if !bytes.Equal(checksum, hdr.checksum[:]) {
 		str := fmt.Sprintf("payload checksum failed - header "+
 			"indicates %v, but actual checksum is %v.",
@@ -463,7 +477,17 @@ func ReadMessageWithEncodingN(r io.Reader, pver uint32, btcnet BitcoinNet,
 	// Unmarshal message.  NOTE: This must be a *bytes.Buffer since the
 	// MsgVersion BtcDecode function requires it.
 	pr := bytes.NewBuffer(payload)
-	err = msg.BtcDecode(pr, pver, enc)
+	switch msg := msg.(type) {
+	case *MsgTx:
+		err = msg.btcDecodeWithLimit(pr, pver, enc, 0)
+	case *MsgBlock:
+		err = msg.BtcDecodeLegacy(pr, pver, enc)
+		if err == nil {
+			msg.framedLegacy = legacyBlockFrame{length: len(payload), hash: payloadHash}
+		}
+	default:
+		err = msg.BtcDecode(pr, pver, enc)
+	}
 	if err != nil {
 		return totalBytes, nil, nil, err
 	}

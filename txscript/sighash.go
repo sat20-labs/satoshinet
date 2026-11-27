@@ -76,6 +76,9 @@ func shallowCopyTx(tx *wire.MsgTx) wire.MsgTx {
 // does not accept a script version, the results are undefined for other script
 // versions.
 func CalcSignatureHash(script []byte, hashType SigHashType, tx *wire.MsgTx, idx int) ([]byte, error) {
+	if tx.IsNativeXAP() {
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
 	if tx.HasSUTXOOutputs() {
 		return nil, wire.ErrUnencodedSUTXOOutput
 	}
@@ -200,6 +203,9 @@ func calcSignatureHash(sigScript []byte, hashType SigHashType, tx *wire.MsgTx, i
 // the produced signature to be invalid.
 func calcWitnessSignatureHashRaw(subScript []byte, sigHashes *TxSigHashes,
 	hashType SigHashType, tx *wire.MsgTx, idx int, amt int64, assets wire.TxAssets) ([]byte, error) {
+	if tx.IsNativeXAP() {
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
 	if tx.HasSUTXOOutputs() {
 		return nil, wire.ErrUnencodedSUTXOOutput
 	}
@@ -477,6 +483,11 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 	tx *wire.MsgTx, idx int,
 	prevOutFetcher PrevOutputFetcher,
 	sigHashOpts ...TaprootSigHashOption) ([]byte, error) {
+	if tx.IsNativeXAP() {
+		// The legacy midstate omits the native context, TxData and
+		// output framing. Do not produce a signature for those bytes.
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
 	if tx.HasSUTXOOutputs() {
 		return nil, wire.ErrUnencodedSUTXOOutput
 	}
@@ -497,6 +508,43 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 	if idx > len(tx.TxIn)-1 {
 		return nil, fmt.Errorf("idx %d but %d txins", idx, len(tx.TxIn))
 	}
+	return calcTaprootSignatureHashPrepared(sigHashes, hType, tx, idx, prevOutFetcher, opts, nil)
+}
+
+// calcNativeXAPTaprootSignatureHash is a dormant key-path-only review entry.
+// Only a complete prepared projection of the typed transaction can reach
+// this branch. Neither the ordinary signer nor Engine calls it.
+func calcNativeXAPTaprootSignatureHash(parts *nativeXAPTaprootIngredients, hType SigHashType, idx int) ([]byte, error) {
+	if parts == nil || len(parts.context) != 34 || len(parts.txData) == 0 {
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
+	if idx < 0 || idx >= len(parts.inputs) {
+		return nil, scriptError(ErrInvalidIndex, fmt.Sprintf("native XAP input index %d outside %d inputs", idx, len(parts.inputs)))
+	}
+	if hType != SigHashDefault && hType != SigHashAll {
+		return nil, scriptError(ErrInvalidSigHashType, "native XAP Taproot digest requires DEFAULT or ALL")
+	}
+	hashes := TxSigHashes{TaprootSigHashMidState: TaprootSigHashMidState{
+		HashPrevOutsV1: parts.prevouts, HashSequenceV1: parts.sequences, HashOutputsV1: parts.outputs,
+		HashInputScriptsV1: parts.pkScripts, HashInputAmountsV1: parts.amounts,
+	}}
+	return calcTaprootSignatureHashPrepared(&hashes, hType, nil, idx, nil, defaultTaprootSighashOptions(), parts)
+}
+
+// Both entry points use the same stock TapSighash message and tag. For the
+// native-only DEFAULT/ALL branch, the checked detached version and locktime
+// replace reads from the mutable transaction; the checked output/amount
+// midstates already came from its canonical fields and authenticated inputs.
+func calcTaprootSignatureHashPrepared(sigHashes *TxSigHashes, hType SigHashType,
+	tx *wire.MsgTx, idx int, prevOutFetcher PrevOutputFetcher, opts *taprootSigHashOptions,
+	native *nativeXAPTaprootIngredients) ([]byte, error) {
+	var version int32
+	var lockTime uint32
+	if native != nil {
+		version, lockTime = native.version, native.lockTime
+	} else {
+		version, lockTime = tx.Version, tx.LockTime
+	}
 
 	// We'll utilize this buffer throughout to incrementally calculate
 	// the signature hash for this transaction.
@@ -513,11 +561,11 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 
 	// Next we'll write out the transaction specific data which binds the
 	// outer context of the sighash.
-	err := binary.Write(&sigMsg, binary.LittleEndian, tx.Version)
+	err := binary.Write(&sigMsg, binary.LittleEndian, version)
 	if err != nil {
 		return nil, err
 	}
-	err = binary.Write(&sigMsg, binary.LittleEndian, tx.LockTime)
+	err = binary.Write(&sigMsg, binary.LittleEndian, lockTime)
 	if err != nil {
 		return nil, err
 	}
@@ -546,7 +594,10 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 	// The spend type is computed as the (ext_flag*2) + annex_present. We
 	// use this to bind the extension flag (that BIP 342 uses), as well as
 	// the annex if its present.
-	input := tx.TxIn[idx]
+	var input *wire.TxIn
+	if native == nil {
+		input = tx.TxIn[idx]
+	}
 	witnessHasAnnex := opts.annexHash != nil
 	spendType := byte(opts.extFlag) * 2
 	if witnessHasAnnex {
@@ -624,6 +675,13 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 	// message extensions (if they exist).
 	if err := opts.writeDigestExtensions(&sigMsg); err != nil {
 		return nil, err
+	}
+	if native != nil {
+		// These were written by the native Base codec, including the exact
+		// CompactSize length of TxData. Do not write a second frame, marker,
+		// tag, output vector, or witness here.
+		sigMsg.Write(native.context)
+		sigMsg.Write(native.txData)
 	}
 
 	// The final sighash is computed as: hash_TagSigHash(0x00 || sigMsg).

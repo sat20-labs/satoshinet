@@ -24,7 +24,11 @@ func spendJournalAssetsKey(hash *chainhash.Hash) []byte {
 // existing behavior. Only disconnect requires complete assets and the retained
 // origin blocks needed to repair old entries.
 func dbFetchSpendJournalEntryForDisconnect(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
-	stxos, err := dbFetchSpendJournalEntry(dbTx, block)
+	return dbFetchSpendJournalEntryForDisconnectScoped(dbTx, block, nil)
+}
+
+func dbFetchSpendJournalEntryForDisconnectScoped(dbTx database.Tx, block *btcutil.Block, m *devBTCNativeMContext) ([]SpentTxOut, error) {
+	stxos, err := dbFetchSpendJournalEntryScoped(dbTx, block, m)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +98,9 @@ func restoreLegacySpendJournalAssets(dbTx database.Tx, block *btcutil.Block, stx
 				return fmt.Errorf("cannot recover legacy spend assets: output %v missing at height %d", outpoint, stxo.Height)
 			}
 			output := originTx.TxOut[outpoint.Index]
+			if output == nil || output.SAssets != nil {
+				return fmt.Errorf("cannot recover legacy spend assets: output %v is not ordinary", outpoint)
+			}
 			if output.Value != stxo.Amount || !bytes.Equal(output.PkScript, stxo.PkScript) ||
 				IsCoinBaseTx(originTx) != stxo.IsCoinBase {
 				return fmt.Errorf("cannot recover legacy spend assets: journal disagrees with output %v", outpoint)

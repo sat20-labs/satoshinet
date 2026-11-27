@@ -104,17 +104,22 @@ func RawTxInTaprootSignature(tx *wire.MsgTx, sigHashes *TxSigHashes, idx int,
 
 	logOut("Sign public key: %v", privKeyTweak.PubKey().SerializeCompressed())
 
-	// With the sighash constructed, we can sign it with the specified
-	// private key.
-	signature, err := schnorr.Sign(privKeyTweak, sigHash)
+	sig, err := signTaprootKeyPathDigest(privKeyTweak, sigHash, hashType)
 	if err != nil {
 		return nil, err
 	}
+	logOut("Sign RawSig : %v", sig[:schnorr.SignatureSize])
+	return sig, nil
+}
 
+// signTaprootKeyPathDigest is the stock key-path signature element encoding
+// for an already tweaked private key and a fully prepared digest.
+func signTaprootKeyPathDigest(tweakedKey *btcec.PrivateKey, digest []byte, hashType SigHashType) ([]byte, error) {
+	signature, err := schnorr.Sign(tweakedKey, digest)
+	if err != nil {
+		return nil, err
+	}
 	sig := signature.Serialize()
-
-	logOut("Sign RawSig : %v", sig)
-
 	// If this is sighash default, then we can just return the signature
 	// directly.
 	if hashType == SigHashDefault {
@@ -592,6 +597,9 @@ func (sc ScriptClosure) GetScript(address btcutil.Address) ([]byte, error) {
 func SignTxOutput(chainParams *chaincfg.Params, tx *wire.MsgTx, idx int,
 	pkScript []byte, hashType SigHashType, kdb KeyDB, sdb ScriptDB,
 	previousScript []byte) ([]byte, error) {
+	if tx.IsNativeXAP() {
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
 
 	sigScript, class, addresses, nrequired, err := sign(chainParams, tx,
 		idx, pkScript, hashType, kdb, sdb)

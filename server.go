@@ -246,6 +246,7 @@ type server struct {
 	btcCpuMiner            *btclucky.Miner
 	btcMinerMu             sync.Mutex // Serializes delayed BTC startup with Stop.
 	posMiner               *posminer.POSMiner
+	nativeMControl         *nativeMRPCTestControl
 	modifyRebroadcastInv   chan interface{}
 	newPeers               chan *serverPeer
 	donePeers              chan *serverPeer
@@ -1845,7 +1846,7 @@ func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash, doneChan cha
 
 	// Deserialize the block.
 	var msgBlock wire.MsgBlock
-	err = msgBlock.Deserialize(bytes.NewReader(blockBytes))
+	err = msgBlock.DeserializeBytes(blockBytes)
 	if err != nil {
 		peerLog.Tracef("Unable to deserialize requested block hash "+
 			"%v: %v", hash, err)
@@ -3002,6 +3003,9 @@ func (s *server) Start() {
 	// managers.
 	s.wg.Add(1)
 	go s.peerHandler()
+	if s.nativeMControl != nil {
+		s.nativeMControl.start(s)
+	}
 
 	if s.nat != nil {
 		s.wg.Add(1)
@@ -3070,6 +3074,12 @@ func (s *server) Start() {
 						height, tip, s.connManager.GetConnCount(), s.connManager.GetAcceptCount())
 					if height != tip {
 						break
+					}
+					if control := s.nativeMControl; control != nil {
+						// Keep the real wallet and STP/index startup, but
+						// never start the scheduled worker in this fixture.
+						control.walletStarted(stp.StartSTP())
+						break out
 					}
 
 					// 先启动stp模块，可能需要自动质押并成为miner
@@ -3278,6 +3288,11 @@ func (s *server) Stop() error {
 
 	srvrLog.Warnf("Server shutting down")
 
+	if s.nativeMControl != nil {
+		// An in-flight direct chain operation can emit old notifications.
+		// Keep the peer handler and AIDX alive until it finishes.
+		s.nativeMControl.closeAndDrain()
+	}
 	if cfg.SaveMempool {
 		s.saveMempoolCache()
 	}
@@ -3907,7 +3922,15 @@ func setupRPCListeners() ([]net.Listener, error) {
 // connections from peers.
 func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 	db database.DB, chainParams *chaincfg.Params, homeDir string,
-	interrupt <-chan struct{}) (*server, error) {
+	interrupt <-chan struct{}, devXAP *blockchain.DevXAPCombinedRegistrationConfig,
+	devM *blockchain.DevBTCNativeMConfig, nativeMControl *nativeMRPCTestControl) (*server, error) {
+
+	// Reject a mismatched explicit M scope before the internal asset
+	// indexer opens its own database or starts serving.
+	devMIndexer, err := devM.PreflightDevBTCNativeMIndexer(db, chainParams)
+	if err != nil {
+		return nil, err
+	}
 
 	services := defaultServices
 	if cfg.NoPeerBloomFilters {
@@ -3940,7 +3963,11 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 
 	// seqMgr 最早初始化
 	dkvsCfg := nodeDKVSConfig(db, resolveIndexerBaseURL())
-	assetIndexer, err := indexerEntry.NewIndexerMgrWithDKVS(assetIndexerRPCDataPath, "",
+	newAssetIndexer := indexerEntry.NewIndexerMgrWithDKVS
+	if devMIndexer {
+		newAssetIndexer = indexerEntry.NewLoopbackIndexerMgrWithDKVS
+	}
+	assetIndexer, err := newAssetIndexer(assetIndexerRPCDataPath, "",
 		assetIndexerRPCPort, cfg.RPCUser, cfg.RPCPass, !cfg.DisableTLS, chainParams,
 		interrupt, dkvsCfg, cfg.IndexerSelfCheckHeight)
 	if err != nil {
@@ -3972,6 +3999,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 	s := server{
 		chainParams:          chainParams,
 		assetIndexer:         assetIndexer,
+		nativeMControl:       nativeMControl,
 		addrManager:          amgr,
 		newPeers:             make(chan *serverPeer, cfg.MaxPeers),
 		donePeers:            make(chan *serverPeer, cfg.MaxPeers),
@@ -4154,6 +4182,9 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		Prune:                  cfg.Prune * 1024 * 1024,
 		UtxoCacheMaxSize:       uint64(cfg.UtxoCacheMaxSizeMiB) * 1024 * 1024,
 		OnBlockConnected:       newSyncToHeightCallback(cfg.SyncToHeight, interrupt),
+
+		DevXAPCombinedRegistration: devXAP,
+		DevBTCNativeM:              devM,
 	})
 	if err != nil {
 		return nil, err
@@ -4214,6 +4245,9 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		HashCache:          s.hashCache,
 		AddrIndex:          s.addrIndex,
 		FeeEstimator:       s.feeEstimator,
+	}
+	if devXAP != nil {
+		txC.PrepareDevXAPCombined = s.chain.PrepareDevXAPCombinedRelay
 	}
 	s.txMemPool = mempool.New(&txC)
 
@@ -4289,6 +4323,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		MiningPubKey:           cfg.MiningPubKey,
 		ServerPubKey:           cfg.ServerPubKey,
 		TimerGenerate:          cfg.TimerGenerate,
+		DisableScheduled:       nativeMControl != nil,
 		ProcessBlock:           s.syncManager.ProcessBlock,
 		GetPeerByValidatorId:   s.GetPeerByValidatorId,
 		GetRandomCorePeer:      s.GetRandomCorePeer,
@@ -4325,7 +4360,9 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 	// discovered peers in order to prevent it from becoming a public test
 	// network.
 	var newAddressFunc func() (net.Addr, error)
-	if !cfg.SimNet && len(cfg.ConnectPeers) == 0 {
+	// The connected-FD fixture already requires no listeners, configured
+	// peers or manual peer capacity. Do not dial old discovered addresses.
+	if nativeMControl == nil && !cfg.SimNet && len(cfg.ConnectPeers) == 0 {
 		newAddressFunc = func() (net.Addr, error) {
 			for tries := 0; tries < 100; tries++ {
 				addr := s.addrManager.GetAddress()

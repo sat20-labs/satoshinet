@@ -609,6 +609,15 @@ func TestAnchorTemplateSelectionAcceptsValidAndRejectsInvalidOrDuplicate(t *test
 	}
 	source := newAnchorTemplateTxSource(valid, duplicate, invalid, btcutil.NewTx(invalidAmount),
 		btcutil.NewTx(invalidSignature), btcutil.NewTx(invalidDeanchor))
+	// A cached or untrusted descriptor cannot create either kind of
+	// coinbase reward. Both valid anchors actually pay zero.
+	fakeFeeName := wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}
+	for _, desc := range source.descs[:2] {
+		desc.Fee = 123
+		desc.FeeAssets = wire.TxAssets{{
+			Name: fakeFeeName, Amount: *scommon.NewDefaultDecimal(456),
+		}}
+	}
 	generator := NewBlkTmplGenerator(&Policy{
 		BlockMaxWeight: blockchain.MaxBlockWeight,
 		BlockMinWeight: 0,
@@ -639,6 +648,17 @@ func TestAnchorTemplateSelectionAcceptsValidAndRejectsInvalidOrDuplicate(t *test
 	}
 	if len(template.Fees) != 2 || len(template.SigOpCosts) != 2 {
 		t.Fatalf("template accounting missing anchor: fees=%v sigops=%v", template.Fees, template.SigOpCosts)
+	}
+
+	if template.Fees[0] != 0 || template.Fees[1] != 0 {
+		t.Fatalf("cached anchor fees leaked into template: %v", template.Fees)
+	}
+	for _, out := range template.Block.Transactions[0].TxOut {
+		for _, asset := range out.Assets {
+			if asset.Name == fakeFeeName {
+				t.Fatal("cached anchor asset fee leaked into coinbase")
+			}
+		}
 	}
 
 	// Use a real signed P2WSH spend of an in-template anchor. Supply the
@@ -730,8 +750,15 @@ func TestAnchorTemplateSelectionAcceptsValidAndRejectsInvalidOrDuplicate(t *test
 			descendant.AddTxOut(wire.NewTxOut(change-10, nil, lockedPkScript))
 			signSpend(descendant, change)
 			txs := newAnchorTemplateTxSource(btcutil.NewTx(descendant), deanchorTx, parent)
-			txs.descs[0].Fee = 10
+			// Selection may use cached priority, but the actual fee must
+			// come from the validated parent/child UTXO view.
+			txs.descs[0].Fee = 11
 			txs.descs[1].Fee = test.fee
+			if test.badPayload && test.fee == 0 {
+				// An invalid free-exit candidate cannot bypass the floor
+				// merely because its cached descriptor claims a fee.
+				txs.descs[1].Fee = 1000
+			}
 			generator := NewBlkTmplGenerator(&Policy{
 				BlockMaxWeight: blockchain.MaxBlockWeight, TxMinFreeFee: 10,
 			}, &params, txs, chain, timeSource, txscript.NewSigCache(10), txscript.NewHashCache(10))
@@ -749,6 +776,10 @@ func TestAnchorTemplateSelectionAcceptsValidAndRejectsInvalidOrDuplicate(t *test
 			}
 			if test.wantIncluded && (got.Block.Transactions[2].TxHash() != deanchor.TxHash() || got.Block.Transactions[3].TxHash() != descendant.TxHash()) {
 				t.Fatal("deanchor or descendant missing or out of dependency order")
+			}
+			if test.wantIncluded && (got.Fees[0] != -(test.fee+10) ||
+				got.Fees[1] != 0 || got.Fees[2] != test.fee || got.Fees[3] != 10) {
+				t.Fatalf("template fees must match actual signed inputs and outputs: %v", got.Fees)
 			}
 		})
 	}

@@ -27,7 +27,7 @@ const (
 
 	// This value is calculated by running the following on a 64-bit system:
 	//   unsafe.Sizeof(UtxoEntry{})
-	baseEntrySize = 40
+	baseEntrySize = 72
 
 	// pubKeyHashLen is the length of a P2PKH script.
 	pubKeyHashLen = 25

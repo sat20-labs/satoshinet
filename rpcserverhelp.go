@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/btcjson"
 )
 
@@ -212,8 +213,9 @@ var helpDescsEnUS = map[string]string{
 	"txrawresult-txid":          "The hash of the transaction",
 	"txrawresult-version":       "The transaction version",
 	"txrawresult-locktime":      "The transaction lock time",
-	"txrawresult-vin":           "The transaction inputs as JSON objects",
-	"txrawresult-vout":          "The transaction outputs as JSON objects",
+	"txrawresult-vin":           "The transaction inputs as JSON objects (null when nativeXAP is present)",
+	"txrawresult-vout":          "The transaction outputs as JSON objects (null when nativeXAP is present)",
+	"txrawresult-nativeXAP":     "Native XAP profile, if present (btc-inbound-t, btc-inbound-m, or btc-inbound-f); legacy inputs and outputs are not available",
 	"txrawresult-blockhash":     "Hash of the block the transaction is part of",
 	"txrawresult-confirmations": "Number of confirmations of the block",
 	"txrawresult-time":          "Transaction time in seconds since 1 Jan 1970 GMT",
@@ -267,6 +269,65 @@ var helpDescsEnUS = map[string]string{
 	"getblockhash--synopsis": "Returns hash of the block in best block chain at the given height.",
 	"getblockhash-index":     "The block height",
 	"getblockhash--result0":  "The block hash",
+
+	"getxapcombinedregistration--synopsis":                     "Reads the canonical node-admitted BTC-to-ETH combined registration on a configured development node.",
+	"getxapcombinedregistration-hosttxid":                      "The original Bitcoin host transaction ID in lowercase display hex",
+	"getxapcombinedregistration--result0":                      "One canonical SatoshiNet snapshot",
+	"devxapcombinedregistrationread-tip_height":                "The SatoshiNet best height in this snapshot",
+	"devxapcombinedregistrationread-tip_hash":                  "The SatoshiNet best block hash in this snapshot",
+	"devxapcombinedregistrationread-registration":              "The receipt, or null if absent from the same canonical snapshot",
+	"devxapcombinedregistrationrecord-universe":                "The pinned XAP universe in hex",
+	"devxapcombinedregistrationrecord-origin_chain":            "The Bitcoin source ChainTag",
+	"devxapcombinedregistrationrecord-origin_host_txid":        "The authenticated Bitcoin host TxID",
+	"devxapcombinedregistrationrecord-origin_wtxid":            "The authenticated Bitcoin host witness TxID",
+	"devxapcombinedregistrationrecord-origin_block_hash":       "The source Bitcoin block hash",
+	"devxapcombinedregistrationrecord-origin_height":           "The source Bitcoin block height",
+	"devxapcombinedregistrationrecord-origin_tx_index":         "The source Bitcoin host physical transaction index",
+	"devxapcombinedregistrationrecord-xap_txid":                "The original XAP transaction ID",
+	"devxapcombinedregistrationrecord-xap_vout":                "The original XAP logical output index",
+	"devxapcombinedregistrationrecord-destination_chain":       "The Ethereum destination ChainTag",
+	"devxapcombinedregistrationrecord-pay_script":              "The original Ethereum payment condition in hex",
+	"devxapcombinedregistrationrecord-registration_txid":       "The SatoshiNet registration TxID",
+	"devxapcombinedregistrationrecord-registration_wtxid":      "The SatoshiNet registration witness TxID",
+	"devxapcombinedregistrationrecord-registration_block_hash": "The canonical SatoshiNet registration block hash",
+	"devxapcombinedregistrationrecord-registration_height":     "The SatoshiNet registration block height",
+	"devxapcombinedregistrationrecord-registration_tx_index":   "The SatoshiNet registration physical transaction index",
+	"devxapcombinedregistrationrecord-confirmation_block_hash": "The canonical block at registration height plus one, or empty before it exists",
+
+	"getxapbtcnativemregistration--synopsis":                   "Reads a canonical BTC-to-SatoshiNet native M registration on a configured development node.",
+	"getxapbtcnativemregistration-hosttxid":                    "The original Bitcoin host transaction ID in lowercase display hex",
+	"getxapbtcnativemregistration--result0":                    "One canonical SatoshiNet snapshot",
+	"devbtcnativemregistrationread-tip_height":                 "The SatoshiNet best height in this snapshot",
+	"devbtcnativemregistrationread-tip_hash":                   "The SatoshiNet best block hash in this snapshot",
+	"devbtcnativemregistrationread-universe":                   "The configured private XAP universe in hex",
+	"devbtcnativemregistrationread-source_instance":            "The configured XAP source instance",
+	"devbtcnativemregistrationread-source_genesis":             "The configured Bitcoin genesis block hash",
+	"devbtcnativemregistrationread-registration":               "The canonical receipt, or null if absent from the scoped snapshot",
+	"devbtcnativemregistrationrecord-origin_chain":             "The Bitcoin source ChainTag",
+	"devbtcnativemregistrationrecord-origin_host_txid":         "The verified original Bitcoin TxID",
+	"devbtcnativemregistrationrecord-origin_wtxid":             "The original Bitcoin witness TxID at admission",
+	"devbtcnativemregistrationrecord-origin_block_hash":        "The Bitcoin block hash at admission",
+	"devbtcnativemregistrationrecord-origin_parent_hash":       "The parent Bitcoin block hash at admission",
+	"devbtcnativemregistrationrecord-origin_height":            "The original Bitcoin block height",
+	"devbtcnativemregistrationrecord-origin_tx_index":          "The Bitcoin transaction slot at admission",
+	"devbtcnativemregistrationrecord-origin_carrier_index":     "The original Bitcoin XAP carrier vout",
+	"devbtcnativemregistrationrecord-xap_txid":                 "The original hosted XAP transaction ID",
+	"devbtcnativemregistrationrecord-xap_vout":                 "The original logical XAP output index; not a SatoshiNet vout",
+	"devbtcnativemregistrationrecord-destination_chain":        "The SatoshiNet destination ChainTag",
+	"devbtcnativemregistrationrecord-registration_txid":        "The canonical SatoshiNet registration TxID",
+	"devbtcnativemregistrationrecord-registration_wtxid":       "The native witnessless registration identity, equal to its TxID",
+	"devbtcnativemregistrationrecord-registration_vout":        "The actual native SatoshiNet output index, zero",
+	"devbtcnativemregistrationrecord-registration_block_hash":  "The canonical SatoshiNet block containing the registration",
+	"devbtcnativemregistrationrecord-registration_parent_hash": "The previous SatoshiNet block hash",
+	"devbtcnativemregistrationrecord-registration_height":      "The canonical SatoshiNet registration block height",
+	"devbtcnativemregistrationrecord-registration_tx_index":    "The registration's actual SatoshiNet transaction slot",
+	"devbtcnativemregistrationrecord-confirmation_block_hash":  "The actual first canonical child of the registration block, or empty if absent",
+	"devbtcnativemregistrationrecord-source_spends":            "The proved physically bonded Bitcoin prevouts in original vin order",
+	"devbtcnativemregistrationspend-txid":                      "The Bitcoin transaction ID of the original bonded prevout",
+	"devbtcnativemregistrationspend-vout":                      "The Bitcoin output index of the original bonded prevout",
+	"devbtcnativemregistrationrecord-source_replay_epoch":      "The source replay epoch recorded at admission",
+	"devbtcnativemregistrationrecord-source_tip_hash":          "The observed Bitcoin live tip block hash at admission, not current maturity",
+	"devbtcnativemregistrationrecord-source_tip_height":        "The observed Bitcoin live tip height at admission",
 
 	// GetBlockHeaderCmd help.
 	"getblockheader--synopsis":   "Returns information about a block header given its hash.",
@@ -1022,6 +1083,9 @@ var rpcResultTypes = map[string][]interface{}{
 	"stopnotifyspent":           nil,
 	"rescan":                    nil,
 	"rescanblocks":              {(*[]btcjson.RescannedBlock)(nil)},
+
+	"getxapcombinedregistration":   {(*blockchain.DevXAPCombinedRegistrationRead)(nil)},
+	"getxapbtcnativemregistration": {(*blockchain.DevBTCNativeMRegistrationRead)(nil)},
 }
 
 // helpCacher provides a concurrent safe type that provides help and usage for

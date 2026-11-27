@@ -1466,6 +1466,9 @@ func (vm *Engine) SetAltStack(data [][]byte) {
 func NewEngine(scriptPubKey []byte, tx *wire.MsgTx, txIdx int, flags ScriptFlags,
 	sigCache *SigCache, hashCache *TxSigHashes, inputAmount int64, assets wire.TxAssets,
 	prevOutFetcher PrevOutputFetcher) (*Engine, error) {
+	if tx.IsNativeXAP() {
+		return nil, wire.ErrNativeXAPWireDisabled
+	}
 	if tx.HasSUTXOOutputs() {
 		return nil, wire.ErrUnencodedSUTXOOutput
 	}

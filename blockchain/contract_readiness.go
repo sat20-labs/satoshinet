@@ -237,7 +237,7 @@ func (b *BlockChain) releaseContractPostState(hash *chainhash.Hash) {
 
 func (b *BlockChain) cacheRejectedBlock(hash chainhash.Hash, err error) {
 	ruleErr, ok := err.(RuleError)
-	if !ok || ruleErr.ErrorCode == ErrAnchorTXVerifyFailed {
+	if !ok || ruleErr.ErrorCode == ErrAnchorTXVerifyFailed || ruleErr.ErrorCode == ErrDevXAPCombinedInvalid {
 		return
 	}
 	if b.validationCache == nil {

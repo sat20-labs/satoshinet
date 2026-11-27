@@ -775,7 +775,9 @@ type AscendInfo struct {
 	TxAssets []*DisplayAsset `json:"txAssets"` // The assets locked
 }
 
-// TxRawResult models the data from the getrawtransaction command.
+// TxRawResult models verbose transaction data from getrawtransaction and getblock.
+// When NativeXAP is present, the legacy vin and vout projections are null;
+// Hex retains the complete native transaction.
 type TxRawResult struct {
 	Hex           string                 `json:"hex"`
 	Txid          string                 `json:"txid"`
@@ -791,6 +793,7 @@ type TxRawResult struct {
 	Confirmations uint64                 `json:"confirmations,omitempty"`
 	Time          int64                  `json:"time,omitempty"`
 	Blocktime     int64                  `json:"blocktime,omitempty"`
+	NativeXAP     string                 `json:"nativeXAP,omitempty"`
 	AscendInfo    *AscendInfo            `json:"ascendInfo,omitempty"`
 	ContractOps   []ContractTxOp         `json:"contractOps,omitempty"`
 	StateRoot     *ContractStateRootInfo `json:"contractStateRoot,omitempty"`

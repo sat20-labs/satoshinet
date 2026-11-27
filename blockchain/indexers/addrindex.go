@@ -14,6 +14,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 )
@@ -721,12 +722,19 @@ func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
 
 	stxoIndex := 0
 	for txIdx, tx := range block.Transactions() {
-		// Coinbases do not reference any inputs.  Since the block is
-		// required to have already gone through full validation, it has
-		// already been proven on the first transaction in the block is
-		// a coinbase.
-		if txIdx != 0 {
-			for range tx.MsgTx().TxIn {
+		mtx := tx.MsgTx()
+		if idx.chainParams.Net == wire.RegNet &&
+			(scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevBTCNativeMAnchorForLegacyIndex(mtx) ||
+				scommon.IsDevBTCNativeFAnchorForLegacyIndex(mtx) || scommon.IsDevBTCNativeTAnchorForLegacyIndex(mtx)) {
+			// These development XAP Anchors have no local spent output.
+			// Neither index a legacy address nor advance the STXO cursor.
+			continue
+		}
+		// Match the spend journal: the validated block's coinbase and
+		// Anchor transactions have no local spent outputs. Legacy Anchors
+		// still index their real outputs below.
+		if txIdx != 0 && !blockchain.IsAnchorTx(mtx) {
+			for range mtx.TxIn {
 				// We'll access the slice of all the
 				// transactions spent in this block properly
 				// ordered to fetch the previous input script.
@@ -739,7 +747,7 @@ func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
 			}
 		}
 
-		for _, txOut := range tx.MsgTx().TxOut {
+		for _, txOut := range mtx.TxOut {
 			idx.indexPkScript(data, txOut.PkScript, txIdx)
 		}
 	}
@@ -897,6 +905,11 @@ func (idx *AddrIndex) indexUnconfirmedAddresses(pkScript []byte, tx *btcutil.Tx)
 //
 // This function is safe for concurrent access.
 func (idx *AddrIndex) AddUnconfirmedTx(tx *btcutil.Tx, utxoView *blockchain.UtxoViewpoint) {
+	if idx.chainParams.Net == wire.RegNet &&
+		(scommon.IsDevBTCNativeMAnchorForLegacyIndex(tx.MsgTx()) || scommon.IsDevBTCNativeFAnchorForLegacyIndex(tx.MsgTx()) ||
+			scommon.IsDevBTCNativeTAnchorForLegacyIndex(tx.MsgTx())) {
+		return
+	}
 	// Index addresses of all referenced previous transaction outputs.
 	//
 	// The existence checks are elided since this is only called after the

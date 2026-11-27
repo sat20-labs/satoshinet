@@ -161,26 +161,28 @@ func calcHashInputAmounts(tx *wire.MsgTx, inputFetcher PrevOutputFetcher) chainh
 	var b bytes.Buffer
 	for _, txIn := range tx.TxIn {
 		prevOut := inputFetcher.FetchPrevOutput(txIn.PreviousOutPoint)
-
-		_ = binary.Write(&b, binary.LittleEndian, prevOut.Value)
-
-		// Write the TxAssets
-		countAssets := len(prevOut.Assets)
-
-		// Write the count of TxAssets
-		_ = binary.Write(&b, binary.LittleEndian, int64(countAssets))
-
-		// Write the assets
+		writeTaprootInputAmount(&b, prevOut.Value, len(prevOut.Assets))
 		for _, asset := range prevOut.Assets {
-			_ = wire.WriteVarBytes(&b, 0, []byte(asset.Name.Protocol))
-			_ = wire.WriteVarBytes(&b, 0, []byte(asset.Name.Type))
-			_ = wire.WriteVarBytes(&b, 0, []byte(asset.Name.Ticker))
-			_ = wire.WriteVarBytes(&b, 0, []byte(asset.Amount.ToFormatString()))
-			_ = binary.Write(&b, binary.LittleEndian, asset.BindingSat)
+			writeTaprootInputAsset(&b, asset)
 		}
 	}
 
 	return chainhash.HashH(b.Bytes())
+}
+
+// The existing SatoshiNet Taproot input amount encoding. These helpers
+// write only to bytes.Buffer, which cannot fail its writes.
+func writeTaprootInputAmount(b *bytes.Buffer, value int64, count int) {
+	_ = binary.Write(b, binary.LittleEndian, value)
+	_ = binary.Write(b, binary.LittleEndian, int64(count))
+}
+
+func writeTaprootInputAsset(b *bytes.Buffer, asset wire.AssetInfo) {
+	_ = wire.WriteVarBytes(b, 0, []byte(asset.Name.Protocol))
+	_ = wire.WriteVarBytes(b, 0, []byte(asset.Name.Type))
+	_ = wire.WriteVarBytes(b, 0, []byte(asset.Name.Ticker))
+	_ = wire.WriteVarBytes(b, 0, []byte(asset.Amount.ToFormatString()))
+	_ = binary.Write(b, binary.LittleEndian, asset.BindingSat)
 }
 
 // calcHashInputAmts computes the hash digest of all the previous input scripts
@@ -225,10 +227,13 @@ type TxSigHashes struct {
 	TaprootSigHashMidState
 }
 
-// NewTxSigHashes computes, and returns the cached sighashes of the given
-// transaction.
+// NewTxSigHashes computes the legacy-format sighash midstates. A typed
+// native XAP transaction cannot use these output bytes; it returns nil.
 func NewTxSigHashes(tx *wire.MsgTx,
 	inputFetcher PrevOutputFetcher) *TxSigHashes {
+	if tx.IsNativeXAP() {
+		return nil
+	}
 
 	var (
 		sigHashes TxSigHashes
@@ -335,6 +340,9 @@ func NewHashCache(maxSize uint) *HashCache {
 // transaction.
 func (h *HashCache) AddSigHashes(tx *wire.MsgTx,
 	inputFetcher PrevOutputFetcher) {
+	if tx.IsNativeXAP() {
+		return // no typed native entries in the legacy TxID-only cache
+	}
 
 	h.Lock()
 	h.sigHashes[tx.TxHash()] = NewTxSigHashes(tx, inputFetcher)

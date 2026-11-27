@@ -40,7 +40,11 @@ func (mp *TxPool) CheckAnchorTxValid(tx *wire.MsgTx, isNew bool, txHeight int32)
 	log.Debugf("The locked txInfo: %v", txInfo)
 
 	// Check the locked tx is is not anchor in sats net
-	if info, _ := mp.cfg.FetchAnchorTx(txInfo.Utxo); info != nil {
+	info, err := mp.cfg.FetchAnchorTx(txInfo.Utxo)
+	if err != nil {
+		return fmt.Errorf("cannot verify anchor registration %s: %w", txInfo.Utxo, err)
+	}
+	if info != nil {
 		log.Errorf("The anchor is exist, anchorTx %s, utxo %s", info.AnchorTxid, txInfo.Utxo)
 		// 内存池不能再次接受同一个tx，必须返回错误
 		// if info.AnchorTxid == tx.TxID() {

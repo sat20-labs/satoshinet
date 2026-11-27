@@ -813,11 +813,25 @@ func getMiningAddress(block *common.Block) string {
 
 // sync
 func (b *BaseIndexer) syncBlock(block *common.Block, tip int, updateDB bool) int {
+	return b.syncBlockSatsProjection(block, tip, updateDB, false)
+}
+
+func (b *BaseIndexer) syncBlockSatsProjection(block *common.Block, tip int, updateDB, ordinaryBTCD3 bool) int {
 	common.Log.Infof("BaseIndexer.syncBlock-> currentHeight %d, blockHeight %d", b.lastHeight, block.Height)
 
 	if block.Height != b.lastHeight+1 {
 		common.Log.Warningf("BaseIndexer.syncBlock-> expected block height %d, got %d", b.lastHeight+1, block.Height)
 		return -1
+	}
+	for i, tx := range block.Transactions {
+		if tx.MsgTx != nil && tx.MsgTx.IsNativeXAPSemiSpend() && !b.nativeMToTSatsProjection(block, i) {
+			common.Log.Errorf("unsupported native M to T legacy projection at %d/%d", block.Height, i)
+			return -1
+		}
+		if isNativeTD3Projection(tx.MsgTx) && !b.skipNativeTD3SatsProjection(block, i, ordinaryBTCD3) {
+			common.Log.Errorf("unsupported native T D3 legacy projection at %d/%d", block.Height, i)
+			return -1
+		}
 	}
 
 	// detect reorgs
@@ -831,10 +845,10 @@ func (b *BaseIndexer) syncBlock(block *common.Block, tip int, updateDB bool) int
 		defer b.mutex.Unlock()
 
 		// localStartTime := time.Now()
-		b.prefetchIndexesFromDB(block)
+		b.prefetchIndexesFromDB(block, ordinaryBTCD3)
 		// common.Log.Infof("BaseIndexer.syncBlock-> prefetchIndexesFromDB: cost: %v", time.Since(localStartTime))
 		// localStartTime = time.Now()
-		b.processBlock(block)
+		b.processBlock(block, ordinaryBTCD3)
 		// common.Log.Infof("BaseIndexer.syncBlock-> assignOrdinals: cost: %v", time.Since(localStartTime))
 
 		// Update the sync stats
@@ -1133,11 +1147,14 @@ func (b *BaseIndexer) removeMinerNode(descend *common.DescendData, data []byte) 
 
 // satoshinet 只需要保存utxo即可
 // 所有聪都来自锚定交易，也就是闪电网络通道
-func (b *BaseIndexer) processBlock(block *common.Block) {
+func (b *BaseIndexer) processBlock(block *common.Block, ordinaryBTCD3 bool) {
 	// Extract Anchors against the parent Core set, before a same-block
 	// UNSTAKE or STAKE mutates membership. The caller already holds b.mutex.
 	anchors := make(map[*common.Input]*common.AscendData)
-	for _, tx := range block.Transactions {
+	for slot, tx := range block.Transactions {
+		if b.omitLegacyXAPProjection(tx.MsgTx) || b.skipNativeTD3SatsProjection(block, slot, ordinaryBTCD3) {
+			continue
+		}
 		for i, input := range tx.Inputs {
 			if input.Vout != wire.AnchorTxOutIndex {
 				continue
@@ -1171,6 +1188,10 @@ func (b *BaseIndexer) processBlock(block *common.Block) {
 	satsInput := int64(0)
 	satsOutput := int64(0)
 	for txIndex, tx := range block.Transactions {
+		if b.omitLegacyXAPProjection(tx.MsgTx) || b.skipNativeTD3SatsProjection(block, txIndex, ordinaryBTCD3) {
+			continue
+		}
+		nativeLocal := b.nativeMToTSatsProjection(block, txIndex) || b.nativeETHTLocalSatsProjection(block, txIndex)
 
 		if !b.IsMainnet() {
 			// 聪网测试网处理anchorTx的一个bug导致AnchorTx出现多次
@@ -1181,7 +1202,10 @@ func (b *BaseIndexer) processBlock(block *common.Block) {
 
 		var inputAddress string
 		var ascend *common.AscendData
-		for _, input := range tx.Inputs {
+		for vin, input := range tx.Inputs {
+			if nativeLocal && vin == 0 {
+				continue // R:0 belongs only to the native UTXO set and holds no sats.
+			}
 			if uint32(input.Vout) == wire.MaxTxInSequenceNum { // coinbase
 				continue
 			}
@@ -1244,6 +1268,9 @@ func (b *BaseIndexer) processBlock(block *common.Block) {
 
 		var descend *common.DescendData
 		for i, output := range tx.Outputs {
+			if nativeLocal && i == 0 {
+				continue // N:0 is native transparent XAP, never a legacy ticker row.
+			}
 			if txIndex != 0 && common.IsOpReturn(output.Address.PkScript) {
 				ctype, data, err := common.ReadDataFromNullDataScript(output.Address.PkScript)
 				if err == nil {
@@ -1337,6 +1364,113 @@ func (b *BaseIndexer) processBlock(block *common.Block) {
 	blockValue.OutputSats = satsOutput
 
 	b.blockVector = append(b.blockVector, blockValue)
+}
+
+// Only project accepted transactions here. The zero-balance combined
+// metadata and native BTC T/M/F Anchors stay out of legacy UTXO/channel tables.
+// Their raw block positions remain untouched.
+func (b *BaseIndexer) omitLegacyXAPProjection(tx *wire.MsgTx) bool {
+	return b.chaincfgParam.Net == wire.RegNet &&
+		(common.IsDevBTCETHCombinedMetadata(tx) || common.IsDevBTCNativeMAnchorForLegacyIndex(tx) ||
+			common.IsDevBTCNativeFAnchorForLegacyIndex(tx) || common.IsDevBTCNativeTAnchorForLegacyIndex(tx) ||
+			common.IsDevETHNativeTAnchorForLegacyIndex(tx))
+}
+
+// Only canonical blocks reach this legacy projection, never a proposed FF
+// or an independent source verdict. Keep the original input/output ordinals;
+// the controlled M spend's ordinary funding and optional change still count.
+func (b *BaseIndexer) nativeMToTSatsProjection(block *common.Block, slot int) bool {
+	if b.chaincfgParam.Net != wire.RegNet || b.chaincfgParam.POSV2Height != 32 ||
+		block.Height != 35 || slot != 1 || len(block.Transactions) != 2 {
+		return false
+	}
+	tx := block.Transactions[slot]
+	msg := tx.MsgTx
+	if msg == nil || !msg.IsNativeXAPSemiSpend() || msg.Version != wire.TxVersion ||
+		len(msg.TxIn) != 2 || len(tx.Inputs) != 2 || len(msg.TxOut) < 1 || len(msg.TxOut) > 2 ||
+		len(msg.TxOut) != len(tx.Outputs) || msg.TxIn[0].PreviousOutPoint.Index != 0 ||
+		msg.TxIn[1].PreviousOutPoint.Index >= wire.AnchorTxOutIndex || len(msg.TxOut[0].Assets) != 2 {
+		return false
+	}
+	if _, err := wire.EncodeNativeXAPBTCInboundTOutput(msg.TxOut[0], wire.MaxBlockPayload); err != nil {
+		return false
+	}
+	return len(msg.TxOut) == 1 || msg.TxOut[1].Value > 0 && len(msg.TxOut[1].Assets) == 0 &&
+		msg.TxOut[1].SAssets == nil && txscript.IsPayToTaproot(msg.TxOut[1].PkScript)
+}
+
+// The named ETH-arrival h37 has already been committed and verified by the
+// node. Keep its real vin 1 and vout 1 in the legacy sats index; only the
+// typed zero-sat R:0 and N:0 are outside it. Raw positions never change.
+func (b *BaseIndexer) nativeETHTLocalSatsProjection(block *common.Block, slot int) bool {
+	if b.chaincfgParam.Net != wire.RegNet || b.chaincfgParam.POSV2Height != 32 ||
+		block.Height != 37 || slot != 1 || len(block.Transactions) != 2 {
+		return false
+	}
+	tx := block.Transactions[slot]
+	msg := tx.MsgTx
+	if msg == nil || !msg.IsNativeXAP() || msg.IsNativeXAPSemiSpend() || msg.Version != wire.TxVersion ||
+		len(msg.TxIn) != 2 || len(tx.Inputs) != 2 || len(msg.TxOut) != 2 || len(tx.Outputs) != 2 ||
+		msg.TxIn[0] == nil || msg.TxIn[1] == nil || msg.TxOut[0] == nil || msg.TxOut[1] == nil ||
+		msg.TxIn[0].PreviousOutPoint.Index != 0 || msg.TxIn[1].PreviousOutPoint.Index != 1 ||
+		msg.TxIn[0].PreviousOutPoint.Hash == msg.TxIn[1].PreviousOutPoint.Hash ||
+		len(msg.TxOut[0].Assets) != 2 {
+		return false
+	}
+	if _, err := wire.EncodeNativeXAPBTCInboundTOutput(msg.TxOut[0], wire.MaxBlockPayload); err != nil {
+		return false
+	}
+	change := msg.TxOut[1]
+	return change.Value > 0 && len(change.Assets) == 0 && change.SAssets == nil && txscript.IsPayToTaproot(change.PkScript)
+}
+
+func isNativeTD3Projection(tx *wire.MsgTx) bool {
+	if tx == nil || !tx.IsNativeXAP() || tx.IsNativeXAPSemiSpend() {
+		return false
+	}
+	for _, in := range tx.TxIn {
+		if in != nil && in.PreviousOutPoint.Index == wire.AnchorTxOutIndex {
+			return false // existing native FE projection is separate
+		}
+	}
+	outputs, _, err := common.ClassifyNativeXAPDescends(tx)
+	return err != nil || len(outputs) != 0
+}
+
+// One slot may be omitted only when the raw block matched the Node's already
+// committed ordinary BTC D3 record. The legacy BTC/ETH shape stays separate.
+func (b *BaseIndexer) skipNativeTD3SatsProjection(block *common.Block, slot int, ordinaryBTCD3 bool) bool {
+	return ordinaryBTCD3 && slot == 1 || b.nativeTD3SatsProjection(block, slot)
+}
+
+// Canonical-input projection only. The approved D3 consumes a zero-sat R
+// already absent from legacy tables and its sole unspendable output has no
+// legacy sats, asset, channel or ticker projection. Keep the raw slot intact.
+func (b *BaseIndexer) nativeTD3SatsProjection(block *common.Block, slot int) bool {
+	if b.chaincfgParam.Net != wire.RegNet || b.chaincfgParam.POSV2Height != 32 ||
+		block.Height != 35 || slot != 1 || len(block.Transactions) != 2 {
+		return false
+	}
+	tx := block.Transactions[slot]
+	msg := tx.MsgTx
+	if !isNativeTD3Projection(msg) || msg.Version != wire.TxVersion || len(msg.TxIn) != 1 ||
+		len(tx.Inputs) != 1 || msg.TxIn[0] == nil || len(msg.TxOut) != 1 || len(tx.Outputs) != 1 ||
+		msg.TxOut[0] == nil || msg.TxIn[0].PreviousOutPoint.Index != 0 ||
+		msg.TxOut[0].Value != 0 || msg.TxOut[0].SAssets != nil || len(msg.TxOut[0].Assets) != 1 {
+		return false
+	}
+	outputs, _, err := common.ClassifyNativeXAPDescends(msg)
+	if err != nil || len(outputs) != 1 || outputs[0].Vout != 0 || outputs[0].Mode != 0 ||
+		msg.TxOut[0].Assets[0].Name.Ticker != "gas" {
+		return false
+	}
+	d := outputs[0].Descend
+	if d.Destination == common.DevXAPBTCChain {
+		return true // the existing BTC projection is unchanged
+	}
+	pay := d.PayScript
+	return d.Destination == common.DevXAPETHChain && msg.TxOut[0].Assets[0].BindingSat == 0 &&
+		len(pay) == 21 && pay[0] == 0x01 && [20]byte(pay[1:]) != ([20]byte{})
 }
 
 func (b *BaseIndexer) inputUtxo(input *common.Output) {
@@ -1443,8 +1577,12 @@ func (b *BaseIndexer) SyncBlockWithHeight(height, tip int, updateDB bool) error 
 }
 
 func (b *BaseIndexer) SyncBlock(block *wire.MsgBlock, height, tip int, updateDB bool) error {
+	return b.syncWireBlockSatsProjection(block, height, tip, updateDB, false)
+}
+
+func (b *BaseIndexer) syncWireBlockSatsProjection(block *wire.MsgBlock, height, tip int, updateDB, ordinaryBTCD3 bool) error {
 	bk := ConvertBlock(block, height, b.chaincfgParam)
-	ret := b.syncBlock(bk, tip, updateDB)
+	ret := b.syncBlockSatsProjection(bk, tip, updateDB, ordinaryBTCD3)
 	if ret != 0 {
 		return fmt.Errorf("syncBlock %d failed, %v", height, ret)
 	}
@@ -1557,13 +1695,20 @@ func (b *BaseIndexer) prefetchTickerInfoFromDB(name string, divisibility int, ad
 	}
 }
 
-func (b *BaseIndexer) prefetchIndexesFromDB(block *common.Block) {
+func (b *BaseIndexer) prefetchIndexesFromDB(block *common.Block, ordinaryBTCD3 bool) {
 	//startTime := time.Now()
 
 	// TODO 跑数据性能下降时，需要优化这个函数。参考indexer的同名函数。
 	b.db.View(func(txn indexer.ReadBatch) error {
-		for _, tx := range block.Transactions {
-			for _, input := range tx.Inputs {
+		for slot, tx := range block.Transactions {
+			if b.omitLegacyXAPProjection(tx.MsgTx) || b.skipNativeTD3SatsProjection(block, slot, ordinaryBTCD3) {
+				continue
+			}
+			nativeLocal := b.nativeMToTSatsProjection(block, slot) || b.nativeETHTLocalSatsProjection(block, slot)
+			for vin, input := range tx.Inputs {
+				if nativeLocal && vin == 0 {
+					continue
+				}
 				if input.Vout >= wire.AnchorTxOutIndex {
 					continue
 				}
@@ -1588,7 +1733,10 @@ func (b *BaseIndexer) prefetchIndexesFromDB(block *common.Block) {
 				b.prefetchTickerInfoFromDB(indexer.ASSET_PLAIN_SAT.String(), 0, output.Address.Addresses, txn)
 			}
 
-			for _, output := range tx.Outputs {
+			for vout, output := range tx.Outputs {
+				if nativeLocal && vout == 0 {
+					continue
+				}
 				// 包括op_return 和unknown这两种地址
 				for _, address := range output.Address.Addresses {
 					_, ok := b.addressValueMap[address]

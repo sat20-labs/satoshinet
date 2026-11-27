@@ -233,6 +233,10 @@ const (
 	ErrInvalidEVMBlock
 
 	ErrOrdinalsNotAllowed
+
+	// ErrDevXAPCombinedInvalid refuses an invalid combined registration
+	// against the current evidence without caching rejection by SN hash.
+	ErrDevXAPCombinedInvalid
 )
 
 // Map of ErrorCode values back to their constant names for pretty printing.
@@ -282,6 +286,7 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrPrevBlockNotBest:          "ErrPrevBlockNotBest",
 	ErrAnchorTXVerifyFailed:      "ErrAnchorTXVerifyFailed",
 	ErrInvalidEVMBlock:           "ErrInvalidEVMBlock",
+	ErrDevXAPCombinedInvalid:     "ErrDevXAPCombinedInvalid",
 }
 
 // String returns the ErrorCode as a human-readable name.

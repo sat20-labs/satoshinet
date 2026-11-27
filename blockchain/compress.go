@@ -5,6 +5,8 @@
 package blockchain
 
 import (
+	"math"
+
 	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/btcec"
 	"github.com/sat20-labs/satoshinet/txscript"
@@ -105,6 +107,23 @@ func deserializeVLQ(serialized []byte) (uint64, int) {
 	}
 
 	return n, size
+}
+
+// A stored output field must terminate without overflowing its uint64. Check
+// that the next byte can be shifted in before applying the continuation bias.
+func deserializeVLQChecked(serialized []byte) (uint64, int, error) {
+	var n uint64
+	for i, b := range serialized {
+		n = n<<7 | uint64(b&0x7f)
+		if b&0x80 == 0 {
+			return n, i + 1, nil
+		}
+		if n >= math.MaxUint64>>7 {
+			return 0, i + 1, errDeserialize("VLQ overflows uint64")
+		}
+		n++
+	}
+	return 0, len(serialized), errDeserialize("unterminated VLQ")
 }
 
 // -----------------------------------------------------------------------------
@@ -269,28 +288,29 @@ func compressedScriptSize(pkScript []byte) int {
 // decodeCompressedScriptSize treats the passed serialized bytes as a compressed
 // script, possibly followed by other data, and returns the number of bytes it
 // occupies taking into account the special encoding of the script size by the
-// domain specific compression algorithm described above.
+// domain specific compression algorithm described above. It returns zero for
+// malformed or truncated data; an encoded empty script occupies one byte.
 func decodeCompressedScriptSize(serialized []byte) int {
-	scriptSize, bytesRead := deserializeVLQ(serialized)
-	if bytesRead == 0 {
+	scriptCode, bytesRead, err := deserializeVLQChecked(serialized)
+	if err != nil {
 		return 0
 	}
 
-	switch scriptSize {
-	case cstPayToPubKeyHash:
-		return 21
-
-	case cstPayToScriptHash:
-		return 21
-
+	var scriptSize uint64
+	switch scriptCode {
+	case cstPayToPubKeyHash, cstPayToScriptHash:
+		scriptSize = 20
 	case cstPayToPubKeyComp2, cstPayToPubKeyComp3, cstPayToPubKeyUncomp4,
 		cstPayToPubKeyUncomp5:
-		return 33
+		scriptSize = 32
+	default:
+		scriptSize = scriptCode - numSpecialScripts
 	}
 
-	scriptSize -= numSpecialScripts
-	scriptSize += uint64(bytesRead)
-	return int(scriptSize)
+	if scriptSize > uint64(len(serialized)-bytesRead) {
+		return 0
+	}
+	return bytesRead + int(scriptSize)
 }
 
 // putCompressedScript compresses the passed script according to the domain
@@ -343,9 +363,9 @@ func putCompressedScript(target, pkScript []byte) int {
 // passed compressed script according to the domain specific compression
 // algorithm described above.
 //
-// NOTE: The script parameter must already have been proven to be long enough
-// to contain the number of bytes returned by decodeCompressedScriptSize or it
-// will panic.  This is acceptable since it is only an internal function.
+// NOTE: The script parameter must already have been proven to contain a
+// complete compressed script by decodeCompressedScriptSize before calling
+// this internal function.
 func decompressScript(compressedPkScript []byte) []byte {
 	// In practice this function will not be called with a zero-length or
 	// nil script since the nil script encoding includes the length, however
@@ -476,14 +496,14 @@ func deserializeString(compressedString []byte) (string, int) {
 }
 
 func deserializeStringChecked(compressedString []byte) (string, int, error) {
-	if len(compressedString) == 0 {
-		return "", 0, errDeserialize("unexpected end of data before string size")
+	stringSize, bytesRead, err := deserializeVLQChecked(compressedString)
+	if err != nil {
+		return "", bytesRead, err
 	}
-	stringSize, bytesRead := deserializeVLQ(compressedString)
-	end := bytesRead + int(stringSize)
-	if end < bytesRead || end > len(compressedString) {
+	if stringSize > uint64(len(compressedString)-bytesRead) {
 		return "", bytesRead, errDeserialize("unexpected end of data in string")
 	}
+	end := bytesRead + int(stringSize)
 	return string(compressedString[bytesRead:end]), end, nil
 }
 
@@ -654,68 +674,52 @@ func putCompressedTxOut(target []byte, amount uint64, assets wire.TxAssets, pkSc
 // by other data, into its uncompressed amount and script and returns them along
 // with the number of bytes they occupied prior to decompression.
 func decodeCompressedTxOut(serialized []byte) (uint64, wire.TxAssets, []byte, int, error) {
-	// Deserialize the compressed amount and ensure there are bytes
-	// remaining for the compressed script.
-	compressedAmount, bytesRead := deserializeVLQ(serialized)
-	if bytesRead >= len(serialized) {
-		return 0, nil, nil, bytesRead, errDeserialize("unexpected end of " +
-			"data after compressed amount")
+	compressedAmount, bytesRead, err := deserializeVLQChecked(serialized)
+	if err != nil {
+		return 0, nil, nil, bytesRead, err
 	}
 	offset := bytesRead
 
-	assetsCount, bytesRead := deserializeVLQ(serialized[offset:])
+	assetsCount, bytesRead, err := deserializeVLQChecked(serialized[offset:])
 	offset += bytesRead
-	if offset >= len(serialized) {
+	if err != nil {
+		return 0, nil, nil, offset, err
+	}
+	// Four string lengths and BindingSat take at least five bytes per
+	// asset; the compressed script takes at least one more.
+	if remaining := len(serialized) - offset; remaining == 0 || assetsCount > uint64((remaining-1)/5) {
 		return 0, nil, nil, offset, errDeserialize("unexpected end of " +
 			"data after assets count")
 	}
 	txAssets := wire.TxAssets{}
-	for i := 0; i < int(assetsCount); i++ {
+	for i := uint64(0); i < assetsCount; i++ {
 		assetProtocol, bytesRead, err := deserializeStringChecked(serialized[offset:])
 		if err != nil {
 			return 0, nil, nil, offset + bytesRead, err
 		}
 		offset += bytesRead
-		if offset >= len(serialized) {
-			return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-				"data after asset name protocol")
-		}
-
 		assetType, bytesRead, err := deserializeStringChecked(serialized[offset:])
 		if err != nil {
 			return 0, nil, nil, offset + bytesRead, err
 		}
 		offset += bytesRead
-		if offset >= len(serialized) {
-			return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-				"data after asset name type")
-		}
-
 		assetTicker, bytesRead, err := deserializeStringChecked(serialized[offset:])
 		if err != nil {
 			return 0, nil, nil, offset + bytesRead, err
 		}
 		offset += bytesRead
-		if offset >= len(serialized) {
-			return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-				"data after asset name ticker")
-		}
-
 		assetAmount, bytesRead, err := deserializeStringChecked(serialized[offset:])
 		if err != nil {
 			return 0, nil, nil, offset + bytesRead, err
 		}
 		offset += bytesRead
-		if offset >= len(serialized) {
-			return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-				"data after asset amount")
-		}
-
-		assetBindingSat, bytesRead := deserializeVLQ(serialized[offset:])
+		assetBindingSat, bytesRead, err := deserializeVLQChecked(serialized[offset:])
 		offset += bytesRead
-		if offset >= len(serialized) {
-			return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-				"data after asset bindingsat")
+		if err != nil {
+			return 0, nil, nil, offset, err
+		}
+		if assetBindingSat > math.MaxUint32 {
+			return 0, nil, nil, offset, errDeserialize("asset BindingSat overflows uint32")
 		}
 
 		amt, err := common.NewDecimalFromFormatString(assetAmount)
@@ -738,9 +742,8 @@ func decodeCompressedTxOut(serialized []byte) (uint64, wire.TxAssets, []byte, in
 	// Decode the compressed script size and ensure there are enough bytes
 	// left in the slice for it.
 	scriptSize := decodeCompressedScriptSize(serialized[offset:])
-	if len(serialized[offset:]) < scriptSize {
-		return 0, nil, nil, offset, errDeserialize("unexpected end of " +
-			"data after script size")
+	if scriptSize == 0 {
+		return 0, nil, nil, offset, errDeserialize("invalid or truncated compressed script")
 	}
 
 	// Decompress and return the amount and script.

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"container/heap"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/sat20-labs/satoshinet/anchortx"
@@ -545,6 +546,18 @@ func NewBlkTmplGenerator(policy *Policy, params *chaincfg.Params,
 //	|  <= policy.BlockMinSize)          |   |
 //	 -----------------------------------  --
 func (g *BlkTmplGenerator) NewBlockTemplate(payToAddress btcutil.Address) (*BlockTemplate, error) {
+	tmpl, err := g.newBlockTemplate(payToAddress, true)
+	if blockchain.IsDevXAPCombinedValidationError(err) {
+		// A stale or now invalid BTC registration must not stop ordinary
+		// block assembly. Retry once without development metadata.
+		if fallback, fallbackErr := g.newBlockTemplate(payToAddress, false); fallbackErr == nil {
+			return fallback, nil
+		}
+	}
+	return tmpl, err
+}
+
+func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includeDevXAP bool) (*BlockTemplate, error) {
 	// Extend the most recently known best block.
 	best := g.chain.BestSnapshot()
 	nextBlockHeight := best.Height + 1
@@ -616,12 +629,24 @@ func (g *BlkTmplGenerator) NewBlockTemplate(payToAddress btcutil.Address) (*Bloc
 
 	contractPrefix := contractPrefix(g.chainParams)
 	anchorFundingUtxos := make(map[string]*chainhash.Hash)
+	var devXAPRegistrations []*btcutil.Tx
 
 mempoolLoop:
 	for _, txDesc := range sourceTxns {
 		// A block can't have more than one coinbase or contain
 		// non-finalized transactions.
 		tx := txDesc.Tx
+		if g.chainParams.Net == wire.RegNet && common.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
+			if includeDevXAP && g.chain.DevXAPCombinedEnabled() && g.chainParams.POSV2Active(nextBlockHeight) {
+				devXAPRegistrations = append(devXAPRegistrations, tx)
+			}
+			continue // never use legacy Anchor parsing or fee policy
+		}
+		// Reject unprepared XAP registration candidates before invoking
+		// legacy Anchor source lookup, dependency selection or fee policy.
+		if common.HasDevXAPCombinedHint(tx.MsgTx()) || common.HasXAPDescendD3Hint(tx.MsgTx()) {
+			continue
+		}
 		if !contractsActive && contractapi.IsContractTx(tx.MsgTx(), contractPrefix) {
 			continue
 		}
@@ -839,20 +864,6 @@ mempoolLoop:
 			continue
 		}
 
-		// Skip free transactions once the block is larger than the
-		// minimum block size.
-		// Protocol candidates defer the fee decision until validation succeeds.
-		if !prioItem.protocolFeeCandidate && shouldSkipLowFeeTx(prioItem, sortedByFee, blockPlusTxWeight, g.policy) {
-
-			log.Debugf("Skipping tx %s with fee %d "+
-				"< TxMinFreeFee %d and block weight %d >= "+
-				"minBlockWeight %d", tx.Hash(), prioItem.feePerKB,
-				g.policy.TxMinFreeFee, blockPlusTxWeight,
-				g.policy.BlockMinWeight)
-			logSkippedDeps(tx, deps)
-			continue
-		}
-
 		// Prioritize by fee per kilobyte once the block is larger than
 		// the priority size or there are no more high-priority
 		// transactions.
@@ -892,7 +903,7 @@ mempoolLoop:
 				continue
 			}
 		}
-		_, _, err = blockchain.CheckTransactionInputs(tx, true, nextBlockHeight,
+		validatedFee, validatedFeeAssets, err := blockchain.CheckTransactionInputs(tx, true, nextBlockHeight,
 			blockUtxos, g.chainParams)
 		if err != nil {
 			log.Debugf("Skipping tx %s due to error in "+
@@ -912,7 +923,13 @@ mempoolLoop:
 			}
 		}
 		if prioItem.anchorFundingUtxo != "" {
-			if info, _ := g.chain.FetchAnchorTx(prioItem.anchorFundingUtxo); info != nil {
+			info, err := g.chain.FetchAnchorTx(prioItem.anchorFundingUtxo)
+			if err != nil {
+				log.Warnf("Skipping anchor: cannot verify registration %s: %v", prioItem.anchorFundingUtxo, err)
+				logSkippedDeps(tx, deps)
+				continue
+			}
+			if info != nil {
 				log.Debugf("Skipping already anchored funding utxo %s", prioItem.anchorFundingUtxo)
 				logSkippedDeps(tx, deps)
 				continue
@@ -927,11 +944,24 @@ mempoolLoop:
 		if prioItem.protocolFeeCandidate {
 			prioItem.protocolFeeExempt = prioItem.anchorFundingUtxo != "" ||
 				blockchain.CheckDeAnchorFeeExemption(tx.MsgTx(), blockUtxos, g.chainParams) == nil
-			if shouldSkipLowFeeTx(prioItem, sortedByFee, blockPlusTxWeight, g.policy) {
-				log.Debugf("Skipping low-fee tx %s without validated protocol exemption", tx.Hash())
-				logSkippedDeps(tx, deps)
-				continue
-			}
+		}
+		// Cached descriptors can order candidates, but never determine
+		// fee sufficiency or a protocol exemption.
+		prioItem.fee = validatedFee
+		if shouldSkipLowFeeTx(prioItem, sortedByFee, blockPlusTxWeight, g.policy) {
+			log.Debugf("Skipping tx %s with validated fee %d below the template fee floor", tx.Hash(), validatedFee)
+			logSkippedDeps(tx, deps)
+			continue
+		}
+
+		// The parent-bound validation result, not the mempool descriptor,
+		// determines the actual coinbase reward. Keep sats and asset
+		// fees separate and abort on invalid aggregation, as block validation does.
+		if validatedFee < 0 || totalFees+validatedFee < totalFees {
+			return nil, fmt.Errorf("template fee overflow for %s", tx.Hash())
+		}
+		if err := totalFeeAssets.Merge(validatedFeeAssets); err != nil {
+			return nil, fmt.Errorf("template fee asset aggregation for %s: %w", tx.Hash(), err)
 		}
 
 		// Spend the transaction inputs in the block utxo view and add
@@ -949,11 +979,8 @@ mempoolLoop:
 		}
 		blockWeight += txWeight
 		blockSigOpCost += int64(sigOpCost)
-		totalFees += prioItem.fee
-		if len(prioItem.feeAssets) > 0 {
-			totalFeeAssets.Merge(prioItem.feeAssets)
-		}
-		txFees = append(txFees, prioItem.fee)
+		totalFees += validatedFee
+		txFees = append(txFees, validatedFee)
 		txSigOpCosts = append(txSigOpCosts, int64(sigOpCost))
 
 		log.Debugf("Adding tx %s (priority %.2f, feePerKB %d)",
@@ -983,12 +1010,71 @@ mempoolLoop:
 		}
 		blockWeight += addedWeight
 		blockSigOpCost += addedSigOps
-		totalFees += addedFees
-		if len(addedFeeAssets) > 0 {
-			totalFeeAssets.Merge(addedFeeAssets)
+		if addedFees < 0 || totalFees+addedFees < totalFees {
+			return nil, fmt.Errorf("template contract result fee overflow")
 		}
+		if err := totalFeeAssets.Merge(addedFeeAssets); err != nil {
+			return nil, fmt.Errorf("template contract result fee asset aggregation: %w", err)
+		}
+		totalFees += addedFees
 		txFees = append(txFees, resultTxFees...)
 		txSigOpCosts = append(txSigOpCosts, resultTxSigOps...)
+	}
+
+	// This development miner selects at most one R per template and
+	// bounds source retries. Individual failures leave no poisoned host
+	// entry in the local pool and do not block other candidates or normal
+	// work. Block validation below still checks the actual final slot.
+	var selectedDevXAP *btcutil.Tx
+	devProbes := 0
+	for _, tx := range devXAPRegistrations {
+		txWeight := uint32(blockchain.GetTransactionWeight(tx))
+		sigOpCost := int64(blockchain.CountSigOps(tx)) * blockchain.WitnessScaleFactor
+		weight := blockWeight + txWeight
+		if weight < blockWeight || weight >= g.policy.BlockMaxWeight ||
+			blockSigOpCost+sigOpCost > blockchain.MaxBlockSigOpsCost {
+			continue
+		}
+		if devProbes == 2 {
+			break
+		}
+		devProbes++
+		p, err := g.chain.PrepareDevXAPCombinedRelay(tx)
+		if g.chain.BestSnapshot().Hash != best.Hash {
+			return nil, blockchain.ErrDevXAPCombinedUnavailable
+		}
+		if err == nil {
+			_, _, err = p.Check(tx)
+		}
+		if err != nil {
+			if !blockchain.IsDevXAPCombinedValidationError(err) {
+				return nil, err
+			}
+			g.dropDevXAPTemplateTx(tx)
+			continue
+		}
+		// R is ordinary noncontract metadata. Keep it before the first
+		// contract work/result at the exact same slot in the fee arrays.
+		slot := len(blockTxns)
+		if contractsActive {
+			for i, chosen := range blockTxns[1:] {
+				_, found, err := contractengine.ClassifyTxForBlockOrder(chosen.MsgTx(), g.chainParams)
+				if err != nil {
+					return nil, err
+				}
+				if found {
+					slot = i + 1
+					break
+				}
+			}
+		}
+		selectedDevXAP = tx
+		blockTxns = slices.Insert(blockTxns, slot, tx)
+		blockWeight = weight
+		blockSigOpCost += sigOpCost
+		txFees = slices.Insert(txFees, slot, 0)
+		txSigOpCosts = slices.Insert(txSigOpCosts, slot, sigOpCost)
+		break
 	}
 
 	if len(blockTxns) <= 1 {
@@ -1055,6 +1141,10 @@ mempoolLoop:
 	block := btcutil.NewBlock(&msgBlock)
 	block.SetHeight(nextBlockHeight)
 	if err := g.chain.CheckConnectBlockTemplate(block); err != nil {
+		if selectedDevXAP != nil && blockchain.IsDevXAPCombinedValidationError(err) &&
+			g.chain.BestSnapshot().Hash == best.Hash {
+			g.dropDevXAPTemplateTx(selectedDevXAP)
+		}
 		return nil, err
 	}
 
@@ -1069,6 +1159,30 @@ mempoolLoop:
 		ValidPayAddress:   payToAddress != nil,
 		WitnessCommitment: witnessCommitment,
 	}, nil
+}
+
+// dropDevXAPTemplateTx removes only a stale, nonauthoritative pool
+// candidate; it may be submitted again with new source evidence.
+func (g *BlkTmplGenerator) dropDevXAPTemplateTx(tx *btcutil.Tx) {
+	if pool, ok := g.txSource.(interface{ RemoveStaleDevXAPCombined(*wire.MsgTx) }); ok {
+		pool.RemoveStaleDevXAPCombined(tx.MsgTx())
+	}
+}
+
+// DiscardDevXAPTemplateRegistrations drops only development metadata
+// from a refused proposal's local pool. This writes no rejection cache.
+func (g *BlkTmplGenerator) DiscardDevXAPTemplateRegistrations(block *wire.MsgBlock) bool {
+	if !g.chain.DevXAPCombinedEnabled() || block == nil {
+		return false
+	}
+	discarded := false
+	for _, tx := range block.Transactions {
+		if common.IsDevBTCETHCombinedMetadata(tx) {
+			g.dropDevXAPTemplateTx(btcutil.NewTx(tx))
+			discarded = true
+		}
+	}
+	return discarded
 }
 
 func (g *BlkTmplGenerator) addContractResultsToTemplate(blockTxns *[]*btcutil.Tx,
@@ -1136,12 +1250,15 @@ func (g *BlkTmplGenerator) addContractResultsToTemplate(blockTxns *[]*btcutil.Tx
 		*blockTxns = append(*blockTxns, tx)
 		weightAdded += txWeight
 		sigOpsAdded += int64(sigOpCost)
+		if txFee < 0 || feesAdded+txFee < feesAdded {
+			return 0, 0, nil, nil, 0, nil, fmt.Errorf("contract RESULT fee overflow")
+		}
+		if err := feeAssetsAdded.Merge(feeAssets); err != nil {
+			return 0, 0, nil, nil, 0, nil, fmt.Errorf("contract RESULT fee asset aggregation: %w", err)
+		}
 		feesAdded += txFee
 		txFeesAdded = append(txFeesAdded, txFee)
 		txSigOpsAdded = append(txSigOpsAdded, int64(sigOpCost))
-		if len(feeAssets) > 0 {
-			feeAssetsAdded.Merge(feeAssets)
-		}
 	}
 	return weightAdded, sigOpsAdded, txFeesAdded, txSigOpsAdded, feesAdded, feeAssetsAdded, nil
 }

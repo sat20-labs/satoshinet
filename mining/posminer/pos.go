@@ -2,9 +2,11 @@ package posminer
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/btcutil"
 	peerpkg "github.com/sat20-labs/satoshinet/peer"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -12,7 +14,24 @@ import (
 
 func (vm *ValidatorManager) generatePOSBlock() error {
 	vm.posCandidateMutex.Lock()
-	defer vm.posCandidateMutex.Unlock()
+	devXAP := vm.cfg.Chain.DevXAPCombinedEnabled()
+	if devXAP {
+		if vm.posCandidateBusy {
+			vm.posCandidateMutex.Unlock()
+			return fmt.Errorf("another development POS candidate is being prepared")
+		}
+		vm.posCandidateBusy = true
+		vm.posCandidateMutex.Unlock()
+		// Only this owner accesses posCandidate until the short locked
+		// release. Source preparation and peer work must run unlocked.
+		defer func() {
+			vm.posCandidateMutex.Lock()
+			vm.posCandidateBusy = false
+			vm.posCandidateMutex.Unlock()
+		}()
+	} else {
+		defer vm.posCandidateMutex.Unlock()
+	}
 	if !vm.cfg.IsCurrent() || !vm.cfg.Chain.POSReady() {
 		return fmt.Errorf("POS node is not ready")
 	}
@@ -30,12 +49,22 @@ func (vm *ValidatorManager) generatePOSBlock() error {
 		vm.posCandidate = candidate
 	}
 	block := vm.posCandidate
+	if devXAP && (block.Header.PrevBlock != best.Hash || vm.cfg.Chain.BestSnapshot().Hash != best.Hash) {
+		vm.posCandidate = nil
+		return blockchain.ErrDevXAPCombinedUnavailable
+	}
 	bootstrap, err := seq.POSBootstrap(int(best.Height + 1))
 	if err != nil {
 		return err
 	}
 	if vm.localValidatorId == bootstrap {
 		_, err := vm.cfg.Chain.ApprovePOSBlock(block, vm.localValidatorId, vm.Sign)
+		if blockchain.IsDevXAPCombinedValidationError(err) {
+			if vm.cfg.Chain.BestSnapshot().Hash == best.Hash {
+				vm.cfg.PosMiner.g.DiscardDevXAPTemplateRegistrations(block)
+			}
+			vm.posCandidate = nil
+		}
 		return err
 	}
 	if myself.Father == nil {
@@ -54,6 +83,10 @@ func (vm *ValidatorManager) generatePOSBlock() error {
 		return err
 	}
 	if err := father.SendMineBlockAndWait(4*time.Second, wire.CmdBlock, buf.Bytes(), sig); err != nil {
+		if devXAP && vm.cfg.Chain.BestSnapshot().Hash == best.Hash &&
+			vm.cfg.PosMiner.g.DiscardDevXAPTemplateRegistrations(block) {
+			vm.posCandidate = nil
+		}
 		return err
 	}
 	// ACK carries no approval signature. Ordinary inventory/download supplies
@@ -69,6 +102,9 @@ func (vm *ValidatorManager) onPOSBlockGenerated(peer *peerpkg.Peer, msg *wire.Ms
 	reason := ""
 	if err != nil {
 		code = wire.RejectInvalid
+		if errors.Is(err, blockchain.ErrDevXAPCombinedUnavailable) {
+			code = wire.RejectNonstandard // non-success, retryable local readiness
+		}
 		reason = err.Error()
 	}
 	peer.QueueMessage(wire.NewMsgMineAckWithCode(msg.Nonce, code, reason), nil)
@@ -94,7 +130,7 @@ func (vm *ValidatorManager) handlePOSCandidate(peer *peerpkg.Peer, msg *wire.Msg
 	// ACK loss may cause a retry after the sorter moved. Return success only
 	// for this exact canonical block; normal sync supplies its approved bytes.
 	if stored, err := vm.cfg.Chain.BlockByHash(&hash); err == nil && stored.Height() == height {
-		return nil
+		return vm.cfg.Chain.CheckDevXAPStoredProposal(stored.MsgBlock(), candidate)
 	}
 	best := vm.cfg.Chain.BestSnapshot()
 	seq, myself, err := vm.currentMiningState()

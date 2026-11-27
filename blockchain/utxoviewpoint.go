@@ -5,7 +5,9 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
+	"unsafe"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -35,6 +37,10 @@ const (
 	// know we do not need to commit them.  It is always safe to not mark
 	// tfFresh if that condition is not guaranteed.
 	tfFresh
+
+	// tfNativeXAPTransparent identifies a native T birth. The public assets
+	// themselves have no such flag or distinguishing shape.
+	tfNativeXAPTransparent
 )
 
 // UtxoEntry houses details about an individual transaction output in a utxo
@@ -51,7 +57,8 @@ type UtxoEntry struct {
 	amount      int64
 	txAssets    wire.TxAssets
 	pkScript    []byte // The public key script for the output.
-	blockHeight int32  // Height of block containing tx.
+	sAssets     *wire.SOutput
+	blockHeight int32 // Height of block containing tx.
 
 	// packedFlags contains additional info about output such as whether it
 	// is a coinbase, whether it is spent, and whether it has been modified
@@ -79,7 +86,11 @@ func (entry *UtxoEntry) memoryUsage() uint64 {
 		return 0
 	}
 
-	return baseEntrySize + uint64(cap(entry.pkScript))
+	size := baseEntrySize + uint64(cap(entry.pkScript))
+	if s := entry.sAssets; s != nil {
+		size += uint64(unsafe.Sizeof(*s)) + uint64(cap(s.Disclosure)) + uint64(cap(s.Recovery))
+	}
+	return size
 }
 
 // IsCoinBase returns whether or not the output was contained in a coinbase
@@ -117,27 +128,81 @@ func (entry *UtxoEntry) Amount() int64 {
 }
 
 func (entry *UtxoEntry) TxAssets() wire.TxAssets {
+	if entry.IsNativeXAPTransparent() {
+		return entry.txAssets.Clone()
+	}
 	return entry.txAssets
+}
+
+// IsNativeXAPTransparent reports local native T provenance, not a script,
+// ticker or spendability judgment.
+func (entry *UtxoEntry) IsNativeXAPTransparent() bool {
+	return entry != nil && entry.packedFlags&tfNativeXAPTransparent != 0
+}
+
+// markNativeXAPTransparent is reserved for a checked native birth, not a
+// generic TxOut or asset projection.
+func (entry *UtxoEntry) markNativeXAPTransparent() {
+	entry.pkScript = bytes.Clone(entry.pkScript)
+	entry.packedFlags |= tfNativeXAPTransparent
+}
+
+// SAssets returns the native typed payload, or nil for ordinary outputs.
+// A caller does not own the UTXO entry's original storage.
+func (entry *UtxoEntry) SAssets() *wire.SOutput {
+	return entry.sAssets.Clone()
 }
 
 // PkScript returns the public key script for the output.
 func (entry *UtxoEntry) PkScript() []byte {
+	if entry.sAssets != nil || entry.IsNativeXAPTransparent() {
+		return bytes.Clone(entry.pkScript)
+	}
 	return entry.pkScript
 }
 
-// Clone returns a shallow copy of the utxo entry.
+// Clone preserves the ordinary script-sharing behavior and owns the typed
+// native output data, including the script that binds the actual output.
 func (entry *UtxoEntry) Clone() *UtxoEntry {
 	if entry == nil {
 		return nil
 	}
 
-	return &UtxoEntry{
-		amount:      entry.amount,
-		txAssets:    entry.txAssets.Clone(),
-		pkScript:    entry.pkScript,
-		blockHeight: entry.blockHeight,
-		packedFlags: entry.packedFlags,
+	copyOf := *entry
+	copyOf.txAssets = entry.txAssets.Clone()
+	copyOf.sAssets = entry.sAssets.Clone()
+	copyOf.pkScript = entry.PkScript()
+	return &copyOf
+}
+
+// replaceOutput updates both alternatives. An ordinary replacement cannot
+// retain the previous output's native provenance or payload.
+func (entry *UtxoEntry) replaceOutput(out *wire.TxOut, ownScript bool) {
+	entry.packedFlags &^= tfNativeXAPTransparent
+	entry.amount = out.Value
+	entry.txAssets = out.Assets.Clone()
+	entry.sAssets = out.SAssets.Clone()
+	entry.pkScript = out.PkScript
+	if ownScript {
+		// Preserve the cache's exact-capacity script copy and accounting.
+		entry.pkScript = make([]byte, len(out.PkScript))
+		copy(entry.pkScript, out.PkScript)
+	} else if entry.sAssets != nil {
+		entry.pkScript = bytes.Clone(entry.pkScript)
 	}
+}
+
+func (entry *UtxoEntry) spentOutput() SpentTxOut {
+	return SpentTxOut{Amount: entry.amount, Assets: entry.txAssets.Clone(), SAssets: entry.sAssets.Clone(),
+		PkScript: entry.PkScript(), Height: entry.blockHeight, IsCoinBase: entry.IsCoinBase(),
+		NativeT: entry.IsNativeXAPTransparent()}
+}
+
+func rejectLegacyNativeMInput(entry *UtxoEntry) error {
+	if entry != nil && (entry.sAssets != nil || entry.IsNativeXAPTransparent()) {
+		return ruleError(ErrBadTxInput, "native XAP typed output cannot be spent by legacy validation")
+	}
+	return nil
 }
 
 // NewUtxoEntry returns a new UtxoEntry built from the arguments.
@@ -148,13 +213,9 @@ func NewUtxoEntry(
 		cbFlag |= tfCoinBase
 	}
 
-	return &UtxoEntry{
-		amount:      txOut.Value,
-		txAssets:    txOut.Assets.Clone(),
-		pkScript:    txOut.PkScript,
-		blockHeight: blockHeight,
-		packedFlags: cbFlag,
-	}
+	entry := &UtxoEntry{blockHeight: blockHeight, packedFlags: cbFlag}
+	entry.replaceOutput(txOut, false)
+	return entry
 }
 
 // UtxoViewpoint represents a view into the set of unspent transaction outputs
@@ -202,8 +263,9 @@ func (view *UtxoViewpoint) FetchPrevOutput(op wire.OutPoint) *wire.TxOut {
 
 	return &wire.TxOut{
 		Value:    prevOut.amount,
-		Assets:   prevOut.txAssets,
+		Assets:   prevOut.TxAssets(),
 		PkScript: prevOut.PkScript(),
+		SAssets:  prevOut.sAssets.Clone(),
 	}
 }
 
@@ -227,9 +289,7 @@ func (view *UtxoViewpoint) addTxOut(outpoint wire.OutPoint, txOut *wire.TxOut, i
 		view.entries[outpoint] = entry
 	}
 
-	entry.amount = txOut.Value
-	entry.txAssets = txOut.Assets.Clone()
-	entry.pkScript = txOut.PkScript
+	entry.replaceOutput(txOut, false)
 	entry.blockHeight = blockHeight
 	entry.packedFlags = tfFresh | tfModified
 	if isCoinBase {
@@ -282,6 +342,12 @@ func (view *UtxoViewpoint) AddTxOuts(tx *btcutil.Tx, blockHeight int32) {
 // to append an entry for each spent txout.  An error will be returned if the
 // view does not contain the required utxos.
 func (view *UtxoViewpoint) connectTransaction(tx *btcutil.Tx, blockHeight int32, stxos *[]SpentTxOut) error {
+	if tx.MsgTx().IsNativeXAP() {
+		return ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error())
+	}
+	if tx.MsgTx().HasSUTXOOutputs() {
+		return ruleError(ErrBadTxOutValue, wire.ErrUnencodedSUTXOOutput.Error())
+	}
 	// Coinbase and SatoshiNet anchor transactions create outputs without
 	// consuming entries from the local UTXO set.
 	if !transactionConsumesSpendJournal(tx.MsgTx(), IsCoinBase(tx)) {
@@ -300,18 +366,14 @@ func (view *UtxoViewpoint) connectTransaction(tx *btcutil.Tx, blockHeight int32,
 			return AssertError(fmt.Sprintf("view missing input %v",
 				txIn.PreviousOutPoint))
 		}
+		if err := rejectLegacyNativeMInput(entry); err != nil {
+			return err
+		}
 
 		// Only create the stxo details if requested.
 		if stxos != nil {
 			// Populate the stxo details using the utxo entry.
-			var stxo = SpentTxOut{
-				Amount:     entry.Amount(),
-				Assets:     entry.txAssets.Clone(),
-				PkScript:   entry.PkScript(),
-				Height:     entry.BlockHeight(),
-				IsCoinBase: entry.IsCoinBase(),
-			}
-			*stxos = append(*stxos, stxo)
+			*stxos = append(*stxos, entry.spentOutput())
 		}
 
 		// Mark the entry as spent.  This is not done until after the
@@ -342,6 +404,89 @@ func (view *UtxoViewpoint) connectTransactions(block *btcutil.Block, stxos *[]Sp
 	// transactions have been connected.
 	view.SetBestHash(block.Hash())
 	return nil
+}
+
+// Only the controlled M spend's paired, local scratch validation calls this.
+// The view owns exact predecessors and prevents the ordinary connect path
+// from ever consuming R. Keep STXOs in literal vin order for stock undo.
+func (view *UtxoViewpoint) connectDevMToT(block *btcutil.Block, member *btcutil.Tx) ([]SpentTxOut, error) {
+	msg := member.MsgTx()
+	if err := checkDevMToTMemberShape(msg); err != nil {
+		return nil, err
+	}
+	stxos := make([]SpentTxOut, len(msg.TxIn))
+	for i, in := range msg.TxIn {
+		entry := view.LookupEntry(in.PreviousOutPoint)
+		if entry == nil || entry.IsSpent() || entry.IsNativeXAPTransparent() || (i == 0) != (entry.sAssets != nil) {
+			return nil, AssertError("native M to T scratch lacks its checked input")
+		}
+		stxos[i] = entry.spentOutput()
+	}
+	for _, in := range msg.TxIn {
+		view.LookupEntry(in.PreviousOutPoint).Spend()
+	}
+	view.AddTxOuts(block.Transactions()[0], block.Height())
+	view.AddTxOuts(member, block.Height())
+	native := view.LookupEntry(wire.OutPoint{Hash: *member.Hash()})
+	if native == nil || native.IsSpent() {
+		return nil, AssertError("native M to T scratch lacks its actual output")
+	}
+	native.markNativeXAPTransparent()
+	view.SetBestHash(block.Hash())
+	return stxos, nil
+}
+
+// This exact checked scratch commits the local R debit and its ordinary
+// funding, then the actual flagged N:0 and ordinary N:1. There is no D3.
+func (view *UtxoViewpoint) connectDevETHNativeTLocal(block *btcutil.Block, member *btcutil.Tx) ([]SpentTxOut, error) {
+	msg := member.MsgTx()
+	if _, err := devETHNativeTLocalShape(msg); err != nil {
+		return nil, err
+	}
+	stxos := make([]SpentTxOut, len(msg.TxIn))
+	for i, in := range msg.TxIn {
+		entry := view.LookupEntry(in.PreviousOutPoint)
+		if entry == nil || entry.IsSpent() || entry.sAssets != nil ||
+			entry.IsNativeXAPTransparent() != (i == 0) {
+			return nil, devBTCNativeMCorruption("native ETH T local spend scratch lacks its actual input")
+		}
+		stxos[i] = entry.spentOutput()
+	}
+	if _, err := encodeDevETHNativeTLocalUndo(stxos); err != nil {
+		return nil, err
+	}
+	for _, in := range msg.TxIn {
+		view.LookupEntry(in.PreviousOutPoint).Spend()
+	}
+	view.AddTxOuts(block.Transactions()[0], block.Height())
+	view.AddTxOuts(member, block.Height())
+	out := view.LookupEntry(wire.OutPoint{Hash: *member.Hash()})
+	if out == nil || out.IsSpent() {
+		return nil, devBTCNativeMCorruption("native ETH T local spend lost its actual N:0")
+	}
+	out.markNativeXAPTransparent()
+	view.SetBestHash(block.Hash())
+	return stxos, nil
+}
+
+// The only XAP effect at this SN cut is consuming the actual local R.
+// The signed zero-sat D3 TxOut is unspendable on SN and never materializes.
+// Only checkDevTD3Scratch calls this on its local scratch view, after
+// verifying the named route, target, authenticated baskets, and fees.
+func (view *UtxoViewpoint) connectDevTD3(block *btcutil.Block, member *btcutil.Tx, route devTD3Route) ([]SpentTxOut, error) {
+	if actual, err := readDevTD3RouteShape(member.MsgTx()); err != nil || actual != route {
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	R := member.MsgTx().TxIn[0].PreviousOutPoint
+	entry := view.LookupEntry(R)
+	if entry == nil || entry.IsSpent() || !entry.IsNativeXAPTransparent() || entry.sAssets != nil {
+		return nil, AssertError("native T D3 scratch lacks its checked R")
+	}
+	stxo := entry.spentOutput()
+	entry.Spend()
+	view.AddTxOuts(block.Transactions()[0], block.Height())
+	view.SetBestHash(block.Hash())
+	return []SpentTxOut{stxo}, nil
 }
 
 // fetchEntryByHash attempts to find any available utxo for the given hash by
@@ -389,12 +534,7 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 	for txIdx := len(transactions) - 1; txIdx > -1; txIdx-- {
 		tx := transactions[txIdx]
 
-		// All entries will need to potentially be marked as a coinbase.
-		var packedFlags txoFlags
 		isCoinBase := txIdx == 0
-		if isCoinBase {
-			packedFlags |= tfCoinBase
-		}
 
 		// Mark all of the spendable outputs originally created by the
 		// transaction as spent.  It is instructive to note that while
@@ -417,13 +557,7 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 			prevOut.Index = uint32(txOutIdx)
 			entry := view.entries[prevOut]
 			if entry == nil {
-				entry = &UtxoEntry{
-					amount:      txOut.Value,
-					txAssets:    txOut.Assets,
-					pkScript:    txOut.PkScript,
-					blockHeight: block.Height(),
-					packedFlags: packedFlags,
-				}
+				entry = NewUtxoEntry(txOut, block.Height(), isCoinBase)
 
 				view.entries[prevOut] = entry
 			}
@@ -443,6 +577,28 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 			// in sync with the transaction input.
 			stxo := &stxos[stxoIdx]
 			stxoIdx--
+			if stxo.SAssets != nil && (stxo.Height <= 0 || stxo.IsCoinBase || stxo.Amount != 0 || len(stxo.Assets) != 0) {
+				return AssertError("invalid native M spent output metadata")
+			}
+			if stxo.NativeT {
+				if devETHNativeTLocalBlockSlot(block) {
+					member, err := devETHNativeTLocalMember(block)
+					if err != nil || txIdx != 1 || txInIdx != 0 || *member.Hash() != *txHash || len(stxos) != 2 {
+						return AssertError("native ETH T local undo does not match its exact custody input")
+					}
+					if _, err := encodeDevETHNativeTLocalUndo(stxos); err != nil {
+						return err
+					}
+				} else {
+					member, err := devTD3Member(block)
+					if err != nil || txIdx != 1 || txInIdx != 0 || *member.Hash() != *txHash {
+						return AssertError("native T undo does not match its exact custody input")
+					}
+					if _, err := encodeDevTD3Undo(*stxo); err != nil {
+						return err
+					}
+				}
+			}
 
 			// When there is not already an entry for the referenced
 			// output in the view, it means it was previously spent,
@@ -489,13 +645,15 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 
 			// Restore the utxo using the stxo data from the spend
 			// journal and mark it as modified.
-			entry.amount = stxo.Amount
-			entry.txAssets = stxo.Assets.Clone()
-			entry.pkScript = stxo.PkScript
+			entry.replaceOutput(&wire.TxOut{Value: stxo.Amount, Assets: stxo.Assets,
+				PkScript: stxo.PkScript, SAssets: stxo.SAssets}, false)
 			entry.blockHeight = stxo.Height
 			entry.packedFlags = tfModified
 			if stxo.IsCoinBase {
 				entry.packedFlags |= tfCoinBase
+			}
+			if stxo.NativeT {
+				entry.markNativeXAPTransparent()
 			}
 		}
 	}
@@ -721,4 +879,28 @@ func (b *BlockChain) FetchUtxoEntry(outpoint wire.OutPoint) (*UtxoEntry, error) 
 	}
 
 	return entries[0], nil
+}
+
+// FetchUtxoEntrySnapshot returns an owned current UTXO entry and the matching
+// immutable best state. The confirmed gettxout path uses this to inspect the
+// provenance and spent flag without retaining a mutable cache pointer.
+func (b *BlockChain) FetchUtxoEntrySnapshot(outpoint wire.OutPoint) (*UtxoEntry, *BestState, error) {
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
+
+	entries, err := b.utxoCache.fetchEntries([]wire.OutPoint{outpoint})
+	if err != nil {
+		return nil, nil, err
+	}
+	entry := entries[0]
+	best := b.BestSnapshot()
+	if entry == nil || entry.IsSpent() {
+		return nil, best, nil
+	}
+	snapshot := entry.Clone()
+	if entry.sAssets == nil && !entry.IsNativeXAPTransparent() {
+		// Generic Clone intentionally shares ordinary scripts.
+		snapshot.pkScript = bytes.Clone(snapshot.pkScript)
+	}
+	return snapshot, best, nil
 }

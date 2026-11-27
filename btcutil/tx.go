@@ -5,7 +5,6 @@
 package btcutil
 
 import (
-	"bytes"
 	"io"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -51,8 +50,10 @@ func (t *Tx) Hash() *chainhash.Hash {
 		return t.txHash
 	}
 
-	// If the rawBytes aren't available, call msgtx.TxHash.
-	if t.rawBytes == nil {
+	// Native Full is not a legacy SegWit wrapper: its Base changes the
+	// marker and excludes a suffix after LockTime. Never strip it using
+	// the cached-raw legacy offsets below.
+	if len(t.rawBytes) == 0 || t.msgTx.IsNativeXAP() {
 		hash := t.msgTx.TxHash()
 		t.txHash = &hash
 		return &hash
@@ -66,6 +67,11 @@ func (t *Tx) Hash() *chainhash.Hash {
 		// If the raw bytes contain the witness, we must strip it out
 		// before calculating the hash.
 		baseSize := t.msgTx.SerializeSizeStripped()
+		if baseSize < 8 || baseSize > len(t.rawBytes)-2 {
+			hash := t.msgTx.TxHash()
+			t.txHash = &hash
+			return &hash
+		}
 		nonWitnessBytes := make([]byte, 0, baseSize)
 
 		// Append the version bytes.
@@ -125,7 +131,7 @@ func (t *Tx) WitnessHash() *chainhash.Hash {
 
 	// Cache the hash and return it.
 	var hash chainhash.Hash
-	if len(t.rawBytes) > 0 {
+	if len(t.rawBytes) > 0 && !t.msgTx.IsNativeXAP() {
 		hash = chainhash.DoubleHashH(t.rawBytes)
 	} else {
 		hash = t.msgTx.WitnessHash()
@@ -181,8 +187,15 @@ func (t *Tx) GetRawBytes() []byte {
 // NewTxFromBytes returns a new instance of a bitcoin transaction given the
 // serialized bytes.  See Tx.
 func NewTxFromBytes(serializedTx []byte) (*Tx, error) {
-	br := bytes.NewReader(serializedTx)
-	return NewTxFromReader(br)
+	var msgTx wire.MsgTx
+	if err := msgTx.DeserializeBytes(serializedTx); err != nil {
+		return nil, err
+	}
+	tx := NewTx(&msgTx)
+	if msgTx.IsNativeXAP() {
+		tx.setBytes(serializedTx)
+	}
+	return tx, nil
 }
 
 // NewTxFromReader returns a new instance of a bitcoin transaction given a

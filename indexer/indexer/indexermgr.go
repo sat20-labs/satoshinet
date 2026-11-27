@@ -96,8 +96,9 @@ type IndexerMgr struct {
 	maxIndexHeight  int
 	periodFlushToDB int
 
-	connectMutex sync.RWMutex
-	mutex        sync.RWMutex
+	connectMutex       sync.RWMutex
+	mutex              sync.RWMutex
+	devNativeBTCD3Sats devNativeBTCD3SatsProjectionState
 	// 跑数据
 	checkOnce       bool
 	lastCheckHeight int
@@ -671,7 +672,7 @@ func (p *IndexerMgr) connectBlockOps() connectBlockOps {
 			return fmt.Errorf("missing asset block %d; supply canonical blocks before connecting", height)
 		},
 		syncBlock: func(block *wire.MsgBlock, height, tip int) error {
-			return p.compiling.SyncBlock(block, height, tip, false)
+			return p.syncBaseSatsBlock(p.compiling, block, height, tip)
 		},
 		prepareDBBuffer: p.prepareDBBuffer,
 		publish:         p.updateDB,

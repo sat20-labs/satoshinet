@@ -64,7 +64,7 @@ func (pi *PInput) IsSane() bool {
 }
 
 // deserialize attempts to deserialize a new PInput from the passed io.Reader.
-func (pi *PInput) deserialize(r io.Reader) error {
+func (pi *PInput) deserialize(r io.Reader, nativeT bool) error {
 	for {
 		keyCode, keyData, err := getKey(r)
 		if err != nil {
@@ -74,9 +74,21 @@ func (pi *PInput) deserialize(r io.Reader) error {
 			// Reached separator byte, this section is done.
 			break
 		}
-		value, err := wire.ReadVarBytes(
-			r, 0, MaxPsbtValueLength, "PSBT value",
-		)
+		maxValue := uint32(MaxPsbtValueLength)
+		if nativeT {
+			if keyData != nil {
+				return ErrInvalidKeyData
+			}
+			switch InputType(keyCode) {
+			case SighashType:
+				maxValue = 4
+			case TaprootKeySpendSignatureType:
+				maxValue = uint32(schnorrSigMaxLength)
+			default:
+				return ErrInvalidPsbtFormat
+			}
+		}
+		value, err := wire.ReadVarBytes(r, 0, maxValue, "PSBT value")
 		if err != nil {
 			return err
 		}
@@ -147,6 +159,11 @@ func (pi *PInput) deserialize(r io.Reader) error {
 			sighashType := txscript.SigHashType(
 				binary.LittleEndian.Uint32(value),
 			)
+			// The stock writer omits DEFAULT; native T allows only an
+			// explicit ALL field. Reject duplicate DEFAULT on input as well.
+			if nativeT && sighashType != txscript.SigHashAll {
+				return ErrInvalidSigHashFlags
+			}
 			pi.SighashType = sighashType
 
 		case RedeemScriptInputType:

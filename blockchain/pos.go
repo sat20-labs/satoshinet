@@ -137,6 +137,10 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 	if err := b.waitForDirectTipReadiness(block); err != nil {
 		return nil, err
 	}
+	xap, err := b.prepareDevXAPBlock(block, BFNoPoWCheck, true)
+	if err != nil {
+		return nil, err
+	}
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 	if b.posDurabilityErr != nil {
@@ -154,6 +158,9 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 		}
 		if !b.chainParams.POSV2Active(stored.Height()) {
 			return nil, fmt.Errorf("POS v2 is not active")
+		}
+		if err := b.CheckDevXAPStoredProposal(stored.MsgBlock(), block.MsgBlock()); err != nil {
+			return nil, err
 		}
 		return stored, nil
 	}
@@ -187,21 +194,27 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 		if !b.recoverablePOSNodeLocked(storedNode) {
 			return nil, fmt.Errorf("stored POS candidate is not recoverable at the current tip")
 		}
-		return b.recoverStoredPOSBlockLocked(storedNode)
+		return b.recoverStoredPOSBlockLocked(storedNode, block, true, xap)
 	}
-	if err := b.checkConnectBlockTemplateLocked(block); err != nil {
-		b.releaseContractPostState(block.Hash())
-		return nil, err
+	if rawOnly := xap.nativeMRawRetry(); rawOnly != nil {
+		// Already approved before a crash. Processing must fully check
+		// those stored signed bytes, not mint a new Bootstrap witness.
+		block = rawOnly
+	} else {
+		if err := b.checkConnectBlockTemplateLocked(block, xap); err != nil {
+			b.releaseContractPostState(block.Hash())
+			return nil, err
+		}
+		sig, err := sign(scommon.POSApprovalMessage(b.chainParams.Net, block.Height(), *block.Hash()))
+		if err != nil {
+			b.releaseContractPostState(block.Hash())
+			return nil, err
+		}
+		block.MsgBlock().Transactions[0].TxIn[0].Witness = append(block.MsgBlock().Transactions[0].TxIn[0].Witness[:1], sig)
+		// Use a fresh wrapper so cached witness bytes/weight from precheck are gone.
+		block = btcutil.NewBlock(block.MsgBlock())
 	}
-	sig, err := sign(scommon.POSApprovalMessage(b.chainParams.Net, block.Height(), *block.Hash()))
-	if err != nil {
-		b.releaseContractPostState(block.Hash())
-		return nil, err
-	}
-	block.MsgBlock().Transactions[0].TxIn[0].Witness = append(block.MsgBlock().Transactions[0].TxIn[0].Witness[:1], sig)
-	// Use a fresh wrapper so cached witness bytes/weight from precheck are gone.
-	block = btcutil.NewBlock(block.MsgBlock())
-	main, orphan, err := b.processBlockLocked(block, BFNone)
+	main, orphan, err := b.processBlockLocked(block, BFNone, xap)
 	if err != nil {
 		return nil, err
 	}
@@ -227,16 +240,33 @@ func (b *BlockChain) recoverablePOSNodeLocked(node *blockNode) bool {
 // ordinary reception. Preserve original approved bytes and node ancestry,
 // fully revalidate even KnownValid nodes, then finish the canonical commit.
 // The chain state lock MUST be held for writes.
-func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode) (*btcutil.Block, error) {
+func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode, proposal *btcutil.Block,
+	allowUnsigned bool, xap *devXAPCombinedBlock) (*btcutil.Block, error) {
+
 	var block *btcutil.Block
 	if err := b.db.View(func(tx database.Tx) error {
 		var err error
-		block, err = dbFetchBlockByNode(tx, node)
+		if xap.hasNativeM() {
+			block, err = dbFetchOwnedDevBTCNativeMBlock(tx, &node.hash)
+			if err == nil {
+				block.SetHeight(node.height)
+			}
+		} else {
+			block, err = dbFetchBlockByNode(tx, node)
+		}
 		return err
 	}); err != nil {
 		return nil, err
 	}
-	if err := b.checkConnectBlockTemplateLocked(block); err != nil {
+	// A same-header node may have been persisted while the native source
+	// was checked unlocked. Bind that exact archival approval to this
+	// caller's proposal before validating or committing its effects.
+	if xap.hasNativeM() {
+		if err := b.checkDevBTCNativeMStoredProposal(block, proposal, allowUnsigned); err != nil {
+			return nil, err
+		}
+	}
+	if err := b.checkConnectBlockTemplateLocked(block, xap); err != nil {
 		b.releaseContractPostState(block.Hash())
 		return nil, err
 	}
@@ -245,7 +275,7 @@ func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode) (*btcutil.Bloc
 		b.releaseContractPostState(block.Hash())
 		return nil, err
 	}
-	main, err := b.connectBestChain(node, block, BFNone)
+	main, err := b.connectBestChain(node, block, BFNone, xap)
 	if err != nil {
 		b.releaseContractPostState(block.Hash())
 		return nil, err

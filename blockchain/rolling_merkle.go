@@ -75,20 +75,20 @@ func (s *rollingMerkleTreeStore) calcMerkleRoot(adds []*btcutil.Tx, witness bool
 			s.add(*adds[i].Hash())
 		}
 	}
+	return s.finishMerkleRoot()
+}
 
+// Only callers that added at least one leaf may finalize the tree.
+func (s *rollingMerkleTreeStore) finishMerkleRoot() chainhash.Hash {
 	// If we only have one leaf, then the hash of that tx is the merkle root.
 	if s.numLeaves == 1 {
 		return s.roots[0]
 	}
 
-	// Add on the last tx again if there's an odd number of txs.
-	if len(adds) > 0 && len(adds)%2 != 0 {
-		switch {
-		case witness:
-			s.add(*adds[len(adds)-1].WitnessHash())
-		default:
-			s.add(*adds[len(adds)-1].Hash())
-		}
+	// If the leaf count is odd, the last stored root is the final leaf.
+	// Duplicate it at the bottom row before finishing the upper rows.
+	if s.numLeaves%2 != 0 {
+		s.add(s.roots[len(s.roots)-1])
 	}
 
 	// If we still have more than 1 root after adding on the last tx again,

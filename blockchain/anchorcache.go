@@ -10,6 +10,7 @@ import (
 )
 
 // FetchAnchorTx fetch anchor tx with given locked txid from the point of view of the end of the main chain.
+// A missing registration returns (nil, nil); storage errors must not be ignored.
 // This function is safe for concurrent access however the returned view is NOT.
 func (b *BlockChain) FetchAnchorTx(lockedUtxo string) (*AnchorTxInfo, error) {
 	log.Infof("FetchAnchorTx: %s", lockedUtxo)

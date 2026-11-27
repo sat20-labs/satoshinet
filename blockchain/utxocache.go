@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"bytes"
 	"container/list"
 	"fmt"
 	"sync"
@@ -211,6 +212,10 @@ const (
 type utxoCache struct {
 	db database.DB
 
+	// Immutable context for manifest-bound native rows. Nil retains the
+	// original storage dispatch for every existing profile.
+	nativeStorage *devBTCNativeMContext
+
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
 	// should contain in normal circumstances.
 	maxTotalMemoryUsage uint64
@@ -301,7 +306,7 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 		utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
 
 		for i := range missingOps {
-			entry, err := dbFetchUtxoEntry(dbTx, utxoBucket, missingOps[i])
+			entry, err := dbFetchUtxoEntryForNative(dbTx, utxoBucket, missingOps[i], s.nativeStorage)
 			if err != nil {
 				return err
 			}
@@ -341,28 +346,36 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 func (s *utxoCache) addTxOut(outpoint wire.OutPoint, txOut *wire.TxOut, isCoinBase bool,
 	blockHeight int32) error {
 
+	return s.addTxOutWithNativeT(outpoint, txOut, isCoinBase, blockHeight, false)
+}
+
+// Only a sealed native T arrival may set the provenance bit. A standalone
+// TxOut, even one with the same public shape, goes through addTxOut.
+func (s *utxoCache) addTxOutWithNativeT(outpoint wire.OutPoint, txOut *wire.TxOut, isCoinBase bool,
+	blockHeight int32, nativeT bool) error {
+
 	// Don't add provably unspendable outputs.
 	if txscript.IsUnspendable(txOut.PkScript) {
 		return nil
 	}
 
 	entry := new(UtxoEntry)
-	entry.amount = txOut.Value
-	entry.txAssets = txOut.Assets.Clone()
-
 	// Deep copy the script when the script in the entry differs from the one in
 	// the txout.  This is required since the txout script is a subslice of the
 	// overall contiguous buffer that the msg tx houses for all scripts within
 	// the tx.  It is deep copied here since this entry may be added to the utxo
 	// cache, and we don't want the utxo cache holding the entry to prevent all
 	// of the other tx scripts from getting garbage collected.
-	entry.pkScript = make([]byte, len(txOut.PkScript))
-	copy(entry.pkScript, txOut.PkScript)
+	entry.replaceOutput(txOut, true)
 
 	entry.blockHeight = blockHeight
 	entry.packedFlags = tfFresh | tfModified
 	if isCoinBase {
 		entry.packedFlags |= tfCoinBase
+	}
+	if nativeT {
+		// replaceOutput already made the cache's exact-capacity script copy.
+		entry.packedFlags |= tfNativeXAPTransparent
 	}
 
 	s.cachedEntries.put(outpoint, entry, s.totalEntryMemory)
@@ -414,17 +427,12 @@ func (s *utxoCache) addTxIn(txIn *wire.TxIn, stxos *[]SpentTxOut) error {
 
 	// Only create the stxo details if requested.
 	entry := entries[0]
+	if err := rejectLegacyNativeMInput(entry); err != nil {
+		return err
+	}
 	if stxos != nil {
 		// Populate the stxo details using the utxo entry.
-		stxo := SpentTxOut{
-			Amount:     entry.Amount(),
-			Assets:     entry.txAssets.Clone(),
-			PkScript:   entry.PkScript(),
-			Height:     entry.BlockHeight(),
-			IsCoinBase: entry.IsCoinBase(),
-		}
-
-		*stxos = append(*stxos, stxo)
+		*stxos = append(*stxos, entry.spentOutput())
 	}
 
 	entryMemory := entry.memoryUsage()
@@ -512,14 +520,115 @@ func (s *utxoCache) connectTransaction(
 // the transactions spend as spent, and setting the best hash for the view to
 // the passed block.  In addition, when the 'stxos' argument is not nil, it will
 // be updated to append an entry for each spent txout.
-func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOut, anchorTxInfos *[]AnchorTxInfo, bindOutputs bool) error {
-	for _, tx := range block.Transactions() {
+func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOut, anchorTxInfos *[]AnchorTxInfo,
+	bindOutputs bool, xap *devXAPCombinedBlock) error {
+	// Fast-add, known-valid attach and cold replay can reach this common
+	// path without the normal input verifier. Check the whole block before
+	// spending even its first ordinary input, including any planned R:0.
+	if err := s.checkLegacyNativeMBlock(block, xap); err != nil {
+		return err
+	}
+
+	for i, tx := range block.Transactions() {
+		if op := xap.nativeMAt(i); op != nil {
+			// Only the exact typed arrival operation creates this output.
+			// No local input, spend-journal item or AnchorTxInfo.
+			nativeT := isDevNativeTArrival(op.receipt.mode)
+			if err := s.addTxOutWithNativeT(op.receipt.outpoint(), op.output, false, block.Height(), nativeT); err != nil {
+				return err
+			}
+			continue
+		}
+		if xap.contains(i) {
+			continue
+		}
 		err := s.connectTransaction(tx, block.Height(), stxos, anchorTxInfos, bindOutputs)
 		if err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCombinedBlock) error {
+	var needed []wire.OutPoint
+	var arrivals map[wire.OutPoint]struct{}
+	if xap.hasNativeM() {
+		arrivals = make(map[wire.OutPoint]struct{}, len(xap.nativeM))
+		for _, op := range xap.nativeM {
+			id := op.receipt.outpoint()
+			arrivals[id] = struct{}{}
+			needed = append(needed, id)
+		}
+	}
+	seen := make(map[wire.OutPoint]struct{})
+	slots := 0
+	for i, tx := range block.Transactions() {
+		msg := tx.MsgTx()
+		if op := xap.nativeMAt(i); op != nil {
+			if !msg.IsNativeXAP() || !IsAnchorTx(msg) || len(msg.TxOut) != 1 || msg.TxOut[0] == nil ||
+				op.output == nil || op.receipt.id != *tx.Hash() || op.receipt.height != block.Height() {
+				return AssertError("native M cache plan does not match its physical slot")
+			}
+			out := msg.TxOut[0]
+			if isDevNativeTArrival(op.receipt.mode) {
+				ctx, _, _ := msg.NativeXAPFields()
+				encode := wire.EncodeNativeXAPBTCInboundTBase
+				if op.receipt.mode == devETHNativeTMode {
+					encode = wire.EncodeNativeXAPETHInboundTBase
+				}
+				frame, err := encode(msg, ctx, msg.Version, MaxBlockBaseSize)
+				if err != nil || frame.TxID() != op.receipt.id || frame.WitnessID() != op.receipt.id ||
+					*tx.WitnessHash() != op.receipt.id || op.output.SAssets != nil || op.output.Value != out.Value ||
+					!bytes.Equal(op.output.PkScript, out.PkScript) || !equalNativeXAPParentAssets(op.output.Assets, out.Assets) {
+					return AssertError("native T cache output does not match its exact Anchor")
+				}
+			} else if out.SAssets == nil || out.SAssets.Mode != op.receipt.mode ||
+				op.output.SAssets == nil || op.output.SAssets.Mode != op.receipt.mode {
+				return AssertError("native M cache plan does not match its physical slot")
+			}
+			slots++
+			continue
+		}
+		if msg.IsNativeXAP() {
+			return ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error())
+		}
+		if msg.HasSUTXOOutputs() {
+			return ruleError(ErrBadTxOutValue, wire.ErrUnencodedSUTXOOutput.Error())
+		}
+		if xap.contains(i) || !transactionConsumesSpendJournal(msg, IsCoinBase(tx)) {
+			continue
+		}
+		for _, in := range msg.TxIn {
+			if in == nil {
+				return ruleError(ErrBadTxInput, "nil input in legacy block")
+			}
+			if _, current := arrivals[in.PreviousOutPoint]; current {
+				return ruleError(ErrBadTxInput, "legacy input cannot spend a native M arrival")
+			}
+			if _, ok := seen[in.PreviousOutPoint]; ok {
+				continue
+			}
+			seen[in.PreviousOutPoint] = struct{}{}
+			needed = append(needed, in.PreviousOutPoint)
+		}
+	}
+	if slots != len(arrivals) {
+		return AssertError("native M cache plan contains a duplicate or missing arrival")
+	}
+	entries, err := s.fetchEntries(needed)
+	if err != nil {
+		return err
+	}
+	for i, entry := range entries {
+		if i < slots && entry != nil {
+			return devBTCNativeMCorruption("registration output already exists in UTXO cache")
+		}
+		if err := rejectLegacyNativeMInput(entry); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -544,7 +653,7 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 			case !entry.isModified():
 			default:
 				// Entry is fresh and needs to be put into the database.
-				err := dbPutUtxoEntry(utxoBucket, outpoint, entry)
+				err := dbPutUtxoEntryForNative(dbTx, utxoBucket, outpoint, entry, s.nativeStorage)
 				if err != nil {
 					return err
 				}
@@ -634,14 +743,26 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 // It needs to be ensured that the chainView passed to this method does not
 // get changed during the execution of this method.
 func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) error {
+	return b.initConsistentState(tip, interrupt, nil)
+}
+
+// captureTD3 may only copy the checked fact. It runs inside the existing DB
+// read; publication happens outside that transaction after startup succeeds.
+func (b *BlockChain) initConsistentState(tip *blockNode, interrupt <-chan struct{},
+	captureTD3 func(*btcutil.Block, devTD3Record)) error {
 	s := b.utxoCache
 
 	// Load the consistency status from the database.
 	var statusBytes []byte
-	s.db.View(func(dbTx database.Tx) error {
-		statusBytes = dbFetchUtxoStateConsistency(dbTx)
+	if err := s.db.View(func(dbTx database.Tx) error {
+		statusBytes = bytes.Clone(dbFetchUtxoStateConsistency(dbTx))
+		if statusBytes == nil && dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket) != nil {
+			return devBTCNativeMCorruption("missing UTXO consistency marker")
+		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 
 	// If no status was found, the database is old and didn't have a cached utxo
 	// state yet. In that case, we set the status to the best state and write
@@ -662,9 +783,94 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	if err != nil {
 		return err
 	}
+	if b.DevETHNativeTRegistrationEnabled() {
+		if err := s.db.View(func(dbTx database.Tx) error {
+			return b.dbCheckDevETHNativeTPairHistory(dbTx, tip, statusHash)
+		}); err != nil {
+			return err
+		}
+	}
+	if m := b.devBTCNativeM; m != nil && m.mode == devBTCNativeTMode {
+		if err := s.db.View(func(dbTx database.Tx) error {
+			if tip.height >= devTD3Height {
+				node := tip.Ancestor(devTD3Height)
+				capture := captureTD3 != nil && m.tD3Route() == devTD3BTCRoute
+				var block *btcutil.Block
+				var err error
+				if capture {
+					// The checked block outlives this DB read only on the BTC
+					// handoff path. Keep the witnessed bytes owned by the node.
+					block, err = dbFetchOwnedDevBTCNativeMBlock(dbTx, &node.hash)
+					if err == nil {
+						block.SetHeight(node.height)
+					}
+				} else {
+					block, err = dbFetchBlockByNode(dbTx, node)
+				}
+				if err != nil {
+					return err
+				}
+				if hasDevTD3Block(block.MsgBlock()) {
+					if *statusHash != tip.hash {
+						return devBTCNativeMCorruption("native T D3 database is at a non-atomic UTXO cut")
+					}
+					record, err := b.dbCheckedDevTD3Record(dbTx, node, block)
+					if err == nil && capture {
+						captureTD3(block, *record)
+					}
+					return err
+				}
+			}
+			if dbHasDevTD3Record(dbTx) {
+				return devBTCNativeMCorruption("native T D3 commit has no canonical block")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if m := b.devBTCNativeM; m != nil && m.mode == wire.PrivacyModeSemi && tip.height >= devMToTHeight {
+		// The controlled FF is committed atomically with the marker, best
+		// state, UTXOs and journal. A mismatched cut is corruption, not
+		// permission to rebuild it through generic KnownValid replay.
+		if err := s.db.View(func(dbTx database.Tx) error {
+			node := tip.Ancestor(devMToTHeight)
+			block, err := dbFetchBlockByNode(dbTx, node)
+			if err != nil {
+				return err
+			}
+			if hasDevMToTBlock(block.MsgBlock()) {
+				if *statusHash != tip.hash {
+					return devBTCNativeMCorruption("native M to T database is at a non-atomic UTXO cut")
+				}
+				return b.dbCheckDevMToTCommit(dbTx, node, block, nil, node == tip)
+			}
+			r, err := dbReadDevMToTRecord(dbTx)
+			if err == nil && r != nil {
+				return devBTCNativeMCorruption("native M to T commit has no canonical block")
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 
 	// If state is consistent, we are done.
 	if statusHash.IsEqual(&tip.hash) {
+		if b.devBTCNativeM != nil && tip.height >= b.devBTCNativeM.firstHeight {
+			// For a native tip, do not publish a marker-only success after
+			// loss or mismatch of its canonical receipt/real output.
+			if err := s.db.View(func(dbTx database.Tx) error {
+				block, err := dbFetchBlockByNode(dbTx, tip)
+				if err != nil {
+					return err
+				}
+				_, err = b.dbCommittedDevBTCNativeM(dbTx, tip, block, true)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
 		log.Debugf("UTXO state consistent at (%d:%v)", tip.height, tip.hash)
 
 		// The last flush hash is set to the default value of all 0s. Set
@@ -679,6 +885,9 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}
 
 	lastFlushNode := b.index.LookupNode(statusHash)
+	if lastFlushNode == nil || (b.devBTCNativeM != nil && !b.bestChain.Contains(lastFlushNode)) {
+		return AssertError(fmt.Sprintf("invalid UTXO consistency block %v", statusHash))
+	}
 	log.Infof("Reconstructing UTXO state after an unclean shutdown. The UTXO state is "+
 		"consistent at block %s (%d) but the chainstate is at block %s (%d),  This may "+
 		"take a long time...", statusHash.String(), lastFlushNode.height,
@@ -712,27 +921,33 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		node = e.Value.(*blockNode)
 
 		var block *btcutil.Block
+		var committed *devXAPCombinedBlock
 		err := s.db.View(func(dbTx database.Tx) error {
+			var err error
 			block, err = dbFetchBlockByNode(dbTx, node)
 			if err != nil {
 				return err
 			}
-
+			committed, err = b.dbCommittedDevBTCNativeM(dbTx, node, block, false)
 			return err
 		})
 		if err != nil {
 			return err
 		}
 
-		err = b.utxoCache.connectTransactions(block, nil, nil, b.chainParams.POSV2Active(block.Height()))
+		err = b.utxoCache.connectTransactions(block, nil, nil, b.chainParams.POSV2Active(block.Height()), committed)
 		if err != nil {
 			return err
 		}
 
 		// Flush the utxo cache if needed.  This will in turn update the
 		// consistent state to this block.
+		mode := FlushIfNeeded
+		if committed.hasNativeM() || (b.devBTCNativeM != nil && node == tip) {
+			mode = FlushRequired
+		}
 		err = s.db.Update(func(dbTx database.Tx) error {
-			return s.flush(dbTx, FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height})
+			return s.flush(dbTx, mode, &BestState{Hash: node.hash, Height: node.height})
 		})
 		if err != nil {
 			return err

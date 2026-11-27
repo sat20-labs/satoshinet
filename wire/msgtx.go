@@ -5,7 +5,7 @@
 package wire
 
 import (
-	"encoding/hex"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 const (
@@ -299,84 +300,12 @@ func NewTxIn(prevOut *OutPoint, signatureScript []byte, witness [][]byte) *TxIn 
 	}
 }
 
-// TxWitness defines the witness for a TxIn. A witness is to be interpreted as
-// a slice of byte slices, or a stack with one or many elements.
-type TxWitness [][]byte
+// Transaction outputs and witness stacks are shared with XAP's protocol library.
+type TxWitness = xwire.TxWitness
+type TxOut = xwire.TxOut
 
-// SerializeSize returns the number of bytes it would take to serialize the
-// transaction input's witness.
-func (t TxWitness) SerializeSize() int {
-	// A varint to signal the number of elements the witness has.
-	n := VarIntSerializeSize(uint64(len(t)))
-
-	// For each element in the witness, we'll need a varint to signal the
-	// size of the element, then finally the number of bytes the element
-	// itself comprises.
-	for _, witItem := range t {
-		n += VarIntSerializeSize(uint64(len(witItem)))
-		n += len(witItem)
-	}
-
-	return n
-}
-
-// ToHexStrings formats the witness stack as a slice of hex-encoded strings.
-func (t TxWitness) ToHexStrings() []string {
-	// Ensure nil is returned when there are no entries versus an empty
-	// slice so it can properly be omitted as necessary.
-	if len(t) == 0 {
-		return nil
-	}
-
-	result := make([]string, len(t))
-	for idx, wit := range t {
-		result[idx] = hex.EncodeToString(wit)
-	}
-
-	return result
-}
-
-// TxOut defines a bitcoin transaction output.
-type TxOut struct {
-	Value    int64
-	Assets   TxAssets // TxOut.Value必须大于等于Assets的GetBindingSatAmout
-	PkScript []byte
-	SAssets  *SOutput // nil denotes the ordinary enUTXO (Value/Assets) output type
-}
-
-// SerializeSize returns the number of bytes it would take to serialize the
-// the transaction output.
-func (t *TxOut) SerializeSize() int {
-	// Value 8 bytes +
-	// serialized varint size for the TxAssets count + serialized TxAssets bytes.
-	// serialized varint size for the length of PkScript + PkScript bytes.
-
-	// pkscript
-	lenpkScript := VarIntSerializeSize(uint64(len(t.PkScript))) + len(t.PkScript)
-	return 8 + txAssetsSerializeSize(t.Assets) + lenpkScript
-}
-
-func txAssetsSerializeSize(assets TxAssets) int {
-	n := VarIntSerializeSize(uint64(len(assets)))
-	for _, asset := range assets {
-		n += VarIntSerializeSize(uint64(len(asset.Name.Protocol))) + len(asset.Name.Protocol)
-		n += VarIntSerializeSize(uint64(len(asset.Name.Type))) + len(asset.Name.Type)
-		n += VarIntSerializeSize(uint64(len(asset.Name.Ticker))) + len(asset.Name.Ticker)
-		formatedAmount := asset.Amount.ToFormatString()
-		n += VarIntSerializeSize(uint64(len(formatedAmount))) + len(formatedAmount)
-		n += VarIntSerializeSize(uint64(asset.BindingSat))
-	}
-	return n
-}
-
-// NewTxOut returns a new bitcoin transaction output with the provided
-// transaction value and public key script.
 func NewTxOut(value int64, assets TxAssets, pkScript []byte) *TxOut {
-	return &TxOut{
-		Value:    value,
-		Assets:   assets,
-		PkScript: pkScript,
-	}
+	return xwire.NewTxOut(value, assets, pkScript)
 }
 
 // MsgTx implements the Message interface and represents a bitcoin tx message.
@@ -390,6 +319,8 @@ type MsgTx struct {
 	TxIn     []*TxIn
 	TxOut    []*TxOut
 	LockTime uint32
+
+	nativeXAP *nativeXAPFields // typed syntax only; not peer or consensus admission
 }
 
 // AddTxIn adds a transaction input to the message.
@@ -404,6 +335,13 @@ func (msg *MsgTx) AddTxOut(to *TxOut) {
 
 // TxHash generates the Hash for the transaction.
 func (msg *MsgTx) TxHash() chainhash.Hash {
+	if msg.IsNativeXAP() {
+		frame, err := msg.nativeXAPBlockProjection(BaseEncoding)
+		if err != nil {
+			return chainhash.Hash{}
+		}
+		return frame.TxID()
+	}
 	// DoubleHashRaw ignores encoder errors. Do not turn an unencoded
 	// in-memory draft into the hash of an empty/partial legacy transaction.
 	if msg.HasSUTXOOutputs() {
@@ -421,8 +359,16 @@ func (msg *MsgTx) TxID() string {
 // the new witness serialization defined in BIP0141 and BIP0144. The final
 // output is used within the Segregated Witness commitment of all the witnesses
 // within a block. If a transaction has no witness data, then the witness hash,
-// is the same as its txid.
+// is the same as its txid. An unsigned native spend draft has only a Base
+// identity, not a complete transaction with a WitnessHash.
 func (msg *MsgTx) WitnessHash() chainhash.Hash {
+	if msg.IsNativeXAP() {
+		frame, err := msg.nativeXAPBlockProjection(WitnessEncoding)
+		if err != nil {
+			return chainhash.Hash{}
+		}
+		return frame.WitnessID()
+	}
 	if msg.HasSUTXOOutputs() {
 		return chainhash.Hash{}
 	}
@@ -439,10 +385,11 @@ func (msg *MsgTx) Copy() *MsgTx {
 	// Create new tx and start by copying primitive values and making space
 	// for the transaction inputs and outputs.
 	newTx := MsgTx{
-		Version:  msg.Version,
-		TxIn:     make([]*TxIn, 0, len(msg.TxIn)),
-		TxOut:    make([]*TxOut, 0, len(msg.TxOut)),
-		LockTime: msg.LockTime,
+		Version:   msg.Version,
+		TxIn:      make([]*TxIn, 0, len(msg.TxIn)),
+		TxOut:     make([]*TxOut, 0, len(msg.TxOut)),
+		LockTime:  msg.LockTime,
+		nativeXAP: msg.nativeXAP.clone(),
 	}
 
 	// Deep copy the old TxIn data.
@@ -505,6 +452,9 @@ func (msg *MsgTx) Copy() *MsgTx {
 					Amount:     asset.Amount,
 					BindingSat: asset.BindingSat,
 				}
+				if newTx.IsNativeXAP() && asset.Amount.Value != nil {
+					newAsset.Amount = *asset.Amount.Clone()
+				}
 				newTxAssets = append(newTxAssets, newAsset)
 			}
 		}
@@ -514,7 +464,7 @@ func (msg *MsgTx) Copy() *MsgTx {
 			Value:    oldTxOut.Value,
 			Assets:   newTxAssets,
 			PkScript: newScript,
-			SAssets:  oldTxOut.SAssets.clone(),
+			SAssets:  oldTxOut.SAssets.Clone(),
 		}
 		newTx.TxOut = append(newTx.TxOut, &newTxOut)
 	}
@@ -527,23 +477,26 @@ func (msg *MsgTx) Copy() *MsgTx {
 // See Deserialize for decoding transactions stored to disk, such as in a
 // database, as opposed to decoding transactions from the wire.
 func (msg *MsgTx) BtcDecode(r io.Reader, pver uint32, enc MessageEncoding) error {
+	return msg.btcDecodeWithLimit(r, pver, enc, nativeXAPReadLimit(r))
+}
+
+func (msg *MsgTx) btcDecodeWithLimit(r io.Reader, pver uint32, enc MessageEncoding, nativeBudget int) error {
 	buf := binarySerializer.Borrow()
 	defer binarySerializer.Return(buf)
 
 	sbuf := scriptPool.Borrow()
 	defer scriptPool.Return(sbuf)
 
-	err := msg.btcDecode(r, pver, enc, buf, sbuf[:])
-	return err
+	return msg.btcDecode(r, pver, enc, buf, sbuf[:], nativeBudget)
 }
 
 func (msg *MsgTx) btcDecode(r io.Reader, pver uint32, enc MessageEncoding,
-	buf, sbuf []byte) error {
+	buf, sbuf []byte, nativeBudget int) error {
 
 	if _, err := io.ReadFull(r, buf[:4]); err != nil {
 		return err
 	}
-	msg.Version = int32(littleEndian.Uint32(buf[:4]))
+	version := littleEndian.Uint32(buf[:4])
 
 	count, err := ReadVarIntBuf(r, pver, buf)
 	if err != nil {
@@ -553,13 +506,38 @@ func (msg *MsgTx) btcDecode(r io.Reader, pver uint32, enc MessageEncoding,
 	// A count of zero (meaning no TxIn's to the uninitiated) means that the
 	// value is a TxFlagMarker, and hence indicates the presence of a flag.
 	var flag [1]TxFlag
-	if count == TxFlagMarker && enc == WitnessEncoding {
-		// The count varint was in fact the flag marker byte. Next, we need to
-		// read the flag value, which is a single byte.
+	if count == TxFlagMarker {
+		// Distinguish both native markers before interpreting 00 as the
+		// historical witness marker or a zero base input count.
 		if _, err = io.ReadFull(r, flag[:]); err != nil {
 			return err
 		}
-
+		if isNativeXAPMarker(flag[0]) {
+			// 00 FE is complete only for a pure Anchor. The ordinary
+			// unsigned FE preimage is a detached serialization, not a
+			// transaction. A recognized marker is never retried as legacy.
+			pureAscend := flag[0] == nativeXAPBaseMarker
+			if nativeBudget <= 0 || (enc != WitnessEncoding && !(enc == BaseEncoding && pureAscend)) {
+				return ErrNativeXAPWireDisabled
+			}
+			header := [nativeXAPBaseHeaderSize]byte{4: TxFlagMarker, 5: flag[0]}
+			littleEndian.PutUint32(header[:4], version)
+			typed, _, err := readNativeXAPTypedFrameAfterHeader(r, header, nativeBudget, pureAscend)
+			if err != nil {
+				// Keep recognized marker failures identifiable to raw-pair
+				// callers even if the native payload ended unexpectedly.
+				return ErrInvalidNativeXAPFrame
+			}
+			*msg = *typed
+			return nil
+		}
+		if enc != WitnessEncoding {
+			// Old base encoding treats this byte as the start of its
+			// output count. Put it back for the existing parser.
+			r = io.MultiReader(bytes.NewReader(flag[:]), r)
+		}
+	}
+	if count == TxFlagMarker && enc == WitnessEncoding {
 		// At the moment, the flag MUST be WitnessFlag (0x01). In the future
 		// other flag types may be supported.
 		if flag[0] != WitnessFlag {
@@ -574,6 +552,8 @@ func (msg *MsgTx) btcDecode(r io.Reader, pver uint32, enc MessageEncoding,
 			return err
 		}
 	}
+	msg.Version = int32(version)
+	msg.nativeXAP = nil
 
 	// Prevent more input transactions than could possibly fit into a
 	// message.  It would be possible to cause memory exhaustion and panics
@@ -762,6 +742,19 @@ func (msg *MsgTx) Deserialize(r io.Reader) error {
 	return msg.BtcDecode(r, 0, WitnessEncoding)
 }
 
+// DeserializeBytes decodes an entire serialized transaction. A typed frame
+// must exhaust its byte envelope; legacy trailing-byte behavior is unchanged.
+func (msg *MsgTx) DeserializeBytes(raw []byte) error {
+	r := bytes.NewReader(raw)
+	if err := msg.Deserialize(r); err != nil {
+		return err
+	}
+	if msg.IsNativeXAP() && r.Len() != 0 {
+		return ErrInvalidNativeXAPFrame
+	}
+	return nil
+}
+
 // DeserializeNoWitness decodes a transaction from r into the receiver, where
 // the transaction encoding format within r MUST NOT utilize the new
 // serialization format created to encode transaction bearing witness data
@@ -785,6 +778,9 @@ func (msg *MsgTx) BtcEncode(w io.Writer, pver uint32, enc MessageEncoding) error
 func (msg *MsgTx) btcEncode(w io.Writer, pver uint32, enc MessageEncoding,
 	buf []byte) error {
 
+	if msg.IsNativeXAP() {
+		return msg.writeNativeXAP(w, enc, false)
+	}
 	if msg.HasSUTXOOutputs() {
 		return ErrUnencodedSUTXOOutput
 	}
@@ -885,10 +881,13 @@ func (msg *MsgTx) Serialize(w io.Writer) error {
 	return msg.BtcEncode(w, 0, WitnessEncoding)
 }
 
-// SerializeNoWitness encodes the transaction to w in an identical manner to
-// Serialize, however even if the source transaction has inputs with witness
-// data, the old serialization format will still be used.
+// SerializeNoWitness encodes the transaction to w without witness data.
+// For an ordinary native spend this is an offline 00 FE projection, not a
+// complete transaction. Use the detached Base parser to read that projection.
 func (msg *MsgTx) SerializeNoWitness(w io.Writer) error {
+	if msg.IsNativeXAP() {
+		return msg.writeNativeXAP(w, BaseEncoding, true)
+	}
 	return msg.BtcEncode(w, 0, BaseEncoding)
 }
 
@@ -911,9 +910,17 @@ func (msg *MsgTx) baseSize() int {
 	return n
 }
 
-// SerializeSize returns the number of bytes it would take to serialize the
-// the transaction.
+// SerializeSize returns the number of bytes it would take to encode the
+// transaction. An incomplete or invalid typed native transaction has no
+// complete serialization size.
 func (msg *MsgTx) SerializeSize() int {
+	if msg.IsNativeXAP() {
+		frame, err := msg.nativeXAPBlockProjection(WitnessEncoding)
+		if err != nil {
+			return 0
+		}
+		return frame.FullSize()
+	}
 	n := msg.baseSize()
 
 	if msg.HasWitness() {
@@ -933,6 +940,13 @@ func (msg *MsgTx) SerializeSize() int {
 // SerializeSizeStripped returns the number of bytes it would take to serialize
 // the transaction, excluding any included witness data.
 func (msg *MsgTx) SerializeSizeStripped() int {
+	if msg.IsNativeXAP() {
+		frame, err := msg.nativeXAPBlockProjection(BaseEncoding)
+		if err != nil {
+			return 0
+		}
+		return frame.BaseSize()
+	}
 	return msg.baseSize()
 }
 
@@ -953,6 +967,9 @@ func (msg *MsgTx) MaxPayloadLength(pver uint32) uint32 {
 // length of each script by using len on the script available via the
 // appropriate transaction output entry.
 func (msg *MsgTx) PkScriptLocs() []int {
+	if msg.IsNativeXAP() {
+		return nil
+	}
 	numTxOut := len(msg.TxOut)
 	if numTxOut == 0 {
 		return nil
@@ -984,7 +1001,7 @@ func (msg *MsgTx) PkScriptLocs() []int {
 		//
 		// Value 8 bytes + serialized asset list + serialized varint
 		// size for the length of PkScript.
-		n += 8 + txAssetsSerializeSize(txOut.Assets) +
+		n += 8 + xwire.TxAssetsSerializeSize(txOut.Assets) +
 			VarIntSerializeSize(uint64(len(txOut.PkScript)))
 		pkScriptLocs[i] = n
 		n += len(txOut.PkScript)

@@ -77,6 +77,10 @@ type Config struct {
 
 	TimerGenerate bool
 
+	// DisableScheduled is set only by the bound Native M rpctest owner.
+	// Pre-v2 discrete warm-up is independent of scheduled production.
+	DisableScheduled bool
+
 	// ProcessBlock defines the function to call with any solved blocks.
 	// It typically must run the provided block through the same set of
 	// rules and handling as any other block coming from the network.
@@ -120,7 +124,12 @@ type POSMiner struct {
 // of the consensus validation rules.
 func (m *POSMiner) submitBlock(block *btcutil.Block) bool {
 	m.submitBlockLock.Lock()
-	defer m.submitBlockLock.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			m.submitBlockLock.Unlock()
+		}
+	}()
 
 	// Ensure the block is not stale since a new block could have shown up
 	// while the solution was being found.  Typically that condition is
@@ -134,6 +143,12 @@ func (m *POSMiner) submitBlock(block *btcutil.Block) bool {
 		return false
 	}
 
+	// The development validator may prepare BTC evidence. It rechecks
+	// the exact parent itself; do not wait for it under submitBlockLock.
+	if m.g.BlockChain().DevXAPCombinedEnabled() {
+		m.submitBlockLock.Unlock()
+		locked = false
+	}
 	// Process this block using the same rules as blocks coming from other
 	// nodes.  This will in turn relay it to the network like normal.
 	isOrphan, err := m.cfg.ProcessBlock(block, blockchain.BFNone)
@@ -269,6 +284,9 @@ func (m *POSMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32) bool {
 func (m *POSMiner) Start() error {
 	m.Lock()
 	defer m.Unlock()
+	if m.cfg.DisableScheduled {
+		return errors.New("scheduled PoS mining is disabled for the owned native M fixture")
+	}
 
 	// Nothing to do if the miner is already running or if running in
 	// discrete mode (using GenerateNBlocks).
@@ -486,7 +504,10 @@ func (m *POSMiner) OnTimeGenerateBlock() (*wire.MsgBlock, error) {
 		return nil, fmt.Errorf("not build from tip block")
 	}
 	if err := m.g.BlockChain().CheckConnectBlockTemplate(block); err != nil {
-		return nil, fmt.Errorf("CheckConnectBlockTemplate failed: %v", err)
+		if blockchain.IsDevXAPCombinedValidationError(err) && *prevHash == m.GetBlockHash() {
+			m.g.DiscardDevXAPTemplateRegistrations(msgblock)
+		}
+		return nil, fmt.Errorf("CheckConnectBlockTemplate failed: %w", err)
 	}
 	utils.Log.Infof("OnTimeGenerateBlock generate block %s", msgblock.BlockHash().String())
 	return msgblock, nil
@@ -559,7 +580,8 @@ func (m *POSMiner) GenerateNewBlock() (*wire.MsgBlock, error) {
 	// a block that is in the process of becoming stale.
 	utils.Log.Debugf("GenerateNewBlock ...")
 	m.submitBlockLock.Lock()
-	curHeight := m.g.BestSnapshot().Height
+	best := m.g.BestSnapshot()
+	curHeight := best.Height
 	if curHeight != 0 && !m.cfg.IsCurrent() {
 		m.submitBlockLock.Unlock()
 		utils.Log.Warningf("curHeight %d is not current.", curHeight)
@@ -591,14 +613,23 @@ func (m *POSMiner) GenerateNewBlock() (*wire.MsgBlock, error) {
 	// in the memory pool as a source of transactions to potentially
 	// include in the block.
 	utils.Log.Tracef("NewBlockTemplate...")
+	unlocked := m.g.BlockChain().DevXAPCombinedEnabled()
+	if unlocked {
+		m.submitBlockLock.Unlock()
+	}
 	template, err := m.g.NewBlockTemplate(payToAddr)
-	m.submitBlockLock.Unlock()
+	if !unlocked {
+		m.submitBlockLock.Unlock()
+	}
 	if err != nil {
 		errStr := fmt.Sprintf("Failed to create new block template: %v", err)
 		utils.Log.Warning(errStr)
 		return nil, err
 	}
 
+	if unlocked && (template.Block.Header.PrevBlock != best.Hash || m.g.BestSnapshot().Hash != best.Hash) {
+		return nil, blockchain.ErrDevXAPCombinedUnavailable
+	}
 	utils.Log.Tracef("NewBlockTemplate done.")
 
 	// Attempt to solve the block.  The function will exit early

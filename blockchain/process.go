@@ -117,7 +117,7 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			i--
 
 			// Potentially accept the block into the block chain.
-			_, err := b.maybeAcceptBlock(orphan.block, flags)
+			_, err := b.maybeAcceptBlock(orphan.block, flags, nil)
 			if err != nil {
 				return err
 			}
@@ -190,12 +190,20 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 		if err := b.waitForDirectTipReadiness(block); err != nil {
 			return false, false, err
 		}
+		xap, err := b.prepareDevXAPBlock(block, flags, false)
+		if err != nil {
+			return false, false, err
+		}
+		actual := block
+		if rawOnly := xap.nativeMRawRetry(); rawOnly != nil {
+			actual = rawOnly
+		}
 		b.chainLock.Lock()
-		if !b.directTipReadinessLocked(block) {
+		if !b.directTipReadinessLocked(actual) {
 			b.chainLock.Unlock()
 			continue
 		}
-		isMainChain, isOrphan, err := b.processBlockLocked(block, flags)
+		isMainChain, isOrphan, err := b.processBlockLocked(actual, flags, xap)
 		b.chainLock.Unlock()
 		return isMainChain, isOrphan, err
 	}
@@ -203,13 +211,16 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 // processBlockLocked contains ProcessBlock's state transition after readiness
 // has been checked. It MUST be called with chainLock held for writes.
-func (b *BlockChain) processBlockLocked(block *btcutil.Block, flags BehaviorFlags) (bool, bool, error) {
+func (b *BlockChain) processBlockLocked(block *btcutil.Block, flags BehaviorFlags, xap *devXAPCombinedBlock) (bool, bool, error) {
 	if b.posDurabilityErr != nil {
 		return false, false, b.posDurabilityErr
 	}
 	if node := b.index.LookupNode(block.Hash()); b.recoverablePOSNodeLocked(node) {
-		_, err := b.recoverStoredPOSBlockLocked(node)
+		_, err := b.recoverStoredPOSBlockLocked(node, block, false, xap)
 		return err == nil, false, err
+	}
+	if xap != nil {
+		flags &^= BFFastAdd
 	}
 	fastAdd := flags&BFFastAdd == BFFastAdd
 
@@ -226,6 +237,14 @@ func (b *BlockChain) processBlockLocked(block *btcutil.Block, flags BehaviorFlag
 		return false, false, ruleError(ErrDuplicateBlock, str)
 	}
 
+	// The source is prepared only at the unlocked entry; do not save an
+	// unprepared XAP-only locator as an orphan or a legacy candidate.
+	if xap == nil {
+		if err := b.checkDevXAPPlanBinding(nil, block, nil); err != nil {
+			return false, false, err
+		}
+	}
+
 	// The block must not already exist as an orphan.
 	if _, exists := b.orphans[*blockHash]; exists {
 		str := fmt.Sprintf("already have block (orphan) %v", blockHash)
@@ -233,7 +252,7 @@ func (b *BlockChain) processBlockLocked(block *btcutil.Block, flags BehaviorFlag
 	}
 
 	// Perform preliminary sanity checks on the block and its transactions.
-	err = checkBlockSanity(block, b.chainParams.PowLimit, b.timeSource, flags)
+	err = b.checkBlockSanityForPrepared(block, flags, xap)
 	if err != nil {
 		return false, false, err
 	}
@@ -297,7 +316,7 @@ func (b *BlockChain) processBlockLocked(block *btcutil.Block, flags BehaviorFlag
 
 	// The block has passed all context independent checks and appears sane
 	// enough to potentially accept it into the block chain.
-	isMainChain, err := b.maybeAcceptBlock(block, flags)
+	isMainChain, err := b.maybeAcceptBlock(block, flags, xap)
 	if err != nil {
 		return false, false, err
 	}

@@ -262,11 +262,22 @@ func CalcBlockSubsidy(height int32, chainParams *chaincfg.Params) int64 {
 // CheckTransactionSanity performs some preliminary checks on a transaction to
 // ensure it is sane.  These checks are context free.
 func CheckTransactionSanity(tx *btcutil.Tx) error {
-	// A transaction must have at least one input.
 	msgTx := tx.MsgTx()
+	if msgTx.IsNativeXAP() {
+		return ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error())
+	}
 	if msgTx.HasSUTXOOutputs() {
 		return ruleError(ErrBadTxOutValue, wire.ErrUnencodedSUTXOOutput.Error())
 	}
+	// The stock combined carrier may be checked for syntax here, but only
+	// its separate, source-verified admission path can authorize it. Do not
+	// treat a standalone XAP D3 as an ordinary output or legacy STP exit.
+	if (common.HasDevXAPCombinedHint(msgTx) || common.HasXAPDescendD3Hint(msgTx)) &&
+		!common.IsDevBTCETHCombinedMetadata(msgTx) {
+		return ruleError(ErrDevXAPCombinedInvalid, "XAP registration requires the authenticated native path")
+	}
+
+	// A transaction must have at least one input.
 	if len(msgTx.TxIn) == 0 {
 		return ruleError(ErrNoTxInputs, "transaction has no inputs")
 	}
@@ -578,6 +589,14 @@ func CheckBlockHeaderSanity(header *wire.BlockHeader, powLimit *big.Int,
 // The flags do not modify the behavior of this function directly, however they
 // are needed to pass along to checkBlockHeaderSanity.
 func checkBlockSanity(block *btcutil.Block, powLimit *big.Int, timeSource MedianTimeSource, flags BehaviorFlags) error {
+	return checkBlockSanityForNativeM(block, powLimit, timeSource, flags, nil)
+}
+
+// The private precheck recognizes the pinned M shape before source work.
+// It does not grant admission; the locked plan binding must still succeed.
+func checkBlockSanityForNativeM(block *btcutil.Block, powLimit *big.Int, timeSource MedianTimeSource,
+	flags BehaviorFlags, nativeM *devBTCNativeMContext) error {
+
 	msgBlock := block.MsgBlock()
 	header := &msgBlock.Header
 	err := CheckBlockHeaderSanity(header, powLimit, timeSource, flags)
@@ -627,7 +646,13 @@ func checkBlockSanity(block *btcutil.Block, powLimit *big.Int, timeSource Median
 
 	// Do some preliminary checks on each transaction to ensure they are
 	// sane before continuing.
-	for _, tx := range transactions {
+	for i, tx := range transactions {
+		if nativeM != nil && tx.MsgTx().IsNativeXAP() {
+			if _, err := nativeM.candidate(tx.MsgTx(), i); err != nil {
+				return err
+			}
+			continue
+		}
 		err := CheckTransactionSanity(tx)
 		if err != nil {
 			return err
@@ -685,6 +710,14 @@ func checkBlockSanity(block *btcutil.Block, powLimit *big.Int, timeSource Median
 // sane before continuing with block processing.  These checks are context free.
 func CheckBlockSanity(block *btcutil.Block, powLimit *big.Int, timeSource MedianTimeSource) error {
 	return checkBlockSanity(block, powLimit, timeSource, BFNone)
+}
+
+func (b *BlockChain) checkBlockSanityForPrepared(block *btcutil.Block, flags BehaviorFlags, p *devXAPCombinedBlock) error {
+	var nativeM *devBTCNativeMContext
+	if p.hasNativeM() {
+		nativeM = b.devBTCNativeM
+	}
+	return checkBlockSanityForNativeM(block, b.chainParams.PowLimit, b.timeSource, flags, nativeM)
 }
 
 // ExtractCoinbaseHeight attempts to extract the height of the block from the
@@ -1063,6 +1096,15 @@ func (b *BlockChain) checkBIP0030(node *blockNode, block *btcutil.Block, view *U
 func CheckTransactionInputs(tx *btcutil.Tx, isNew bool, txHeight int32, utxoView *UtxoViewpoint, chainParams *chaincfg.Params) (int64, wire.TxAssets, error) {
 	// Coinbase transactions have no inputs.
 	msgTx := tx.MsgTx()
+	if msgTx.IsNativeXAP() {
+		return 0, nil, ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error())
+	}
+	// A verified combined registration is handled by the block admission
+	// plan before this ordinary-input path. Its shape alone grants no
+	// exemption and must never be checked as a legacy Anchor or DeAnchor.
+	if common.HasDevXAPCombinedHint(msgTx) || common.HasXAPDescendD3Hint(msgTx) {
+		return 0, nil, ruleError(ErrDevXAPCombinedInvalid, "XAP registration lacks authenticated admission")
+	}
 	if IsCoinBaseTx(msgTx) {
 		return 0, nil, nil
 	}
@@ -1223,6 +1265,10 @@ func CheckTransactionInputs(tx *btcutil.Tx, isNew bool, txHeight int32, utxoView
 // The caller holds chainLock. Historical exceptions are fixed consensus
 // inputs, independent of peer heights, sync status and the acceptance entry.
 func (b *BlockChain) checkAnchorTxsUnique(block *btcutil.Block) error {
+	return b.checkLegacyAnchorTxsUnique(block, nil)
+}
+
+func (b *BlockChain) checkLegacyAnchorTxsUnique(block *btcutil.Block, xap *devXAPCombinedBlock) error {
 	// TODO: 测试网重建后删除。仅兼容既有 H1708/H1709 中重复的同一
 	// Anchor，不将 replay 放行范围随 peer 宣告高度扩展到未来区块。
 	legacySameAnchor := b.chainParams.Net == wire.TestNet &&
@@ -1237,8 +1283,8 @@ func (b *BlockChain) checkAnchorTxsUnique(block *btcutil.Block) error {
 			txid == "ffd55194f0dae8daf18b1831fda96257cd73ad835869838cc49c1cf1f6bcbd49")
 	}
 	seen := make(map[string]*chainhash.Hash)
-	for _, tx := range block.Transactions() {
-		if !IsAnchorTx(tx.MsgTx()) {
+	for i, tx := range block.Transactions() {
+		if xap.contains(i) || xap.nativeMAt(i) != nil || !IsAnchorTx(tx.MsgTx()) {
 			continue
 		}
 
@@ -1256,7 +1302,11 @@ func (b *BlockChain) checkAnchorTxsUnique(block *btcutil.Block) error {
 		}
 		seen[lockedInfo.Utxo] = tx.Hash()
 
-		if info, _ := b.FetchAnchorTx(lockedInfo.Utxo); info != nil {
+		info, err := b.FetchAnchorTx(lockedInfo.Utxo)
+		if err != nil {
+			return fmt.Errorf("cannot verify anchor registration %s: %w", lockedInfo.Utxo, err)
+		}
+		if info != nil {
 			if legacySameAnchor && tx.MsgTx().TxID() == "2025513a5ad2bdb180bc1d239915fa813237f9c6724acfcaf5ae02971d803215" && info.AnchorTxid == tx.MsgTx().TxID() {
 				continue
 			}
@@ -1462,6 +1512,11 @@ func (b *BlockChain) checkConnectBlock(node *blockNode, block *btcutil.Block, vi
 }
 
 func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block, view *UtxoViewpoint, stxos *[]SpentTxOut, branch bool) error {
+	return b.checkConnectBlockForPrepared(node, block, view, stxos, branch, nil)
+}
+
+func (b *BlockChain) checkConnectBlockForPrepared(node *blockNode, block *btcutil.Block, view *UtxoViewpoint,
+	stxos *[]SpentTxOut, branch bool, xap *devXAPCombinedBlock) error {
 	// If the side chain blocks end up in the database, a call to
 	// CheckBlockSanity should be done here in case a previous version
 	// allowed a block that is no longer valid.  However, since the
@@ -1481,6 +1536,21 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 		return AssertError(fmt.Sprintf("inconsistent view when "+
 			"checking block connection: best hash is %v instead "+
 			"of expected %v", view.BestHash(), parentHash))
+	}
+
+	if err := b.checkDevXAPPlanBinding(node, block, xap); err != nil {
+		return err
+	}
+	if err := b.checkDevXAPCombinedUniqueness(node.parent, xap); err != nil {
+		return err
+	}
+	if xap.hasNativeM() {
+		if err := b.checkDevBTCNativeMUniqueness(node.parent, xap); err != nil {
+			return err
+		}
+		if err := b.utxoCache.checkLegacyNativeMBlock(block, xap); err != nil {
+			return err
+		}
 	}
 
 	// BIP0030 added a rule to prevent blocks which contain duplicate
@@ -1520,7 +1590,7 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 			return err
 		}
 	}
-	if err := b.checkAnchorTxsUnique(block); err != nil {
+	if err := b.checkLegacyAnchorTxsUnique(block, xap); err != nil {
 		return err
 	}
 
@@ -1554,7 +1624,10 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 		// countP2SHSigOps for whether or not the transaction is
 		// a coinbase transaction rather than having to do a
 		// full coinbase check again.
-		sigOpCost, err := GetSigOpCost(tx, i == 0, view, enforceBIP0016,
+		// The authenticated registration has no prevout or locking
+		// script to execute. Count its ordinary script bytes, not a
+		// fictitious P2SH or SegWit input.
+		sigOpCost, err := GetSigOpCost(tx, i == 0 || xap.contains(i) || xap.nativeMAt(i) != nil, view, enforceBIP0016,
 			enforceSegWit)
 		if err != nil {
 			return err
@@ -1581,7 +1654,26 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 	// bounds.
 	var totalFees int64
 	totalFeeAssets := wire.TxAssets{}
-	for _, tx := range transactions {
+	for i, tx := range transactions {
+		if op := xap.nativeMAt(i); op != nil {
+			// The synthetic ASCEND input is not an SN outpoint and pays
+			// nothing here. Only the real native R:0 output is created.
+			id := op.receipt.outpoint()
+			view.addTxOut(id, op.output, false, node.height)
+			if isDevNativeTArrival(op.receipt.mode) {
+				entry := view.LookupEntry(id)
+				if entry == nil {
+					return AssertError("native T scratch view is missing its planned output")
+				}
+				entry.markNativeXAPTransparent()
+			}
+			continue
+		}
+		if xap.contains(i) {
+			// Only the witnessed, source-verified registration checked
+			// above has no SatoshiNet input, balance, or network fee.
+			continue
+		}
 		txFee, feeAssets, err := CheckTransactionInputs(tx, false, node.height, view,
 			b.chainParams)
 		if err != nil {
@@ -1669,7 +1761,10 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 		// then we also enforce the relative sequence number based
 		// lock-times within the inputs of all transactions in this
 		// candidate block.
-		for _, tx := range block.Transactions() {
+		for i, tx := range block.Transactions() {
+			if xap.nativeMAt(i) != nil {
+				continue // no local input has a relative sequence lock
+			}
 			// A transaction can only be included within a block
 			// once the sequence locks of *all* its inputs are
 			// active.
@@ -1719,6 +1814,9 @@ func (b *BlockChain) checkConnectBlockFor(node *blockNode, block *btcutil.Block,
 		}
 	}
 
+	if !xap.fresh() {
+		return ErrDevXAPCombinedUnavailable
+	}
 	// Update the best hash for view to include this block since all of its
 	// transactions have been connected.
 	view.SetBestHash(&node.hash)
@@ -1736,12 +1834,20 @@ func (b *BlockChain) CheckConnectBlockTemplate(block *btcutil.Block) error {
 		if err := b.waitForDirectTipReadiness(block); err != nil {
 			return err
 		}
+		xap, err := b.prepareDevXAPBlock(block, BFNoPoWCheck, true)
+		if err != nil {
+			return err
+		}
+		actual := block
+		if rawOnly := xap.nativeMRawRetry(); rawOnly != nil {
+			actual = rawOnly
+		}
 		b.chainLock.Lock()
-		if !b.directTipReadinessLocked(block) {
+		if !b.directTipReadinessLocked(actual) {
 			b.chainLock.Unlock()
 			continue
 		}
-		err := b.checkConnectBlockTemplateLocked(block)
+		err = b.checkConnectBlockTemplateLocked(actual, xap)
 		if err == nil {
 			b.rememberPreparedBlock(*block.Hash(), block.MsgBlock().Header.PrevBlock)
 		} else {
@@ -1754,7 +1860,7 @@ func (b *BlockChain) CheckConnectBlockTemplate(block *btcutil.Block) error {
 
 // checkConnectBlockTemplateLocked performs template validation after the
 // external readiness wait and locked final check.
-func (b *BlockChain) checkConnectBlockTemplateLocked(block *btcutil.Block) error {
+func (b *BlockChain) checkConnectBlockTemplateLocked(block *btcutil.Block, xap *devXAPCombinedBlock) error {
 
 	// Skip the proof of work check as this is just a block template.
 	flags := BFNoPoWCheck
@@ -1769,7 +1875,7 @@ func (b *BlockChain) checkConnectBlockTemplateLocked(block *btcutil.Block) error
 		return ruleError(ErrPrevBlockNotBest, str)
 	}
 
-	err := checkBlockSanity(block, b.chainParams.PowLimit, b.timeSource, flags)
+	err := b.checkBlockSanityForPrepared(block, flags, xap)
 	if err != nil {
 		return err
 	}
@@ -1786,7 +1892,7 @@ func (b *BlockChain) checkConnectBlockTemplateLocked(block *btcutil.Block) error
 	view.SetBestHash(&tip.hash)
 	newNode := newBlockNode(&header, tip)
 	block.SetHeight(newNode.height)
-	return b.checkConnectBlock(newNode, block, view, nil)
+	return b.checkConnectBlockForPrepared(newNode, block, view, nil, false, xap)
 }
 
 func (b *BlockChain) validateContractBlock(block *btcutil.Block, view *UtxoViewpoint) error {

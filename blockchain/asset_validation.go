@@ -38,6 +38,9 @@ func checkTransactionAssetBindings(tx *wire.MsgTx, view *UtxoViewpoint) error {
 		if entry == nil || entry.IsSpent() {
 			return ruleError(ErrMissingTxOut, fmt.Sprintf("missing asset metadata input %s", input.PreviousOutPoint))
 		}
+		if err := rejectLegacyNativeMInput(entry); err != nil {
+			return err
+		}
 		for _, asset := range entry.TxAssets() {
 			if asset.Name == (wire.AssetName{}) {
 				return ruleError(ErrBadTxOutValue, "satoshi (::) must not appear in input TxAssets")

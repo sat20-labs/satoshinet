@@ -179,6 +179,10 @@ func NewFromUnsignedTx(tx *wire.MsgTx) (*Packet, error) {
 // NOTE: To create a Packet from one's own data, rather than reading in a
 // serialization from a counterparty, one should use a psbt.New.
 func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
+	return newFromRawBytes(r, b64, nil)
+}
+
+func newFromRawBytes(r io.Reader, b64 bool, native *nativeXAPTransparentProfile) (*Packet, error) {
 	// If the PSBT is encoded in bas64, then we'll create a new wrapper
 	// reader that'll allow us to incrementally decode the contents of the
 	// io.Reader.
@@ -204,23 +208,29 @@ func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
 	if err != nil {
 		return nil, err
 	}
-	if GlobalType(keyCode) != UnsignedTxType || keyData != nil {
+	if GlobalType(keyCode) != UnsignedTxType || keyData != nil ||
+		(native != nil && keyCode != int(UnsignedTxType)) {
 		return nil, ErrInvalidPsbtFormat
 	}
 
-	// Now that we've verified the global type is present, we'll decode it
-	// into a proper unsigned transaction, and validate it.
-	value, err := wire.ReadVarBytes(
-		r, 0, MaxPsbtValueLength, "PSBT value",
-	)
+	// Only the explicit native entry selects the checked native Base codec.
+	maxValue := uint32(MaxPsbtValueLength)
+	if native != nil {
+		maxValue = uint32(native.maxBytes)
+	}
+	value, err := wire.ReadVarBytes(r, 0, maxValue, "PSBT value")
 	if err != nil {
 		return nil, err
 	}
-	msgTx := wire.NewMsgTx(2)
-
-	// BIP-0174 states: "The transaction must be in the old serialization
-	// format (without witnesses)."
-	err = msgTx.DeserializeNoWitness(bytes.NewReader(value))
+	var msgTx *wire.MsgTx
+	if native != nil {
+		msgTx, _, err = wire.ParseNativeXAPTransparentBase(value, native.context, native.version, native.maxBytes)
+	} else {
+		// BIP-0174's normal unsigned transaction uses the historical
+		// non-witness serialization.
+		msgTx = wire.NewMsgTx(2)
+		err = msgTx.DeserializeNoWitness(bytes.NewReader(value))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -238,6 +248,9 @@ func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
 		}
 		if keyint == -1 {
 			break
+		}
+		if native != nil {
+			return nil, ErrInvalidPsbtFormat
 		}
 
 		value, err := wire.ReadVarBytes(
@@ -261,7 +274,7 @@ func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
 	inSlice := make([]PInput, len(msgTx.TxIn))
 	for i := range msgTx.TxIn {
 		input := PInput{}
-		err = input.deserialize(r)
+		err = input.deserialize(r, native != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -272,6 +285,13 @@ func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
 	// Next we parse the OUTPUT section.
 	outSlice := make([]POutput, len(msgTx.TxOut))
 	for i := range msgTx.TxOut {
+		if native != nil {
+			key, _, err := getKey(r)
+			if err != nil || key != -1 {
+				return nil, ErrInvalidPsbtFormat
+			}
+			continue // this native T packet has empty output maps
+		}
 		output := POutput{}
 		err = output.deserialize(r)
 		if err != nil {
@@ -301,26 +321,29 @@ func NewFromRawBytes(r io.Reader, b64 bool) (*Packet, error) {
 // Serialize creates a binary serialization of the referenced Packet struct
 // with lexicographical ordering (by key) of the subsections.
 func (p *Packet) Serialize(w io.Writer) error {
+	return p.serialize(w, nil)
+}
+
+func (p *Packet) serialize(w io.Writer, nativeBase []byte) error {
 	// First we write out the precise set of magic bytes that identify a
 	// valid PSBT transaction.
 	if _, err := w.Write(psbtMagic[:]); err != nil {
 		return err
 	}
 
-	// Next we prep to write out the unsigned transaction by first
-	// serializing it into an intermediate buffer.
-	serializedTx := bytes.NewBuffer(
-		make([]byte, 0, p.UnsignedTx.SerializeSize()),
-	)
-	if err := p.UnsignedTx.SerializeNoWitness(serializedTx); err != nil {
-		return err
+	unsigned := nativeBase
+	if unsigned == nil {
+		serializedTx := bytes.NewBuffer(
+			make([]byte, 0, p.UnsignedTx.SerializeSize()),
+		)
+		if err := p.UnsignedTx.SerializeNoWitness(serializedTx); err != nil {
+			return err
+		}
+		unsigned = serializedTx.Bytes()
 	}
 
-	// Now that we have the serialized transaction, we'll write it out to
-	// the proper global type.
-	err := serializeKVPairWithType(
-		w, uint8(UnsignedTxType), nil, serializedTx.Bytes(),
-	)
+	// Both formats use the existing unsigned transaction global key.
+	err := serializeKVPairWithType(w, uint8(UnsignedTxType), nil, unsigned)
 	if err != nil {
 		return err
 	}

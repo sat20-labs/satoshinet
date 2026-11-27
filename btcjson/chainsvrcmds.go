@@ -287,6 +287,18 @@ func NewGetAnchorTxInfoCmd(utxo string) *GetAnchorTxInfoCmd {
 	}
 }
 
+// GetXAPCombinedRegistrationCmd reads the canonical development receipt for
+// one Bitcoin host transaction (ChainTag is fixed by the development profile).
+type GetXAPCombinedRegistrationCmd struct {
+	HostTxID string
+}
+
+// GetXAPBTCNativeMRegistrationCmd reads one canonical native M development
+// receipt by its original Bitcoin host transaction.
+type GetXAPBTCNativeMRegistrationCmd struct {
+	HostTxID string
+}
+
 // GetBlockHeaderCmd defines the getblockheader JSON-RPC command.
 type GetBlockHeaderCmd struct {
 	Hash    string
@@ -1257,6 +1269,8 @@ func init() {
 	MustRegisterCmd("getblockcount", (*GetBlockCountCmd)(nil), flags)
 	MustRegisterCmd("getblockfilter", (*GetBlockFilterCmd)(nil), flags)
 	MustRegisterCmd("getblockhash", (*GetBlockHashCmd)(nil), flags)
+	MustRegisterCmd("getxapcombinedregistration", (*GetXAPCombinedRegistrationCmd)(nil), flags)
+	MustRegisterCmd("getxapbtcnativemregistration", (*GetXAPBTCNativeMRegistrationCmd)(nil), flags)
 	MustRegisterCmd("getblockheader", (*GetBlockHeaderCmd)(nil), flags)
 	MustRegisterCmd("getblockstats", (*GetBlockStatsCmd)(nil), flags)
 	MustRegisterCmd("getblocktemplate", (*GetBlockTemplateCmd)(nil), flags)

@@ -6,7 +6,9 @@
 package blockchain
 
 import (
+	"bytes"
 	"container/list"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	contractframework "github.com/sat20-labs/satoshinet/contract/framework"
 	"github.com/sat20-labs/satoshinet/database"
+	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/indexer/indexer"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -113,6 +116,8 @@ type BlockChain struct {
 	hashCache              *txscript.HashCache
 	interrupt              <-chan struct{}
 	validationCache        *blockValidationCache
+	devXAPCombined         *devXAPCombinedContext
+	devBTCNativeM          *devBTCNativeMContext
 	posDurabilityErr       error // chainLock; failed durable commit requires restart/repair
 
 	// The following fields are calculated based upon the provided chain
@@ -583,13 +588,78 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
-	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo) error {
+	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock) error {
+
+	return b.connectBlockWithMToT(node, block, stxos, anchorTxInfos, xap, nil)
+}
+
+// The controlled M spend provides a completely checked local scratch view.
+// It does not use a generic input exception, FastAdd or a KnownValid flag.
+func (b *BlockChain) connectBlockWithMToT(node *blockNode, block *btcutil.Block,
+	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock, mToT *devMToTCommit) error {
+
+	return b.connectBlockWithDevSpends(node, block, stxos, anchorTxInfos, xap, mToT, nil)
+}
+
+func (b *BlockChain) connectBlockWithDevSpends(node *blockNode, block *btcutil.Block,
+	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock, mToT *devMToTCommit, td3 *devTD3Commit) error {
+
+	return b.connectBlockWithTypedSpends(node, block, stxos, anchorTxInfos, xap, mToT, td3, nil)
+}
+
+func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil.Block,
+	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock, mToT *devMToTCommit, td3 *devTD3Commit,
+	ethLocal *devETHNativeTLocalCommit) error {
 
 	// Make sure it's extending the end of the best chain.
 	prevHash := &block.MsgBlock().Header.PrevBlock
 	if !prevHash.IsEqual(&b.bestChain.Tip().hash) {
 		return AssertError("connectBlock must be called with a block " +
 			"that extends the main chain")
+	}
+
+	// The validated observation has just been consumed in connectBestChain,
+	// before UTXO cache effects. Do not begin a source retry after mutation.
+	if xap != nil && (xap.hash != node.hash || xap.parent != *prevHash) {
+		return b.posStorageError(node.height, AssertError("development XAP admission does not match block commit"))
+	}
+	if ethLocal != nil {
+		member, err := devETHNativeTLocalMember(block)
+		if !b.isDevETHNativeTLocalBlock(block) || td3 != nil || mToT != nil || xap != nil ||
+			len(anchorTxInfos) != 0 || node.height != devETHNativeTLocalHeight || ethLocal.view == nil ||
+			ethLocal.record.scope != b.devBTCNativeM.scope || *ethLocal.view.BestHash() != node.hash ||
+			err != nil || !ethLocal.record.matchesBlock(block, member) {
+			return AssertError("native ETH T local spend scratch does not match the exact commit")
+		}
+		undo, err := encodeDevETHNativeTLocalUndo(stxos)
+		if err != nil || !bytes.Equal(undo, ethLocal.undo) {
+			return AssertError("native ETH T local spend scratch and typed undo differ")
+		}
+	} else if td3 != nil {
+		member, err := devTD3Member(block)
+		if mToT != nil || xap != nil || len(anchorTxInfos) != 0 || node.height != devTD3Height || td3.view == nil ||
+			td3.record.block != node.hash || td3.record.parent != *prevHash || *td3.view.BestHash() != node.hash ||
+			err != nil || !td3.record.matchesBlock(block, member) || len(stxos) != 1 || !stxos[0].NativeT {
+			return AssertError("native T D3 scratch does not match the exact commit")
+		}
+		route, err := devTD3RouteOf(member.MsgTx())
+		if err != nil || route != td3.route || route != b.devBTCNativeM.tD3Route() {
+			return AssertError("native T D3 scratch does not match the scoped route")
+		}
+		undo, err := encodeDevTD3Undo(stxos[0])
+		if err != nil || !bytes.Equal(undo, td3.undo) {
+			return AssertError("native T D3 scratch and typed undo differ")
+		}
+	} else if mToT != nil {
+		if xap != nil || len(anchorTxInfos) != 0 || node.height != devMToTHeight || mToT.view == nil ||
+			mToT.record.block != node.hash || mToT.record.parent != *prevHash || *mToT.view.BestHash() != node.hash ||
+			!hasDevMToTBlock(block.MsgBlock()) {
+			return AssertError("native M to T scratch does not match the exact commit")
+		}
+	} else if xap == nil {
+		if err := b.checkDevXAPPlanBinding(node, block, nil); err != nil {
+			return err
+		}
 	}
 
 	// Sanity check the correct number of stxos are provided.
@@ -618,6 +688,23 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 
 	// Atomically insert info into the database.
 	err = b.db.Update(func(dbTx database.Tx) error {
+		if mToT != nil || td3 != nil || ethLocal != nil {
+			// Unlike the generic staged path, publish neither a raw-only
+			// candidate nor its status before the spend is also durable.
+			if err := dbStoreDevBTCNativeMBlock(dbTx, block); err != nil {
+				return err
+			}
+			stored := *node
+			stored.status |= statusDataStored | statusValid
+			if err := dbStoreBlockNode(dbTx, &stored); err != nil {
+				return err
+			}
+		}
+		// Record the unique native source before flushing its output.
+		// Any failure aborts both writes and canonical best-state progress.
+		if err := b.dbConnectDevBTCNativeM(dbTx, block, xap); err != nil {
+			return err
+		}
 		// If the pruneTarget isn't 0, we should attempt to delete older blocks
 		// from the database.
 		if b.pruneTarget != 0 {
@@ -673,14 +760,32 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		if err != nil {
 			return err
 		}
+		if mToT != nil {
+			if err := mToT.put(dbTx, b.devBTCNativeM); err != nil {
+				return err
+			}
+		}
 
 		// Update the transaction spend journal by adding a record for
 		// the block that contains all txos spent by it.
-		err = dbPutSpendJournalEntry(dbTx, block.Hash(), stxos)
-		if err != nil {
-			return err
+		if ethLocal != nil {
+			if err := ethLocal.put(dbTx, block); err != nil {
+				return err
+			}
+		} else if td3 != nil {
+			if err := td3.put(dbTx); err != nil {
+				return err
+			}
+		} else {
+			err = dbPutSpendJournalEntryScoped(dbTx, block.Hash(), stxos, b.devBTCNativeM)
+			if err != nil {
+				return err
+			}
 		}
 
+		if err := b.dbConnectDevXAPCombined(dbTx, xap); err != nil {
+			return err
+		}
 		if b.contractStateManager != nil && b.contractBlockValidator != nil {
 			provider, ok := b.contractBlockValidator.(ContractBlockStateProvider)
 			if ok {
@@ -732,6 +837,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	}
 
 	// This node is now the end of the best chain.
+	if mToT != nil || td3 != nil || ethLocal != nil {
+		b.index.Lock()
+		node.status |= statusDataStored | statusValid
+		b.index.addNode(node)
+		b.index.Unlock()
+	}
 	b.bestChain.SetTip(node)
 	if node.Height() > int32(b.tipHeight) {
 		b.tipHeight = int(node.Height())
@@ -750,6 +861,9 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// callbacks or concurrent proposals. Supplied blocks need no RPC fetch;
 	// the node DKVS provider also reads committed contract state locally.
 	if b.assetIndexerMgr != nil {
+		if td3 != nil {
+			b.publishDevNativeBTCD3SatsProjection(block, td3.record)
+		}
 		b.assetIndexerMgr.ConnectBlock(block.MsgBlock(), int(block.Height()), b.tipHeight)
 		if !b.assetIndexerMgr.InternalTipReady(int(node.height), &node.hash) {
 			return AssetIndexerNotReadyError{TargetHeight: int(node.height), TargetHash: node.hash}
@@ -821,8 +935,74 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 	newTotalTxns := curTotalTxns - uint64(len(block.MsgBlock().Transactions))
 	state := newBestState(prevNode, blockSize, blockWeight, numTxns,
 		newTotalTxns, CalcPastMedianTime(prevNode))
+	local := b.isDevETHNativeTLocalBlock(block)
+	if node.height == devTD3Height {
+		// Stop exact-block projection before the durable detach, even if the
+		// detach fails. The asset index writer is serialized by the manager.
+		b.revokeDevNativeBTCD3SatsProjection(node.hash)
+	}
 
 	err = b.db.Update(func(dbTx database.Tx) error {
+		var stxos []SpentTxOut
+		var td3 *btcutil.Tx
+		if local {
+			var err error
+			stxos, err = b.dbCheckDevETHNativeTLocalCommit(dbTx, node, block)
+			if err != nil {
+				return err
+			}
+			if err := dbCheckDevETHNativeTLocalOutputs(dbTx, block, true); err != nil {
+				return err
+			}
+			member, err := devETHNativeTLocalMember(block)
+			if err != nil {
+				return err
+			}
+			var restored [2]SpentTxOut
+			for i, in := range member.MsgTx().TxIn {
+				row := view.LookupEntry(in.PreviousOutPoint)
+				if row == nil || row.IsSpent() {
+					return devBTCNativeMCorruption("ETH T local undo did not restore both actual predecessors")
+				}
+				restored[i] = row.spentOutput()
+			}
+			got, a := encodeDevETHNativeTLocalUndo(restored[:])
+			want, c := encodeDevETHNativeTLocalUndo(stxos)
+			if a != nil || c != nil || !bytes.Equal(got, want) {
+				return devBTCNativeMCorruption("ETH T local undo restored different predecessor facts")
+			}
+			for n := range member.MsgTx().TxOut {
+				row := view.LookupEntry(wire.OutPoint{Hash: *member.Hash(), Index: uint32(n)})
+				if row == nil || !row.IsSpent() {
+					return devBTCNativeMCorruption("ETH T local undo did not remove an actual successor output")
+				}
+			}
+		} else if err := b.dbDisconnectDevBTCNativeM(dbTx, node, block); err != nil {
+			return err
+		}
+		if !local && hasDevTD3Block(block.MsgBlock()) {
+			var err error
+			td3, err = devTD3Member(block)
+			if err != nil {
+				return err
+			}
+			// Check and hold the typed journal while its marker and block
+			// index are still present. Use the same owned rows below.
+			stxos, err = dbFetchSpendJournalEntryForDisconnectScoped(dbTx, block, b.devBTCNativeM)
+			if err != nil || len(stxos) != 1 {
+				return devBTCNativeMCorruption("native T D3 disconnect lost its typed journal")
+			}
+			R := td3.MsgTx().TxIn[0].PreviousOutPoint
+			restored := view.LookupEntry(R)
+			if restored == nil || restored.IsSpent() {
+				return devBTCNativeMCorruption("native T D3 undo did not restore its R")
+			}
+			got, a := encodeDevTD3Undo(restored.spentOutput())
+			want, c := encodeDevTD3Undo(stxos[0])
+			if a != nil || c != nil || !bytes.Equal(got, want) {
+				return devBTCNativeMCorruption("native T D3 R restore differs from the typed journal")
+			}
+		}
 		// Update best block state.
 		err := dbPutBestState(dbTx, state, prevNode.workSum)
 		if err != nil {
@@ -848,16 +1028,18 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 		// Update the utxo set using the state of the utxo view.  This
 		// entails restoring all of the utxos spent and removing the new
 		// ones created by the block.
-		err = dbPutUtxoView(dbTx, view)
+		err = dbPutUtxoViewScoped(dbTx, view, b.devBTCNativeM)
 		if err != nil {
 			return err
 		}
 
 		// Before we delete the spend journal entry for this back,
 		// we'll fetch it as is so the indexers can utilize if needed.
-		stxos, err := dbFetchSpendJournalEntryForDisconnect(dbTx, block)
-		if err != nil {
-			return err
+		if !local && td3 == nil {
+			stxos, err = dbFetchSpendJournalEntryForDisconnectScoped(dbTx, block, b.devBTCNativeM)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Update the transaction spend journal by removing the record
@@ -883,7 +1065,23 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 				return err
 			}
 		}
-		for _, tx := range block.Transactions() {
+		for i, tx := range block.Transactions() {
+			if tx.MsgTx().IsNativeXAP() {
+				continue // its exact owned receipt and R:0 were handled above
+			}
+			if h, found := scommon.DevBTCXAPAscendHint(tx.MsgTx()); b.devXAPCombined != nil &&
+				found && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
+				if b.DevBTCETHFullCombinedEnabled() {
+					if err := b.dbDisconnectDevBTCETHFull(dbTx, node, block, i, h); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := dbDisconnectDevXAPCombined(dbTx, block, i, h); err != nil {
+					return err
+				}
+				continue
+			}
 			if !IsAnchorTx(tx.MsgTx()) {
 				continue
 			}
@@ -896,11 +1094,30 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 				return err
 			}
 		}
+		if local {
+			// h35's receipt and its two source owners are still canonical.
+			return dbTx.Metadata().DeleteBucket(devETHNativeTLocalBucket)
+		}
+		if td3 != nil {
+			// Undo of this spend only; the v4 birth and its source bond
+			// remain canonical until their own older block is detached.
+			return dbDeleteDevTD3Record(dbTx, td3)
+		}
 
 		return nil
 	})
 	if err != nil {
+		if local {
+			return b.posStorageError(node.height, err)
+		}
 		return err
+	}
+	// Publish the named local spend's undo only after its marker, restored
+	// inputs and new best state are durable, just as on that lane's connect.
+	if local {
+		if err := database.Sync(b.db); err != nil {
+			return b.posStorageError(node.height, err)
+		}
 	}
 
 	// Prune fully spent entries and mark all entries in the view unmodified
@@ -1049,13 +1266,13 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		// details are generated.
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		anchorTxInfos := make([]AnchorTxInfo, 0, countSpentOutputs(block))
-		err = b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()))
+		err = b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()), nil)
 		if err != nil {
 			return err
 		}
 
 		// Update the database and chain state.
-		err = b.connectBlock(n, block, stxos, anchorTxInfos)
+		err = b.connectBlock(n, block, stxos, anchorTxInfos, nil)
 		if err != nil {
 			return err
 		}
@@ -1150,21 +1367,35 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 					&n.hash, n.height, block.Hash()))
 		}
 
-		// Load all of the utxos referenced by the block that aren't
-		// already in the view.
-		err = view.fetchInputUtxos(b.utxoCache, block)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		// Load all of the spent txos for the block from the spend
-		// journal.
+		// Check canonical birth outputs against the view already rewound
+		// through newer blocks. Do this before fetchInputUtxos can insert
+		// any outputs of the current block as in-flight predecessors.
 		var stxos []SpentTxOut
 		err = b.db.View(func(dbTx database.Tx) error {
-			stxos, err = dbFetchSpendJournalEntryForDisconnect(dbTx, block)
+			if b.DevBTCETHFullCombinedEnabled() && n.height == devBTCETHFullRegHeight {
+				if _, err := b.dbCanonicalDevBTCETHFull(dbTx, n, block); err != nil {
+					return err
+				}
+			}
+			if b.DevBTCETHFullCombinedEnabled() && n.height == devBTCETHFullChildHeight {
+				if err := checkDevBTCETHFullBlockPhase(block.MsgBlock(), n.height); err != nil {
+					return err
+				}
+				if err := b.checkDevBTCETHFullApproval(block, n.height); err != nil {
+					return err
+				}
+			}
+			if _, err := b.dbCommittedDevNativeAt(dbTx, n, block, true, view); err != nil {
+				return err
+			}
+			// Load the spent outputs of this block in the same local read.
+			stxos, err = dbFetchSpendJournalEntryForDisconnectScoped(dbTx, block, b.devBTCNativeM)
 			return err
 		})
 		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := view.fetchInputUtxos(b.utxoCache, block); err != nil {
 			return nil, nil, nil, err
 		}
 
@@ -1200,6 +1431,13 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 			return err
 		})
 		if err != nil {
+			return nil, nil, nil, err
+		}
+
+		// A stored/previously valid R is not reusable authority.
+		// Branch attachment of R is outside the direct-tip development
+		// composition. Refuse here, before any canonical detach.
+		if err := b.checkDevXAPPlanBinding(n, block, nil); err != nil {
 			return nil, nil, nil, err
 		}
 
@@ -1264,7 +1502,14 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 //     This is useful when using checkpoints.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block,
+	flags BehaviorFlags, validatedXAP *devXAPCombinedBlock) (bool, error) {
+
+	// Only the same call to full validation may supply these XAP rows.
+	// Neither a KnownValid status nor BFFastAdd can supply them.
+	if err := b.checkDevXAPPlanBinding(node, block, validatedXAP); err != nil {
+		return false, err
+	}
 	fastAdd := flags&BFFastAdd == BFFastAdd
 
 	flushIndexState := func() {
@@ -1288,7 +1533,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		// Perform several checks to verify the block can be connected
 		// to the main chain without violating any rules and without
 		// actually connecting the block.
-		if !fastAdd {
+		if !fastAdd && validatedXAP == nil {
 			// We create a viewpoint here to avoid spending or adding new
 			// coins to the utxo cache.
 			//
@@ -1329,13 +1574,18 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		anchorTxInfos := make([]AnchorTxInfo, 0, countSpentOutputs(block))
 
-		err := b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()))
+		err := b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()), validatedXAP)
 		if err != nil {
+			if validatedXAP.hasNativeM() {
+				// The complete scratch/preflight already passed. Stop on
+				// unexpected failures rather than reusing a dirty POS cache.
+				return false, b.posStorageError(node.height, err)
+			}
 			return false, err
 		}
 
 		// Connect the block to the main chain.
-		err = b.connectBlock(node, block, stxos, anchorTxInfos)
+		err = b.connectBlock(node, block, stxos, anchorTxInfos, validatedXAP)
 		if err != nil {
 			// If we got hit with a rule error, then we'll mark
 			// that status of the block as invalid and flush the
@@ -2176,6 +2426,10 @@ func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
 		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
 	}
 	if err != nil {
+		if err == ErrDevXAPCombinedUnavailable || err == ErrDevXAPCombinedDisabled ||
+			errors.Is(err, errDevBTCNativeMUnavailable) || errors.Is(err, errDevBTCNativeMDisabled) {
+			return err
+		}
 		// If we errored out during the verification of the reorg branch,
 		// it's ok to return nil as we reconsidered the block and determined
 		// that it's invalid.
@@ -2337,6 +2591,14 @@ type Config struct {
 	// OnBlockConnected is called after a best-chain block, optional indexes,
 	// SatoshiNet indexer, and UTXO cache flush have completed.
 	OnBlockConnected func(int32)
+
+	// DevXAPCombinedRegistration is nil for normal node startup. An isolated
+	// composition must explicitly supply its pinned development BTC source.
+	DevXAPCombinedRegistration *DevXAPCombinedRegistrationConfig
+
+	// DevBTCNativeM enables only the isolated native M block application.
+	// It is not supplied by ordinary startup or implied by RegNet alone.
+	DevBTCNativeM *DevBTCNativeMConfig
 }
 
 // New returns a BlockChain instance using the provided configuration details.
@@ -2374,6 +2636,28 @@ func New(config *Config) (*BlockChain, error) {
 	}
 
 	params := config.ChainParams
+	if config.DevBTCNativeM != nil && (config.DevXAPCombinedRegistration != nil || config.Prune != 0) {
+		return nil, fmt.Errorf("native M development requires its own unpruned database and admission profile")
+	}
+	if config.DevXAPCombinedRegistration != nil && config.DevXAPCombinedRegistration.BTCETHFull != nil && config.Prune != 0 {
+		return nil, fmt.Errorf("BTC to ETH combined F development requires an unpruned database")
+	}
+	devXAP, err := newDevXAPCombinedContext(config.DevXAPCombinedRegistration, params)
+	if err != nil {
+		return nil, err
+	}
+	devM, err := newDevBTCNativeMContext(config.DevBTCNativeM, params)
+	if err != nil {
+		return nil, err
+	}
+	if devM != nil && devM.mode == devETHNativeTMode {
+		// The general conflict check above stays intact. Only the named
+		// paired mode derives this existing combined route internally.
+		devXAP, err = newDevETHNativeTPairCombined(config.DevBTCNativeM, devM, params)
+		if err != nil {
+			return nil, err
+		}
+	}
 	targetTimespan := int64(params.TargetTimespan / time.Second)
 	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
 	adjustmentFactor := params.RetargetAdjustmentFactor
@@ -2391,6 +2675,8 @@ func New(config *Config) (*BlockChain, error) {
 		contractStateManager:   config.ContractStateManager,
 		interrupt:              config.Interrupt,
 		validationCache:        newBlockValidationCache(),
+		devXAPCombined:         devXAP,
+		devBTCNativeM:          devM,
 		minRetargetTimespan:    targetTimespan / adjustmentFactor,
 		maxRetargetTimespan:    targetTimespan * adjustmentFactor,
 		blocksPerRetarget:      int32(targetTimespan / targetTimePerBlock),
@@ -2403,6 +2689,9 @@ func New(config *Config) (*BlockChain, error) {
 		prevOrphans:            make(map[chainhash.Hash][]*orphanBlock),
 		deploymentCaches:       newThresholdCaches(chaincfg.DefinedDeployments),
 		pruneTarget:            config.Prune,
+	}
+	if devM.hasDevBTCNativeMStorage() || devM != nil && devM.fManifest != nil {
+		b.utxoCache.nativeStorage = devM
 	}
 	if b.assetIndexReadiness == nil && b.assetIndexerMgr != nil {
 		b.assetIndexReadiness = b.assetIndexerMgr
@@ -2425,8 +2714,35 @@ func New(config *Config) (*BlockChain, error) {
 	// Initialize the chain state from the passed database.  When the db
 	// does not yet contain any chain state, both it and the chain state
 	// will be initialized to contain only the genesis block.
+	if err := b.checkDevXAPCombinedDBScope(); err != nil {
+		return nil, err
+	}
+	if err := b.checkDevBTCNativeMDBScope(); err != nil {
+		return nil, err
+	}
+	if b.DevETHNativeTRegistrationEnabled() {
+		if err := b.db.View(func(dbTx database.Tx) error { return b.checkDevETHNativeTPairSeal(dbTx, true) }); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.initChainState(); err != nil {
 		return nil, err
+	}
+	if b.DevBTCETHFullCombinedEnabled() {
+		if err := b.db.View(func(dbTx database.Tx) error {
+			_, _, err := b.dbDevBTCETHFullHistory(dbTx, b.bestChain.Tip())
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if b.DevETHNativeTRegistrationEnabled() {
+		tip := b.bestChain.Tip()
+		if err := b.db.View(func(dbTx database.Tx) error {
+			return b.checkDevETHNativeTPairSeal(dbTx, tip != nil && tip.height == 0 && tip.hash == *b.chainParams.GenesisHash)
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	// Perform any upgrades to the various chain-specific buckets as needed.
@@ -2451,7 +2767,17 @@ func New(config *Config) (*BlockChain, error) {
 	// Make sure the utxo state is catched up if it was left in an inconsistent
 	// state.
 	bestNode := b.bestChain.Tip()
-	if err := b.InitConsistentState(bestNode, config.Interrupt); err != nil {
+	var committedTD3Block *btcutil.Block
+	var committedTD3 devTD3Record
+	if err := b.initConsistentState(bestNode, config.Interrupt, func(block *btcutil.Block, record devTD3Record) {
+		committedTD3Block, committedTD3 = block, record
+	}); err != nil {
+		return nil, err
+	}
+	if err := b.sealDevBTCETHFullScope(); err != nil {
+		return nil, err
+	}
+	if err := b.sealDevETHNativeTPair(); err != nil {
 		return nil, err
 	}
 	log.Infof("Chain state (height %d, hash %v, totaltx %d, work %v)",
@@ -2460,6 +2786,11 @@ func New(config *Config) (*BlockChain, error) {
 
 	b.ShowAllUtxo()
 
+	// Advertise the already checked restart fact only after chain startup
+	// has succeeded and before the asset indexer starts RPC catch-up.
+	if committedTD3Block != nil {
+		b.publishDevNativeBTCD3SatsProjection(committedTD3Block, committedTD3)
+	}
 	return &b, nil
 }
 

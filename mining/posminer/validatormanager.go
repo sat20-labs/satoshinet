@@ -58,6 +58,7 @@ type ValidatorManager struct {
 	lastBlock         int
 	quit              chan struct{}
 	posCandidateMutex sync.Mutex
+	posCandidateBusy  bool           // one owner at a time when development I/O runs unlocked
 	posCandidate      *wire.MsgBlock // retry unchanged until parent advances
 
 	generatorTicker *time.Ticker
@@ -573,7 +574,7 @@ func (vm *ValidatorManager) VerifyBlockSig(validatorId string, payload, sig []by
 func (vm *ValidatorManager) OnBlockGenerated(peer *peerpkg.Peer, msg *wire.MsgMineBlock) {
 	if vm.cfg.ChainParams.POSV2Height > 0 {
 		var decoded wire.MsgBlock
-		if decoded.Deserialize(bytes.NewReader(msg.Payload)) == nil && len(decoded.Transactions) > 0 {
+		if decoded.BtcDecodeLegacy(bytes.NewReader(msg.Payload), 0, wire.WitnessEncoding) == nil && len(decoded.Transactions) > 0 {
 			height, err := blockchain.ExtractCoinbaseHeight(btcutil.NewTx(decoded.Transactions[0]))
 			if err == nil && vm.cfg.ChainParams.POSV2Active(height) {
 				vm.onPOSBlockGenerated(peer, msg, &decoded, height)
@@ -614,7 +615,7 @@ func (vm *ValidatorManager) OnBlockGenerated(peer *peerpkg.Peer, msg *wire.MsgMi
 		// 检查block，是否可以被接受
 		var msgBlock wire.MsgBlock
 		rbuf := bytes.NewReader(msg.Payload)
-		if err := msgBlock.BtcDecode(rbuf, wire.ProtocolVersion, wire.WitnessEncoding); err != nil {
+		if err := msgBlock.BtcDecodeLegacy(rbuf, wire.ProtocolVersion, wire.WitnessEncoding); err != nil {
 			reason = "block BtcDecode failed, " + err.Error()
 			break
 		}

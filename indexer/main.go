@@ -12,17 +12,26 @@ import (
 )
 
 func NewIndexerMgr(dbPath, host, port, user, ps string, enableTls bool, params *chaincfg.Params, interrupt <-chan struct{}) (*indexer.IndexerMgr, error) {
-	return newIndexerMgr(dbPath, host, port, user, ps, enableTls, params, interrupt, nil, 0)
+	return newIndexerMgr(dbPath, host, port, user, ps, enableTls, params, interrupt, nil, 0, false)
 }
 
 func NewIndexerMgrWithDKVS(dbPath, host, port, user, ps string, enableTls bool, params *chaincfg.Params,
 	interrupt <-chan struct{}, dkvs *indexer.DKVSIntegrationConfig, selfCheckHeight int32) (*indexer.IndexerMgr, error) {
 
-	return newIndexerMgr(dbPath, host, port, user, ps, enableTls, params, interrupt, dkvs, selfCheckHeight)
+	return newIndexerMgr(dbPath, host, port, user, ps, enableTls, params, interrupt, dkvs, selfCheckHeight, false)
+}
+
+// NewLoopbackIndexerMgrWithDKVS uses the same asset data path and node RPC
+// client settings. Only this indexer's own HTTP listener is confined to the
+// local machine.
+func NewLoopbackIndexerMgrWithDKVS(dbPath, host, port, user, ps string, enableTls bool, params *chaincfg.Params,
+	interrupt <-chan struct{}, dkvs *indexer.DKVSIntegrationConfig, selfCheckHeight int32) (*indexer.IndexerMgr, error) {
+
+	return newIndexerMgr(dbPath, host, port, user, ps, enableTls, params, interrupt, dkvs, selfCheckHeight, true)
 }
 
 func newIndexerMgr(dbPath, host, port, user, ps string, enableTls bool, params *chaincfg.Params,
-	interrupt <-chan struct{}, dkvs *indexer.DKVSIntegrationConfig, selfCheckHeight int32) (*indexer.IndexerMgr, error) {
+	interrupt <-chan struct{}, dkvs *indexer.DKVSIntegrationConfig, selfCheckHeight int32, loopbackAPI bool) (*indexer.IndexerMgr, error) {
 
 	p, err := strconv.Atoi(port)
 	if err != nil {
@@ -49,7 +58,7 @@ func newIndexerMgr(dbPath, host, port, user, ps string, enableTls bool, params *
 	shareIndexer.InitIndexer(indexerMgr)
 	indexerMgr.Init()
 
-	rpc, err := initRpcService(dbPath, p+1, indexerMgr)
+	rpc, err := initRpcService(dbPath, p+1, indexerMgr, loopbackAPI)
 	if err != nil {
 		common.Log.Error(err)
 		if closeErr := indexerMgr.Close(); closeErr != nil {
@@ -61,9 +70,13 @@ func newIndexerMgr(dbPath, host, port, user, ps string, enableTls bool, params *
 	return indexerMgr, nil
 }
 
-func initRpcService(dbPath string, port int, indexerMgr *indexer.IndexerMgr) (*rpcserver.Rpc, error) {
+func initRpcService(dbPath string, port int, indexerMgr *indexer.IndexerMgr, loopback bool) (*rpcserver.Rpc, error) {
 
-	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	host := "0.0.0.0"
+	if loopback {
+		host = "127.0.0.1"
+	}
+	addr := fmt.Sprintf("%s:%d", host, port)
 	proxy := indexerMgr.GetChainParam().Name
 
 	rpc := rpcserver.NewRpc(indexerMgr)
