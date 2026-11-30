@@ -3,14 +3,13 @@ package base
 import (
 	"encoding/hex"
 	"fmt"
-	"github.com/sat20-labs/satoshinet/wire"
 	"strconv"
 	"strings"
 
 	indexer "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/anchortx"
-
 	"github.com/sat20-labs/satoshinet/indexer/common"
+	"github.com/sat20-labs/satoshinet/wire"
 )
 
 // genAscendFromAnchorPkScript requires b.mutex held by block indexing.
@@ -19,12 +18,7 @@ func (b *BaseIndexer) genAscendFromAnchorPkScript(anchorPkScript []byte, outputs
 	if err != nil {
 		return nil, err
 	}
-	data := ascendData(ascend)
-	data.BTCLucky, err = common.BTCLuckyMetadataFromOutputs(outputs)
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+	return b.ascendData(ascend, outputs)
 }
 
 // genAscendFromAnchorTx preserves the native witness during indexing and
@@ -45,12 +39,7 @@ func (b *BaseIndexer) genAscendFromAnchorTx(tx *wire.MsgTx, height int32) (*comm
 	if err != nil {
 		return nil, err
 	}
-	data := ascendData(ascend)
-	data.BTCLucky, err = common.BTCLuckyMetadataFromOutputs(tx.TxOut)
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+	return b.ascendData(ascend, tx.TxOut)
 }
 
 func (b *BaseIndexer) isAnchorCoreNode(pub []byte) bool {
@@ -62,7 +51,20 @@ func (b *BaseIndexer) isAnchorCoreNode(pub []byte) bool {
 	return ok
 }
 
-func ascendData(ascend *anchortx.AscendInfo) *common.AscendData {
+func (b *BaseIndexer) ascendData(ascend *anchortx.AscendInfo, outputs []*wire.TxOut) (*common.AscendData, error) {
+	lucky, err := common.BTCLuckyMetadataFromOutputs(outputs)
+	if err != nil {
+		return nil, err
+	}
+	if lucky != nil {
+		// Validation fixed the first output as the miner payout, including
+		// shares merged into that output. Index that actual amount.
+		lucky.RewardAddress, err = common.BTCLuckyPaymentAddress(outputs[0].PkScript, b.chaincfgParam)
+		if err != nil {
+			return nil, err
+		}
+		lucky.MinerRewardSats = outputs[0].Value
+	}
 	return &common.AscendData{
 		FundingUtxo: ascend.Utxo,
 		Value:       ascend.Value,
@@ -71,7 +73,8 @@ func ascendData(ascend *anchortx.AscendInfo) *common.AscendData {
 		Address:     ascend.Address,
 		PubA:        ascend.PubKeyA,
 		PubB:        ascend.PubKeyB,
-	}
+		BTCLucky:    lucky,
+	}, nil
 }
 
 func NewAscendingLedgerEntry(ascend *common.AscendData) *common.ChannelLedgerEntry {

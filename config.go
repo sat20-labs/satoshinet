@@ -151,6 +151,7 @@ type config struct {
 	ServerPubKey                   string        `long:"serverpubkey" description:"The public key of server node"`
 	TimerGenerate                  bool          `long:"timergenerate" description:"Generate (mine) bitcoins using the POS with timer enabled"`
 	BTCLuckyMining                 bool          `long:"btcluckymining" description:"Enable optional BTC lucky CPU mining"`
+	BTCLuckyRewardAddr             string        `long:"btcluckyrewardaddr" description:"SatoshiNet receiving address for BTC lucky rewards"`
 	BTCLuckyMiningJobs             string        `long:"btcluckyminingjobs" description:"BTC lucky mining job count or auto"`
 	BTCLuckyMiningLowPriority      bool          `long:"btcluckymininglowpriority" description:"Run BTC lucky mining jobs in cooperative low-priority mode"`
 	BTCLuckyMiningLowPrioritySleep time.Duration `long:"btcluckymininglowprioritysleep" description:"BTC lucky mining low-priority sleep duration. Valid time units are {s, m, h}."`

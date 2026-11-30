@@ -129,6 +129,8 @@ rpc_service:
 
 挖矿节点
 ----
+下文的 `miningpubkey` 用于聪网 PoS。BTC Lucky Mining 的公共通道分账版本单独使用 `btcluckyrewardaddr`，填写当前网络的聪网收款地址。完整配置和分账流程见 [BTC Lucky Mining](../docs/btc-lucky-mining.md)。
+
 我们先提供在mainnet上质押挖矿的教程。testnet4的流程一样，只是资产是ordx:f:dogcoin，数量是1000。
 挖矿节点挖矿时需要用钱包签名，需要导入wallet模块.
 

@@ -57,6 +57,7 @@ type AnchorManager struct {
 	anchorConfig  *AnchorConfig
 	superNodeList map[string][]byte // address > public key
 	quit          chan struct{}
+	luckyMaturity *btcLuckyMaturityState
 }
 
 // var anchorConfig *AnchorConfig
@@ -87,6 +88,7 @@ func StartAnchorManager(config *AnchorConfig) bool {
 	anchorManager.superNodeList = make(map[string][]byte)
 	anchorManager.anchorConfig = config
 	anchorManager.quit = make(chan struct{})
+	anchorManager.luckyMaturity = &btcLuckyMaturityState{done: make(chan struct{})}
 	log.Debugf("AnchorConfig: IndexerScheme: %s", anchorManager.anchorConfig.IndexerScheme)
 	log.Debugf("AnchorConfig: IndexerHost: %s", anchorManager.anchorConfig.IndexerHost)
 	log.Debugf("AnchorConfig: IndexerNet: %s", anchorManager.anchorConfig.IndexerProxy)
@@ -213,7 +215,7 @@ func checkAnchorInput(tx *wire.MsgTx, current, bindOutputs bool,
 			return nil, err
 		}
 	}
-	info, err := checkAnchorPkScriptWithCoreCheck(tx.TxIn[0].SignatureScript, current && !native,
+	info, err := checkAnchorPkScriptWithCoreCheck(tx.TxIn[0].SignatureScript, current,
 		isCoreNode, tx.TxOut, bindOutputs, native)
 	if err != nil {
 		return nil, err
@@ -241,13 +243,26 @@ func checkAnchorInput(tx *wire.MsgTx, current, bindOutputs bool,
 		return nil, err
 	}
 	mode := nativeproof.Historical
+	var publicFunding *nativeAnchorSourceResolver
 	if current {
 		mode = nativeproof.Current
+		if btcLuckyCore(info.WitnessScript, info.PubKeyA, info.PubKeyB, isCoreNode) != nil {
+			publicFunding, err = captureNativeAnchorSource(resolver, info.Utxo)
+			if err != nil {
+				return nil, err
+			}
+			resolver = publicFunding
+		}
 	}
 	_, err = nativeproof.Validate(proof, nativeproof.Source{Outpoint: info.Utxo, PkScript: pkScript,
 		Value: info.Value, Assets: info.TxAssets, BitcoinNetwork: config.ChainParams.Name, VerifyName: dkvs.VerifyRGB11Name}, resolver, mode)
 	if err != nil {
 		return nil, fmt.Errorf("invalid native anchor proof: %w", err)
+	}
+	if publicFunding != nil {
+		if err := publicFunding.rejectLuckyFunding(pkScript); err != nil {
+			return nil, err
+		}
 	}
 	return info, nil
 }
@@ -415,7 +430,7 @@ func CheckAnchorPkScriptWithCoreCheck(anchorPkScript []byte, bCheckUtxoAssets bo
 	return checkAnchorPkScriptWithCoreCheck(anchorPkScript, bCheckUtxoAssets, isCoreNode, outputs, bindOutputs, false)
 }
 
-func checkAnchorPkScriptWithCoreCheck(anchorPkScript []byte, bCheckUtxoAssets bool,
+func checkAnchorPkScriptWithCoreCheck(anchorPkScript []byte, current bool,
 	isCoreNode func([]byte) bool, outputs []*wire.TxOut, bindOutputs, nativeProof bool) (*AscendInfo, error) {
 	lucky, err := sindexer.BTCLuckyMetadataFromOutputs(outputs)
 	if err != nil {
@@ -506,7 +521,8 @@ func checkAnchorPkScriptWithCoreCheck(anchorPkScript []byte, bCheckUtxoAssets bo
 		return nil, fmt.Errorf("not signed by core node")
 	}
 
-	if bCheckUtxoAssets {
+	knownNonCoinbase := false
+	if current && !nativeProof && lucky == nil {
 		// 因为L1 indexer没有保存已经花费的utxo，所以仅在该Tx广播时检查，其他时间都不检查
 		//utxoLocked := fmt.Sprintf("%s:%d", lockedTxInfo.TxId, lockedTxInfo.Index)
 		lockedInfoInBTC, err := GetLockedUtxoInfo(lockedTxInfo.Utxo)
@@ -530,6 +546,11 @@ func checkAnchorPkScriptWithCoreCheck(anchorPkScript []byte, bCheckUtxoAssets bo
 		if !includeAssets(lockedInfoInBTC.AssetInfo, lockedTxInfo.TxAssets) {
 			return nil, fmt.Errorf("invalid assets")
 		}
+		knownNonCoinbase = lockedInfoInBTC.knownNonCoinbase
+	}
+	if err := checkBTCLuckyAnchor(lockedTxInfo, pkScript, pubkeyBytes0, pubkeyBytes1, outputs, lucky,
+		current, nativeProof, knownNonCoinbase, isCoreNode); err != nil {
+		return nil, err
 	}
 
 	return &AscendInfo{

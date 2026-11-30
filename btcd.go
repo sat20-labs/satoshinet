@@ -141,6 +141,7 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		btcdLog.Errorf("Unable to start anchor manager")
 		return err
 	}
+	anchortx.StartBTCLuckyMaturityLookup()
 	defer func() {
 		anchortx.Stop()
 		anchorLog.Infof("anchor manager shutdown complete")

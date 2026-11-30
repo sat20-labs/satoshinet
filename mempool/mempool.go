@@ -958,13 +958,13 @@ func (mp *TxPool) validateReplacement(tx *btcutil.Tx,
 //
 // This function MUST be called with the mempool lock held (for writes).
 func (mp *TxPool) maybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit,
-	rejectDupOrphans bool) ([]string, *TxDesc, error) {
+	rejectDupOrphans bool, lucky *preparedLuckyAnchor) ([]string, *TxDesc, error) {
 
 	txHash := tx.Hash()
 
 	// Check for mempool acceptance.
 	r, err := mp.checkMempoolAcceptance(
-		tx, isNew, rateLimit, rejectDupOrphans,
+		tx, isNew, rateLimit, rejectDupOrphans, lucky,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1009,9 +1009,13 @@ func (mp *TxPool) maybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit,
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) ([]string, *TxDesc, error) {
+	lucky, err := mp.prepareLuckyAnchor(tx)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Protect concurrent access.
 	mp.mtx.Lock()
-	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true)
+	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true, lucky)
 	mp.mtx.Unlock()
 
 	return hashes, txD, err
@@ -1053,8 +1057,9 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 
 			// Potentially accept an orphan into the tx pool.
 			for _, tx := range orphans {
+				// A Lucky Anchor has no L2 parents and cannot be an orphan.
 				missing, txD, err := mp.maybeAcceptTransaction(
-					tx, true, true, false)
+					tx, true, true, false, nil)
 				if err != nil {
 					// The orphan is now invalid, so there
 					// is no way any other orphans which
@@ -1130,6 +1135,10 @@ func (mp *TxPool) ProcessOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool, tag Tag) ([]*TxDesc, error) {
+	lucky, err := mp.prepareLuckyAnchor(tx)
+	if err != nil {
+		return nil, err
+	}
 	log.Tracef("Processing transaction %v", tx.Hash())
 
 	// Protect concurrent access.
@@ -1138,7 +1147,7 @@ func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool
 
 	// Potentially accept the transaction to the memory pool.
 	missingParents, txD, err := mp.maybeAcceptTransaction(tx, true, rateLimit,
-		true)
+		true, lucky)
 	if err != nil {
 		return nil, err
 	}
@@ -1343,6 +1352,10 @@ type MempoolAcceptResult struct {
 func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 	*MempoolAcceptResult, error) {
 
+	lucky, err := mp.prepareLuckyAnchor(tx)
+	if err != nil {
+		return nil, err
+	}
 	mp.mtx.RLock()
 	defer mp.mtx.RUnlock()
 
@@ -1350,7 +1363,7 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 	// which has the effect that we always check the fee paid from this tx
 	// is greater than min relay fee. We also reject this tx if it's
 	// already an orphan.
-	result, err := mp.checkMempoolAcceptance(tx, true, true, true)
+	result, err := mp.checkMempoolAcceptance(tx, true, true, true, lucky)
 	if err != nil {
 		log.Errorf("CheckMempoolAcceptance: %v", err)
 		return nil, err
@@ -1366,7 +1379,7 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 // transaction. It returns an error when the transaction fails to meet the
 // mempool policy, otherwise a `mempoolAcceptResult` is returned.
 func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
-	isNew, rateLimit, rejectDupOrphans bool) (*MempoolAcceptResult, error) {
+	isNew, rateLimit, rejectDupOrphans bool, lucky *preparedLuckyAnchor) (*MempoolAcceptResult, error) {
 
 	txHash := tx.Hash()
 
@@ -1433,7 +1446,7 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 	// Anchor verify tx from BTC Network.
 	if blockchain.IsAnchorTx(tx.MsgTx()) {
 		fmt.Printf("current tx is an anchor tx\n")
-		err := mp.CheckAnchorTxValid(tx.MsgTx(), isNew, nextBlockHeight)
+		err := mp.checkAnchorTxValid(tx.MsgTx(), isNew, nextBlockHeight, lucky)
 		if err != nil {
 			str := fmt.Sprintf("The anchor tx is invalid %v:%v",
 				txHash, err)

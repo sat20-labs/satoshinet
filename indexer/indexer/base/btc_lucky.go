@@ -3,7 +3,6 @@ package base
 import (
 	"encoding/hex"
 	"fmt"
-	indexer "github.com/sat20-labs/indexer/common"
 	"sort"
 
 	dbcodec "github.com/sat20-labs/indexer/indexer/db"
@@ -14,7 +13,7 @@ import (
 // GetBTCLuckyBlocks projects the existing durable ascends plus the current RPC
 // snapshot. No independent counter/history is written. Funding outpoints are
 // deduplicated before filtering, so the live snapshot overrides persisted data.
-func (b *RpcIndexer) GetBTCLuckyBlocks(pubkey string, start, limit int) (*common.BTCLuckyBlocks, error) {
+func (b *RpcIndexer) GetBTCLuckyBlocks(address string, start, limit int) (*common.BTCLuckyBlocks, error) {
 	if start < 0 || limit < 1 || limit > 1000 {
 		return nil, fmt.Errorf("invalid BTC lucky pagination")
 	}
@@ -41,23 +40,22 @@ func (b *RpcIndexer) GetBTCLuckyBlocks(pubkey string, start, limit int) (*common
 	records := []common.BTCLuckyBlock{}
 	blocks := make(map[string]struct{})
 	for _, ascend := range ascends {
-		if ascend == nil || ascend.BTCLucky == nil || ascend.Height > result.IndexedHeight {
+		if ascend == nil || ascend.BTCLucky == nil || ascend.AnchorTxId == "" || ascend.Height > result.IndexedHeight {
 			continue
 		}
-		miner := hex.EncodeToString(ascend.PubB)
-		if pubkey != "" && miner != pubkey {
+		metadata := ascend.BTCLucky
+		if metadata.RewardAddress == "" || metadata.MinerRewardSats <= 0 ||
+			(address != "" && metadata.RewardAddress != address) {
 			continue
 		}
-		blockHash := ascend.BTCLucky.BlockHash.String()
+		blockHash := metadata.BlockHash.String()
 		blocks[blockHash] = struct{}{}
 		result.TotalRewardSats += ascend.Value
-		service := ascend.PubA
-		if hex.EncodeToString(ascend.PubA) == indexer.GetBootstrapPubKey() {
-			service = ascend.PubB
-		}
-		records = append(records, common.BTCLuckyBlock{BTCHeight: ascend.BTCLucky.BlockHeight, BTCBlockHash: blockHash,
-			FundingUtxo: ascend.FundingUtxo, RewardSats: ascend.Value, MinerPubKey: miner, ServicePubKey: hex.EncodeToString(service),
-			RewardAddress: ascend.Address, L2Height: ascend.Height, AnchorTxID: ascend.AnchorTxId})
+		result.TotalMinerRewardSats += metadata.MinerRewardSats
+		records = append(records, common.BTCLuckyBlock{BTCHeight: metadata.BlockHeight, BTCBlockHash: blockHash,
+			FundingUtxo: ascend.FundingUtxo, RewardSats: ascend.Value, MinerRewardSats: metadata.MinerRewardSats,
+			ServicePubKey: hex.EncodeToString(ascend.PubA), RewardAddress: metadata.RewardAddress,
+			L2Height: ascend.Height, AnchorTxID: ascend.AnchorTxId})
 	}
 	sort.Slice(records, func(i, j int) bool {
 		if records[i].L2Height != records[j].L2Height {

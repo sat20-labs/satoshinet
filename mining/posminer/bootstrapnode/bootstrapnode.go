@@ -22,6 +22,11 @@ func IsCoreNode(pubKey []byte) bool {
 	}
 
 	// 从索引器查询结果：该节点已经与引导节点建立了通道，并且将资产质押到通道中（通过HasCoreNodeEligibility判断）
+	// Before an indexer is available only the configured identities above
+	// are known Core members.
+	if indexer.ShareIndexer == nil {
+		return false
+	}
 	return indexer.ShareIndexer.IsCoreNode(hex.EncodeToString(pubKey))
 }
 

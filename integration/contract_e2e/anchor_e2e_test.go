@@ -46,7 +46,7 @@ func TestNetworkAscendFromFakeL1Indexer(t *testing.T) {
 	// The fake L1 indexer must be listening before the SatoshiNet node starts,
 	// because the node reads the L1 indexer endpoint from its startup config and
 	// uses it while validating newly received ascend transactions.
-	fakeL1 := startFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()),
+	fakeL1 := startFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()),
 		map[string]*indexercommon.AssetsInUtxo{
 			lockedUtxo: {
 				OutPoint: lockedUtxo,

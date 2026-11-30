@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,11 +77,49 @@ func waitForPOSBlockError(err error) bool {
 		strings.Contains(message, "already in POS mining")
 }
 
+// These fixtures model already-indexed, ordinary Bitcoin funding transactions.
+// Give each transaction a position after the coinbase and keep its original
+// output index. Tests for coinbase or unknown funding use startFakeL1Indexer
+// directly and supply their own metadata without this ordinary-funding setup.
+func startFakeL1IndexerWithOrdinaryFunding(t *testing.T, indexerPubKey string,
+	ordinaryFunding map[string]*indexercommon.AssetsInUtxo) *httptest.Server {
+
+	t.Helper()
+	keys := make([]string, 0, len(ordinaryFunding))
+	for outpoint := range ordinaryFunding {
+		keys = append(keys, outpoint)
+	}
+	sort.Strings(keys)
+	const fundingBlockHeight = 100
+	positions := make(map[string]int)
+	confirmed := make(map[string]*indexercommon.AssetsInUtxo, len(keys))
+	for _, outpoint := range keys {
+		output := ordinaryFunding[outpoint]
+		require.NotNil(t, output)
+		require.Equal(t, outpoint, output.OutPoint)
+		require.Zero(t, output.UtxoId, "explicit positions must go through startFakeL1Indexer")
+		txid, vout, err := indexercommon.ParseUtxo(outpoint)
+		require.NoError(t, err)
+		if _, ok := positions[txid]; !ok {
+			positions[txid] = len(positions) + 1
+		}
+		entry := *output
+		entry.UtxoId = indexercommon.ToUtxoId(fundingBlockHeight, positions[txid], vout)
+		confirmed[outpoint] = &entry
+	}
+	return startFakeL1Indexer(t, indexerPubKey, confirmed)
+}
+
 func startFakeL1Indexer(t *testing.T, indexerPubKey string,
 	utxos map[string]*indexercommon.AssetsInUtxo) *httptest.Server {
 
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/testnet/btc/lucky/info" {
+			// This fixture supports ordinary funding, not Lucky settlement.
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/testnet/v3/indexer/pubkey" {
 			err := json.NewEncoder(w).Encode(indexerwire.IndexerPubKeyResp{
 				BaseResp: indexerwire.BaseResp{Code: 0, Msg: "ok"}, PubKey: indexerPubKey,

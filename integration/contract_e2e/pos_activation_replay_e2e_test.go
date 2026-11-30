@@ -126,7 +126,7 @@ func TestNetworkPOSV2ActivationBoundaryAndLegacyReplay(t *testing.T) {
 	// copying a database, bypassing validation, or adding approval to old blocks.
 	locked := templateLockedOutPoint("gas", 0)
 	gas := fixture.gasAnchor.TxOut[0].Assets[0].Name.String()
-	fake := startFakeL1Indexer(t, hex.EncodeToString(bootKey.PubKey().SerializeCompressed()), map[string]*indexercommon.AssetsInUtxo{
+	fake := startFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootKey.PubKey().SerializeCompressed()), map[string]*indexercommon.AssetsInUtxo{
 		locked: {OutPoint: locked, Value: 200000, PkScript: coreReward, Assets: []*indexercommon.DisplayAsset{testDisplayAsset(gas, "100000000")}},
 	})
 	observer = startSatoshiNetNode(t, fake, "legacy-replay", coreMnemonic)

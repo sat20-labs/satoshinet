@@ -3,13 +3,19 @@ package anchortx
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	btcchaincfg "github.com/btcsuite/btcd/chaincfg"
 	btcchainhash "github.com/btcsuite/btcd/chaincfg/chainhash"
+	btcscript "github.com/btcsuite/btcd/txscript"
 	btcwire "github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
 	"github.com/sat20-labs/rgb11/consensus"
 	"github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/issuance"
@@ -31,6 +37,7 @@ type nativeAnchorFacts struct {
 	raw           []byte
 	spent         bool
 	archived      bool
+	witnessCalls  int
 	outpointCalls int
 }
 
@@ -39,6 +46,7 @@ func (f *nativeAnchorFacts) CheckRGB11ChainNet(value strict_types.Value) error {
 }
 
 func (f *nativeAnchorFacts) ResolveRGB11Witness(txid [32]byte) (consignment.WitnessEvidence, error) {
+	f.witnessCalls++
 	if txid != f.txid {
 		return consignment.WitnessEvidence{}, consignment.ErrWitnessUnresolved
 	}
@@ -55,11 +63,24 @@ func (f *nativeAnchorFacts) ResolveRGB11Outpoint(point consignment.Outpoint) (co
 
 func nativeAnchor(t *testing.T, named, legacy bool) (*wire.MsgTx, *nativeAnchorFacts) {
 	t.Helper()
+	return nativeAnchorWithFunding(t, named, legacy, false, nil)
+}
+
+func nativeAnchorWithFunding(t *testing.T, named, legacy, public bool, coinbaseScript []byte) (*wire.MsgTx, *nativeAnchorFacts) {
+	t.Helper()
 	core, peer := testAnchorKeys(t)
+	registryCore := testAnchorKeyFromMnemonic(t, "uniform bulb body vital later special era tourist build chief devote annual", 0)
+	if public {
+		peer = registryCore
+	}
 	witness, channelScript, err := GetP2WSHscript(core.PubKey().SerializeCompressed(), peer.PubKey().SerializeCompressed())
 	require.NoError(t, err)
 	funding := btcwire.NewMsgTx(2)
-	funding.AddTxIn(btcwire.NewTxIn(&btcwire.OutPoint{Hash: btcchainhash.Hash{7}, Index: 1}, nil, nil))
+	if coinbaseScript != nil {
+		funding.AddTxIn(btcwire.NewTxIn(&btcwire.OutPoint{Index: ^uint32(0)}, coinbaseScript, nil))
+	} else {
+		funding.AddTxIn(btcwire.NewTxIn(&btcwire.OutPoint{Hash: btcchainhash.Hash{7}, Index: 1}, nil, nil))
+	}
 	funding.AddTxOut(btcwire.NewTxOut(600, channelScript))
 	hash := funding.TxHash()
 	seal, err := seals.NewGraphBlindSeal(hash[:], 0, 21)
@@ -75,7 +96,9 @@ func nativeAnchor(t *testing.T, named, legacy bool) (*wire.MsgTx, *nativeAnchorF
 	fullID := hex.EncodeToString(id[:])
 	ticker, err := dkvs.RGB11NameTicker("NAT", fullID)
 	require.NoError(t, err)
-	require.Equal(t, "nat@fabd", ticker)
+	if !public && coinbaseScript == nil {
+		require.Equal(t, "nat@fabd", ticker)
+	}
 	assetTicker := ticker
 	if legacy {
 		assetTicker = fullID
@@ -87,14 +110,13 @@ func nativeAnchor(t *testing.T, named, legacy bool) (*wire.MsgTx, *nativeAnchorF
 		require.NoError(t, err)
 		value, err := dkvs.RGB11NameValue(fullID)
 		require.NoError(t, err)
-		pubkey, err := hex.DecodeString(indexer.GetCoreNodePubKey())
-		require.NoError(t, err)
+		pubkey := registryCore.PubKey().SerializeCompressed()
+		require.Equal(t, indexer.GetCoreNodePubKey(), hex.EncodeToString(pubkey))
 		record, err := dkvs.NewRecord(key, value, pubkey,
 			dkvs.RecordOptions{Seq: dkvs.RGB11NameProofSeq, IssueHeight: 10})
 		require.NoError(t, err)
-		// The fixed synthetic Core signed this deterministic fixture record.
-		record.Signature, err = hex.DecodeString("3045022100b33d7bbc91e23cbcf2e29a2622872202fc4b4d1084f0f76220f16a321dcd99a902206280f79245f69c95f16060a582ae11bd897e0b3e5c88268bdcf364a3a77c2b3f")
-		require.NoError(t, err)
+		digest := dkvs.SigningHash(record)
+		record.Signature = ecdsa.Sign(registryCore, digest[:]).Serialize()
 		proof, err = nativeproof.WithRGB11Name(proof, record)
 		require.NoError(t, err)
 	}
@@ -166,6 +188,98 @@ func TestNativeAnchorAdmissionAndHistoricalReplay(t *testing.T) {
 	facts.archived = true
 	_, err = CheckAnchorTxValid(tx, false, false)
 	require.Error(t, err)
+}
+
+func TestPublicNativeAnchorUsesVerifiedBitcoinSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantError string
+		sourceKind      string
+		marked          bool
+		viaHTTP         bool
+	}{
+		{name: "ordinary defaults to one raw lookup", viaHTTP: true},
+		{name: "ordinary custom resolver needs no HTTP"},
+		{name: "forbidden Lucky coinbase", sourceKind: "lucky", wantError: "must use the public settlement Anchor"},
+		{name: "malformed Lucky coinbase", sourceKind: "malformed", wantError: "invalid BTC Lucky coinbase extra nonce"},
+		{name: "Lucky marker cannot carry a native proof", marked: true, wantError: "requires the public channel's Core signature and plain sats"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var coinbaseScript []byte
+			if tc.sourceKind != "" {
+				builder := btcscript.NewScriptBuilder().AddInt64(10).AddData([]byte("satoshinet"))
+				if tc.sourceKind == "lucky" {
+					bootstrap, _ := testAnchorKeys(t)
+					addr, err := common.PubKeyBytesToP2TRAddress(bootstrap.PubKey().SerializeCompressed(), &chaincfg.TestNetParams)
+					require.NoError(t, err)
+					payout, err := common.BTCLuckyPaymentScript(addr, &chaincfg.TestNetParams)
+					require.NoError(t, err)
+					builder.AddData(make([]byte, 8)).AddData(payout)
+				}
+				var err error
+				coinbaseScript, err = builder.Script()
+				require.NoError(t, err)
+			}
+			tx, facts := nativeAnchorWithFunding(t, true, false, true, coinbaseScript)
+			if tc.marked {
+				marker, err := (common.BTCLuckyMetadata{Version: common.BTCLuckyVersion, BlockHeight: 10, BlockHash: chainhash.Hash{3}}).Script()
+				require.NoError(t, err)
+				tx.AddTxOut(wire.NewTxOut(0, nil, marker))
+				signNativeAnchor(t, tx)
+			}
+			var rawCalls atomic.Int64
+			source := btcchainhash.Hash(facts.txid).String()
+			blockHash := strings.Repeat("3", 64)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !tc.viaHTTP {
+					t.Errorf("custom resolver must not need a direct HTTP request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				switch r.URL.Path {
+				case "/testnet/v3/bitcoin/block-header/0":
+					assertJSON(t, w, indexerwire.BitcoinBlockHeaderResp{Data: &indexerwire.BitcoinBlockHeader{Hash: btcchaincfg.TestNet4Params.GenesisHash.String()}})
+				case "/testnet/v3/bitcoin/block-header/10":
+					assertJSON(t, w, indexerwire.BitcoinBlockHeaderResp{Data: &indexerwire.BitcoinBlockHeader{Height: 10, Hash: blockHash, Confirmations: 100}})
+				case "/testnet/v3/bitcoin/tx/status/batch":
+					assertJSON(t, w, indexerwire.BitcoinTxStatusResp{Data: []*indexerwire.BitcoinTxStatus{{TxID: source,
+						Exists: true, Confirmed: true, BlockHeight: 10, BlockHash: blockHash, Confirmations: 100}}})
+				case "/testnet/v3/bitcoin/rawtx/batch":
+					rawCalls.Add(1)
+					var req indexerwire.BitcoinTxIDsReq
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.TxIDs) != 1 || req.TxIDs[0] != source {
+						t.Error("raw lookup must target the exact native source")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					assertJSON(t, w, indexerwire.BitcoinRawTxResp{Data: []*indexerwire.BitcoinRawTx{{TxID: source, RawTx: hex.EncodeToString(facts.raw)}}})
+				case "/testnet/v3/bitcoin/outspends/batch":
+					assertJSON(t, w, indexerwire.BitcoinOutspendsResp{Data: []*indexerwire.BitcoinOutspend{{Outpoint: source + ":0", Exists: true}}})
+				default:
+					t.Errorf("unexpected L1 request %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+			anchorManager.anchorConfig.IndexerHost = strings.TrimPrefix(server.URL, "http://")
+			if tc.viaHTTP {
+				anchorManager.anchorConfig.NativeAssetResolver = nil
+			}
+			info, err := CheckAnchorTxValid(tx, true, false)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				require.Equal(t, source+":0", info.Utxo)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			if tc.viaHTTP {
+				require.EqualValues(t, 1, rawCalls.Load())
+			} else if tc.marked {
+				require.Zero(t, facts.witnessCalls, "native plus Lucky marker is rejected before contacting the resolver")
+			} else {
+				require.Equal(t, 1, facts.witnessCalls)
+			}
+		})
+	}
 }
 
 func TestNativeAnchorProofAndInvoiceCannotBeSubstituted(t *testing.T) {

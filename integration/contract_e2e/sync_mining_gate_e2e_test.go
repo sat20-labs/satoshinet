@@ -66,7 +66,7 @@ func newSyncMiningGateFixture(t *testing.T, blocks int, posV2Height int32) *sync
 	f.utxos = make(map[string]*indexercommon.AssetsInUtxo)
 	for h := 1; h <= blocks; h++ {
 		point := templateLockedOutPoint("sync-mining-gate", h)
-		f.utxos[point] = &indexercommon.AssetsInUtxo{OutPoint: point, Value: 200000, PkScript: f.locked,
+		f.utxos[point] = &indexercommon.AssetsInUtxo{UtxoId: indexercommon.ToUtxoId(h, 1, 0), OutPoint: point, Value: 200000, PkScript: f.locked,
 			Assets: []*indexercommon.DisplayAsset{testDisplayAsset("brc20:f:sgas", "100000")}}
 	}
 	base := contractE2EExecutablePath(t)
@@ -109,6 +109,8 @@ func (f *syncMiningGateFixture) l1(t *testing.T) *syncMiningGateL1 {
 			write(indexerwire.IndexerPubKeyResp{BaseResp: indexerwire.BaseResp{Code: 0, Msg: "ok"}, PubKey: indexerPub})
 		case "/testnet/kv/register":
 			write(indexerwire.RegisterPubKeyResp{BaseResp: indexerwire.BaseResp{Code: 0, Msg: "ok"}, PubKey: parentPub})
+		case "/testnet/btc/lucky/info":
+			write(map[string]any{"code": -1, "msg": "gate does not settle Bitcoin rewards"})
 		case "/testnet/btc/lucky/template":
 			templateNumber := l.templates.Add(1)
 			l.readyMu.Lock()
@@ -528,7 +530,10 @@ func TestNetworkBTCLuckyMinerWaitsForSatoshiNetSync(t *testing.T) {
 	f := newSyncMiningGateFixture(t, 3, chaincfg.RegressionNetParams.POSV2Height)
 	source := f.node(t, f.l1(t), true)
 	hash := f.produce(t, source, nil, 1, 3)
-	args := []string{"--btcluckymining", "--btcluckyminingjobs=1", "--serverpubkey=" + hex.EncodeToString(f.bootstrap.PubKey().SerializeCompressed())}
+	rewardAddress, err := scommon.PubKeyBytesToP2TRAddress(f.core.PubKey().SerializeCompressed(), &f.params)
+	require.NoError(t, err)
+	args := []string{"--btcluckymining", "--btcluckyminingjobs=1", "--btcluckyrewardaddr=" + rewardAddress,
+		"--serverpubkey=" + hex.EncodeToString(f.bootstrap.PubKey().SerializeCompressed())}
 	for _, scenario := range []string{"stop-while-waiting", "catch-up-then-stop"} {
 		t.Run(scenario, func(t *testing.T) {
 			l := f.l1(t)

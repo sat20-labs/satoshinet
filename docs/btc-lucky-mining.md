@@ -1,42 +1,27 @@
 # BTC Lucky Mining
 
-SatoshiNet 节点和 PWA 钱包使用同一个 Go miner。节点原生运行，PWA 通过钱包
-SDK 的 WASM 入口运行。节点的 `btcluckymining` 独立控制 Bitcoin CPU 挖矿。
-普通矿工的 coinbase 支付给自己与 L1 服务节点的 2-of-2 地址。核心节点使用
-自己的 L1 indexer，以 bootstrap 为共签方。节点在聪网链和索引同步后校验身份。
-对普通矿工提供模板的 L1 indexer 需将配置顶层的 `pubkey` 设为实际服务核心节点的公钥。
-留空时 `/v3/indexer/pubkey` 返回 bootstrap 公钥，普通矿工会在启动前报告身份错误。
+本文定义待实现的公共通道自动分账方案。链上没有需要迁移的 Lucky Mining 结果，本次直接切换到以下格式和流程。
 
-## 模板、挖矿与广播
+## 矿工配置与 Bitcoin 出块
 
-请求时，在包含 proxy 前缀的 L1 indexer 地址后拼接以下路径。
+- 节点和 PWA 共用 Go 矿工。矿工只填写当前网络的**聪网收款地址**。节点配置项为 `btcluckyrewardaddr`，PWA 在挖矿页面填写或选用钱包的聪网地址。聪网 PoS 的 `miningpubkey` 和 `miningaddr` 沿用原有用途。
+- 提供模板的 L1 索引器绑定实际服务的 Core。矿工从可信的服务配置得到该 Core 和 Bootstrap 的公共通道地址。该地址用于 Bitcoin coinbase 的全额奖励输出，收款方在矿工开始计算该模板时确定。
+- Coinbase 输入脚本在区块高度、`satoshinet` 标记和 8 字节 `extraNonce` 后，用一个规范的数据推送编码矿工收款地址对应的聪网付款脚本。校验脚本类型、编码和 Bitcoin coinbase 输入脚本长度。交易 ID 和区块 Merkle 根绑定收款脚本与公共通道奖励输出。
 
-1. 矿工从 L1 indexer 获取 `GET /btc/lucky/template`。同一模板的
-   响应对所有矿工相同，包含父块、版本、时间、bits、target、coinbase 金额、
-   witness commitment、按顺序排列的完整交易和 coinbase 的 Merkle 分支。
-   矿工轮询时发送上次的 ETag。模板相同，indexer 返回 HTTP 304。
-2. 矿工从随机的 64 位 extraNonce 起点给本地 worker 分配不同序列。
-   每个 worker 用高度、`satoshinet` 标记、extraNonce 和奖励地址构造
-   coinbase，沿 Merkle 分支更新根，再遍历区块头 nonce。获取下一份模板时，
-   已下载的模板仍可计算。父块变化后，旧模板可能失效。
-3. 命中后，矿工把包含 witness 的完整 Bitcoin 区块通过
-   `POST /v3/bitcoin/block/submit` 提交。请求采用 BIP22 的 JSON-RPC 2.0
-   `submitblock`，`params` 的第一个参数为完整区块的十六进制字符串。
-   接受时 `result` 为 `null`，拒绝时为原因字符串，RPC 错误放在 `error`。
-   indexer 无需查询 job 或模板，
-   直接调用 Bitcoin Core 的 `submitblock`。广播暂时不可达时，运行中的矿工
-   把同一完整块提交给备用 indexer。区块被明确拒绝时返回拒绝原因。
-   网关 503、响应截断、回执无法匹配、节点暂缺父块时，均尝试备用端。所有广播端暂不可达时保留完整块并重试。
-   收到接受或 duplicate 回执后，向同一个 indexer 核对 coinbase 高度的主链块哈希；侧链块不计入矿工的成功记录。
-   模板下载和完整块上传的默认总时限都是两分钟。停矿会取消正在传输的请求并释放内存中的候选块。
-4. 备用 indexer 可独立接收完整区块。原 indexer 恢复并同步后，
-   钱包通过 coinbase UTXO 发现奖励。`GET /btc/lucky/info` 的
-   近期中奖记录只包含经此 indexer 提交并接受的 Lucky 区块。
+### 模板与广播
 
-## 节点配置
+1. 从 L1 索引器的 `GET /btc/lucky/template` 读取父块、版本、时间、bits、target、coinbase 金额、witness commitment、按序排列的交易和 coinbase 的 Merkle 分支。轮询发送 `If-None-Match`，模板相同返回 HTTP 304。
+2. 各 worker 从随机的 64 位 `extraNonce` 起点取得不同序列，构造 coinbase，更新 Merkle 根，再搜索区块头 nonce。新模板下载期间可继续计算已缓存的模板。
+3. 命中后，用 BIP22 JSON-RPC 2.0 的 `submitblock` 把含 witness 的完整区块提交到 `POST /v3/bitcoin/block/submit`。`params[0]` 是完整区块的十六进制字符串。原端点暂不可用时，向备用索引器提交同一完整区块，保留原公共通道地址和矿工收款脚本。
+4. 收到 accepted 或 duplicate 回执后核对该高度的 Bitcoin 主链区块哈希。下载模板和提交区块默认各有两分钟时限。所有提交端均暂不可达时可重试同一块，停矿会取消传输并释放内存中的候选块。
+
+### 节点配置示例
+
+以下示例适用于实现本方案后的构建。
 
 ```ini
-btcluckymining=0
+btcluckymining=1
+btcluckyrewardaddr=YOUR_SATOSHINET_ADDRESS
 btcluckyminingjobs=1
 btcluckymininglowpriority=1
 btcluckymininglowprioritysleep=1ms
@@ -46,122 +31,27 @@ indexerhost=127.0.0.1:8009
 indexerproxy=testnet
 ```
 
-节点和 PWA 均通过 indexer 的 HTTP 接口提交完整区块。节点沿用上面的
-indexer 配置，`https://apiprd.ordx.market` 和 `https://apiprd.sat20.org`
-互为备用，保持同一网络路径。PWA 有 `SlaveIndexerL1` 时使用其中配置的
-备用 indexer。奖励公钥由提供模板的主 indexer 确定，启动前校验对应 STP 共签方已配置。PWA 固定以主钱包的第一个账户（账户索引 0）挖矿、接收和提取奖励。切换到其他钱包或子账户后，同一矿工继续运行。私网 PWA 在现有 `SlaveIndexerL1` 中指定内部备用服务。
+主端点负责模板归属，备用端点负责提交。切换网络时使用对应的索引器路径和聪网收款地址。
 
-```json
-{"jsonrpc":"2.0","id":"block-hash","method":"submitblock","params":["完整区块hex"]}
-```
+## 成熟后自动分账
 
-## 奖励提升与共签提取
+1. Core 从公共通道的 Bitcoin UTXO 中发现奖励。以链上的 coinbase 为准，核对 `satoshinet` 标记、收款脚本、原始 outpoint、金额、公共通道脚本、未花费状态，以及当前主链的区块哈希和确认数。成熟度沿用 L1 索引器 `share_rpc.bitcoin.coinbase_maturity`，通过 `/btc/lucky/info` 提供。默认 100 个确认，隔离测试链按其配置执行。
+2. Core 在成熟后签发一笔输出绑定的 AnchorTx，直接分配 coinbase 全额。聪网输出按矿工 85%、提供模板的 Core 10%、Bootstrap 5% 排列。服务费以聪为单位向下取整，余数归矿工，相同脚本合并并保留第一次出现的顺序。矿工直接收到普通聪网余额，分账由这一笔 AnchorTx 完成。
+3. 复用现有 `AscendData` 和 funding outpoint 的唯一性校验。重启或暂时广播失败后，从当前主链和已有 Anchor 记录继续处理。成熟前被重组移除的奖励退出待结算列表。Anchor 已确认后，深度 Bitcoin 重组仍可能影响其抵押来源，BTC 区块高度与哈希用于核验来源状态。
+4. 原始 Bitcoin coinbase 留在公共通道作抵押。待结算奖励由公共通道的 Lucky 入口独占处理，公共通道通用 Anchor 和选币也须避免提前消费或以普通资金绕过分账。结算后按现有公共通道规则管理其抵押。原始 BTC 由 Core 和 Bootstrap 的 2-of-2 控制，矿工控制 AnchorTx 支付到自己地址的聪网余额。
 
-L1 indexer 同步到实际 coinbase UTXO 后，钱包先展示等待成熟的奖励。只有当前
-L1 主链上的 coinbase 达到成熟度，已有的 L1 监控流程才会将奖励全额 ascend
-到原来的 2-of-2 地址。客户端签名前、服务端共签入口及客户端广播前均校验来源
-和成熟度；ascend 不花费原始 Bitcoin 输出。奖励由通道外管理，ascend 不会
-自动将其纳入通道承诺。
+Lucky 识别、成熟度和分账校验留在公共通道奖励流程和公共资金准入边界。删除私人通道的 Lucky 专用过滤、矿工共签和手动 Claim。私人通道的正常资产操作沿用各自的输入、资产和承诺校验。
 
-原始 L1 Lucky coinbase 通过 coinbase 来源及 `satoshinet` 标记识别；原始
-L2 anchor 使用 `CONTENT_TYPE_BTC_LUCKY` 标识并复核其 L1 来源。无论是否成熟、
-是否已 ascend 或已 claim，原始 L1 输出始终排除在普通通道选币、扩容和通道
-可用资产汇总之外，也不计入公共可用抵押余额。未 claim 的原始 L2 anchor
-同样不能直接纳入通道或通过普通 L2 共签花费。相关汇总按请求过滤这些 UTXO，
-不建立独立负债或公共额度模型，也不新增持久化余额库。
+聪网节点启动时从配置的同网络 L1 索引器读取一次成熟度。读取未完成或未取得有效值时，只拒绝 Lucky 分账，不影响普通交易。分账入池前，节点先通过 `/v3/utxo/info/:utxo` 按索引器视图确认输出未花费，并核对 coinbase 的区块位置、金额和脚本；再通过 `/v3/bitcoin/tx/evidence/batch` 取得交易原文、区块信息和确认数，本地解码核对币基承诺及分账规则。两次查询均在内存池全局锁外执行；它们是各自时点的观察，不构成 Bitcoin 链的原子快照，本步骤不额外查询区块或处理重组。已确认的聪网区块回放不发起 L1 查询，Core 对抵押的后续检查及结算历史不变。
 
-后台根据当前身份和 L1 已索引高度的区块哈希检查地址 UTXO，成功扫描后在下一次链尖或身份变化时再扫描。
-查询或广播暂时失败时，下一轮可重试；钱包重启后从当前 UTXO 重新发现奖励。奖励列表另外读取已有通道账本以展示历史。
-奖励校验要求交易报告的所属块哈希与同高度的 L1 主链哈希一致。
-原始 coinbase 保留在其原始 outpoint，不通过 splicing 找零替换；已映射奖励
-可通过既有通道账本继续发现。原始 L1 输出已花费或来源无法验证时，奖励条目
-显示错误并拒绝提取。
+## 中奖记录与钱包展示
 
-用户提取时，客户端和服务端重新校验原始 coinbase、当前 L1 确认数、anchor
-来源及其未花费输出。成熟度取自 L1 indexer 的 `share_rpc.bitcoin.coinbase_maturity`
-配置，并由 `/btc/lucky/info` 返回；配置或成功响应未提供成熟度（或为 0）时，
-使用 Bitcoin 默认值 100；请求、解析或服务错误仍返回错误。隔离私有链配置为
-10。成熟度按原始 L1 奖励计算，不从 ascend 重新计时。claim 继续复核成熟度，
-不增加第二轮等待。claim 收到远端签名后、广播前再次验证成熟度、来源、
-当前 L1 区块身份、原始 L1 与 anchor L2 输出的未花费状态，以及两层输出均未
-被普通通道管理或预留，并使用重新获取的 prevouts 完成签名验证。
-成熟不构成绝对最终性，极深 L1 重组仍可能使已映射奖励失去有效的 L1 来源。
+- PWA 区分 Bitcoin 已确认、等待成熟、已成熟且等待自动分账、已到账。成熟不代表 AnchorTx 已广播；已到账时显示 AnchorTx ID 和矿工实收金额。
+- AnchorTx 复用 `CONTENT_TYPE_BTC_LUCKY` 标记及输出绑定签名。标记记录 Bitcoin 区块高度、哈希，现有 funding outpoint 唯一地绑定币基输出。收款地址和实收金额由首个分账输出取得，服务 Core 从公共通道身份取得。
+- 中奖历史复用 `AscendData.BTCLucky` 和索引回滚路径，按聪网收款地址查询。`GET /{network}/v3/btc/lucky/blocks?address={satsnetAddress}&start=0&limit=20` 返回已确认的分账 Anchor。省略 `address` 时查询全部；汇总涵盖所有匹配记录。总奖励按 coinbase 全额记，矿工实收以对应输出为准。
 
-等待成熟期间若奖励被 L1 重组移除，不生成其 L2 anchor。单条来源或状态查询
-失败时，奖励列表保留该条 `status: "error"` 及 `error` 原因，其他奖励继续
-发现和处理；列表、配置或通道账本整体读取失败仍返回错误。普通 L1 unstake、
-sweep 等共签请求始终排除原始 Lucky coinbase，包括已 ascend 或已 claim 后，
-防止绕过分账或消耗映射的 L1 来源。
+## 验收
 
-提取交易花费 anchor 的第 0 个输出，要求两方真实签名；扣除
-`DEFAULT_FEE_SATSNET`（当前 10 sats）后，用户、服务节点、引导节点按
-85% / 10% / 5% 分配。10% 属于实际提供挖矿数据的索引器节点；核心节点使用
-自己的索引器时，85% 与 10% 均归自己，bootstrap 只收取 5% 网络基础服务费。
-整数余数归用户，相同收款脚本合并。核心节点使用引导节点作为共签方；引导节点
-不作为中奖者，不能通过调换 2-of-2 双方身份改变分账。
-已由普通通道管理或预留的 UTXO 不允许走此路径。
-
-claim 产生的输出是普通 L2 资产，仍由通道外管理；需要纳入通道时，再使用
-既有的显式 lock 流程。原始 Lucky coinbase 与未 claim 的 anchor 均不作为
-普通通道操作的候选输入。
-
-`LockToChannelWithExpand` 优先 expand 私有通道地址中尚未纳入管理、未被预留
-且可扩容的普通 L1 目标资产 UTXO，再 lock 现有远端余额，最后从公共通道增资
-缺口部分。本地 expand 沿用整条 UTXO 的处理方式，可能超过本次请求金额。
-首次开通道前已有的 L2 资产会保留；重开前的清理只处理已确认关闭交易及其
-配对 deanchor 证明绑定的 L2 输入，依据现有关闭材料验证，不按地址总余额销毁，
-也不新增迁移额度记录或关闭 payload 字段。
-
-PWA 的 Lucky Mining 页面提供成熟进度与提取按钮，WASM 接口为
-`getBTCLuckyRewards`、`claimBTCLuckyReward(fundingUtxo)`。节点运营者可通过
-既有本地管理面调用 `GET /btc/lucky/rewards` 和 `POST /btc/lucky/claim`
-（JSON 字段 `fundingUtxo`）；这些路由不在公开协议服务上注册。
-
-这条提取路径只花费聪网 anchor，不花费或解除原始 L1 coinbase 的隔离。
-当前 Lucky 流程没有原始 coinbase 的 L1 提现或重新包装操作。
-
-## 聪网中奖索引与查询
-
-Lucky 功能尚未上线，使用唯一的新格式，不提供历史 Lucky 格式兼容或回填。
-奖励 anchor 除原有输出外，增加一个零金额、无资产的 STP OP_RETURN，类型为
-`CONTENT_TYPE_BTC_LUCKY`（10）。载荷固定 37 字节：版本 `1`（1 字节）、
-Bitcoin 高度（4 字节 little-endian）、Bitcoin 区块哈希（32 字节内部字节序）。
-奖励 outpoint、金额和双方公钥从现有 anchor 取得，不重复写进载荷。
-
-标识必须由启用输出绑定的 anchor invoice 签名认证。Lucky 专用签名与普通
-ascend 签名入口校验真实 coinbase、当前 L1 来源区块、完整奖励金额、输出脚本及
-双方角色；真实 Lucky coinbase 省略标识也会拒绝。旧通用 L2 共签入口按真实父
-交易识别 Lucky 输入，包含混合输入时同样要求使用专用 claim，不能绕过成熟度。重复、畸形、未知版本或非零金额的标识被拒绝。
-标识是服务节点核验 L1 事实后的签名声明，不是独立的 Bitcoin PoW 证明。
-奖励提取同样要求此标识且重新核验当前 L1 来源；ascend 与提取均要求成熟。
-
-聪网索引器将标识保存在原 `AscendData.BTCLucky` 中，复用现有落库、快照和
-回滚路径。没有独立成功账本、累计计数、后台同步或回填任务。普通 ascend
-没有此标识，不参与 Lucky 统计；奖励被提取后，成功记录仍保留。
-
-```http
-GET /{network}/v3/btc/lucky/blocks?pubkey={compressedMinerPubkey}&start=0&limit=20
-```
-
-`pubkey` 可省略以查询全部矿工；存在时要求有效的 33 字节压缩公钥十六进制。
-`start` 从 0 开始，`limit` 为 1–1000，默认 20。记录按聪网高度倒序、同高度
-按 funding outpoint 排序。空列表返回 `items: []`，无效参数返回 HTTP 400，
-索引读取失败返回 HTTP 500，不用空列表掩盖错误。
-
-响应的 `data` 包含 `indexedHeight`、`total`（符合筛选条件的奖励记录数）、
-`minedBlockCount`（按 BTC 区块哈希去重的成功块数）、`totalRewardSats`（奖励
-全额，包含所挖块的交易费，尚未扣提取费用）、`start`、`limit` 和 `items`。
-`servicePubKey` 表示实际数据服务方；核心节点自挖时等于 `minerPubKey`，
-不是 bootstrap 共签公钥。每条记录包含 `btcHeight`、`btcBlockHash`、`fundingUtxo`、`rewardSats`、
-`minerPubKey`、`servicePubKey`、`rewardAddress`、`l2Height`、`anchorTxId`。
-汇总基于整个筛选结果，不只针对当前分页。
-
-统计口径是聪网上已确认的 Lucky 奖励 anchor；尚未 ascend 的 L1 中奖不在
-此接口中。按上述签名策略，只有成熟后完成 ascend 的奖励才进入统计，不等待
-提取。L2 重组随现有索引快照
-回退，查询不会返回高于该快照的记录。后续 Bitcoin 重组不会自行删除一个
-仍在 L2 链上的 anchor；消费方可用保存的 `btcHeight/btcBlockHash` 复核 L1
-主链状态，提取端始终重新验证来源。
-
-初版查询扫描现有 ascend 记录并合并当前未落库快照；没有新增数据库索引。
-历史量增大后若有性能需要，再单独评估按高度或矿工建立查询索引。
+- 在 Bitcoin Regtest 验证 coinbase 的公共通道输出、收款脚本承诺、成熟前等待和 Bitcoin 重组。备用提交保留同一 coinbase。
+- 验证成熟后仅一笔 AnchorTx，输出脚本、85/10/5 金额、合并结果、聪网确认及到账余额一致。重启后同一 outpoint 只结算一次。
+- 在 Transcend 模拟环境跑私人通道混合资产回归，重点覆盖 BRC-20 Splicing in 签名、Expand、Lock/Unlock，并核对公共通道普通资金处理与 Lucky 分账分别正常。

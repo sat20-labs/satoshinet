@@ -3206,7 +3206,6 @@ func (s *server) startBTCLuckyMinerWhenSynced() {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	srvrLog.Infof("BTC lucky miner runtime: waiting for SatoshiNet chain and indexer sync")
-	var providerError string
 	for {
 		select {
 		case <-s.quit:
@@ -3214,18 +3213,9 @@ func (s *server) startBTCLuckyMinerWhenSynced() {
 		default:
 		}
 		if s.btcLuckyMiningReady() {
-			provider, err := anchortx.GetIndexerPubkey(cfg.MiningPubKey)
-			if err == nil {
-				if err := s.checkLuckyReward(provider); err != nil {
-					srvrLog.Errorf("BTC lucky miner disabled: %v", err)
-					return
-				}
-				break
-			}
-			if err.Error() != providerError {
-				srvrLog.Warnf("BTC lucky miner waiting for L1 indexer identity: %v", err)
-				providerError = err.Error()
-			}
+			// The trusted L1 template binds its public channel directly.
+			// Mining no longer authenticates as an STP wallet or co-signer.
+			break
 		}
 		select {
 		case <-s.quit:
@@ -4480,19 +4470,20 @@ func isBTCLuckyBootstrapConfig() bool {
 }
 
 func resolveBTCLuckyMinerConfig(params *chaincfg.Params) (btclucky.BTCLuckyMinerConfig, error) {
-	rewardAddr, err := resolveBTCLuckyRewardAddress(params)
+	rewardAddr := strings.TrimSpace(cfg.BTCLuckyRewardAddr)
+	if rewardAddr == "" {
+		return btclucky.BTCLuckyMinerConfig{}, errors.New("btc lucky mining requires btcluckyrewardaddr")
+	}
+	rewardScript, err := sidxcommon.BTCLuckyPaymentScript(rewardAddr, params)
 	if err != nil {
 		return btclucky.BTCLuckyMinerConfig{}, err
-	}
-	minerID := strings.TrimSpace(cfg.MiningPubKey)
-	if minerID == "" {
-		minerID = rewardAddr
 	}
 	return btclucky.BTCLuckyMinerConfig{
 		Enabled:          cfg.BTCLuckyMining,
 		Backend:          btclucky.BTCLuckyBackendHTTPTemplate,
 		RewardAddr:       rewardAddr,
-		MinerID:          minerID,
+		RewardScript:     rewardScript,
+		MinerID:          rewardAddr,
 		Jobs:             cfg.BTCLuckyMiningJobs,
 		LowPriority:      cfg.BTCLuckyMiningLowPriority,
 		LowPrioritySleep: cfg.BTCLuckyMiningLowPrioritySleep,
@@ -4544,59 +4535,6 @@ func (s *server) initLuckyMiner(minerCfg btclucky.BTCLuckyMinerConfig, url strin
 	st := miner.Status()
 	srvrLog.Infof("BTC lucky miner runtime: initialized backend=%s reward=%s jobs=%d jobs_mode=%s low_priority=%v", st.Backend, st.RewardAddress, st.Jobs, st.JobsMode, st.LowPriority)
 	return nil
-}
-
-func (s *server) checkLuckyReward(providerHex string) error {
-	miner, err := hex.DecodeString(cfg.MiningPubKey)
-	if err != nil {
-		return err
-	}
-	provider, err := hex.DecodeString(providerHex)
-	if err != nil {
-		return err
-	}
-	bootstrap, err := hex.DecodeString(common.GetBootstrapPubKey())
-	if err != nil {
-		return err
-	}
-	signer, err := btclucky.RewardSigner(miner, provider, bootstrap, s.assetIndexer.IsCoreNode(cfg.MiningPubKey))
-	if err != nil {
-		return err
-	}
-	addr, err := getP2WSHAddress(miner, signer, s.chainParams)
-	if err != nil {
-		return err
-	}
-	if s.btcCpuMiner.Status().RewardAddress != addr.EncodeAddress() {
-		return fmt.Errorf("BTC lucky reward address does not match the service signer")
-	}
-	return nil
-}
-
-func resolveBTCLuckyRewardAddress(params *chaincfg.Params) (string, error) {
-	if len(cfg.miningAddrs) > 0 {
-		return cfg.miningAddrs[0].EncodeAddress(), nil
-	}
-	if cfg.MiningPubKey == "" {
-		return "", errors.New("btc lucky mining requires miningpubkey or miningaddr")
-	}
-	miningPubKey, err := hex.DecodeString(cfg.MiningPubKey)
-	if err != nil {
-		return "", fmt.Errorf("invalid miningpubkey: %w", err)
-	}
-	key := cfg.ServerPubKey
-	if key == "" {
-		key = common.GetBootstrapPubKey()
-	}
-	signer, err := hex.DecodeString(key)
-	if err != nil {
-		return "", fmt.Errorf("invalid BTC lucky signer: %w", err)
-	}
-	addr, err := getP2WSHAddress(miningPubKey, signer, params)
-	if err != nil {
-		return "", err
-	}
-	return addr.EncodeAddress(), nil
 }
 
 func configuredAgentRuntimeConfig(params *chaincfg.Params) (contractnode.AgentRuntimeConfig, error) {

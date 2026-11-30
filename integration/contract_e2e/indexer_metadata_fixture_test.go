@@ -38,3 +38,43 @@ func TestFakeL1IndexerParentIdentities(t *testing.T) {
 		})
 	}
 }
+
+func TestFakeL1IndexerOnlyConfirmedOrdinaryFundingGetsNonzeroTxIndex(t *testing.T) {
+	const first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ordinary := map[string]*indexercommon.AssetsInUtxo{
+		first + ":0":  {OutPoint: first + ":0", Value: 17},
+		first + ":12": {OutPoint: first + ":12", Value: 29},
+		second + ":0": {OutPoint: second + ":0", Value: 53},
+	}
+	t.Run("confirmed ordinary funding", func(t *testing.T) {
+		server := startFakeL1IndexerWithOrdinaryFunding(t, "bootstrap", ordinary)
+		client := httpclient.NewIndexerClient("http", strings.TrimPrefix(server.URL, "http://"), "testnet")
+		for outpoint, expectedID := range map[string]uint64{
+			first + ":0":  indexercommon.ToUtxoId(100, 1, 0),
+			first + ":12": indexercommon.ToUtxoId(100, 1, 12),
+			second + ":0": indexercommon.ToUtxoId(100, 2, 0),
+		} {
+			got, err := client.GetTxUtxoAssets(outpoint)
+			require.NoError(t, err)
+			expected := *ordinary[outpoint]
+			require.Zero(t, expected.UtxoId, "do not mutate fixture inputs")
+			expected.UtxoId = expectedID
+			require.Equal(t, &expected, got)
+		}
+	})
+	t.Run("explicit unknown and coinbase positions", func(t *testing.T) {
+		other := map[string]*indexercommon.AssetsInUtxo{
+			first + ":0":  {OutPoint: first + ":0", Value: 17},
+			first + ":12": {OutPoint: first + ":12", UtxoId: ^uint64(0), Value: 29},
+			second + ":0": {OutPoint: second + ":0", UtxoId: indexercommon.ToUtxoId(100, 0, 0), Value: 53},
+		}
+		server := startFakeL1Indexer(t, "bootstrap", other)
+		client := httpclient.NewIndexerClient("http", strings.TrimPrefix(server.URL, "http://"), "testnet")
+		for outpoint, expected := range other {
+			got, err := client.GetTxUtxoAssets(outpoint)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		}
+	})
+}

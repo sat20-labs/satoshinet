@@ -20,6 +20,10 @@ type LockedInfoInBTCChain struct {
 	pkScript  []byte // the pkscript
 	Value     int64  // the sats with locked in lnd
 	AssetInfo indexer.TxAssets
+	// A confirmed transaction other than block index zero cannot be a
+	// Bitcoin coinbase. The same trusted indexer that supplies the funding
+	// value/script can establish this without a second request.
+	knownNonCoinbase bool
 }
 
 func GetLockedUtxoInfo(utxo string) (*LockedInfoInBTCChain, error) {
@@ -35,11 +39,19 @@ func GetLockedUtxoInfo(utxo string) (*LockedInfoInBTCChain, error) {
 		fmt.Printf("GetRawTx failed: %s\n", err.Error())
 		return nil, err
 	}
+	if utxoAssetsInfo == nil {
+		return nil, fmt.Errorf("L1 indexer did not return Anchor funding %s", utxo)
+	}
 
 	lockedInfo.Utxo = utxo
 	lockedInfo.pkScript = utxoAssetsInfo.PkScript
 	lockedInfo.Value = utxoAssetsInfo.Value
 	lockedInfo.AssetInfo = utxoAssetsInfo.ToTxAssets()
+	if utxoAssetsInfo.OutPoint == utxo && utxoAssetsInfo.UtxoId != ^uint64(0) {
+		height, txIndex, vout := indexer.FromUtxoId(utxoAssetsInfo.UtxoId)
+		_, wantVout, err := indexer.ParseUtxo(utxo)
+		lockedInfo.knownNonCoinbase = err == nil && height > 0 && txIndex > 0 && vout == wantVout
+	}
 
 	return lockedInfo, nil
 }

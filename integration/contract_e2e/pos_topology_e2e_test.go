@@ -112,9 +112,9 @@ func TestNetworkPOSV2MultiCoreMultiMinerOffline(t *testing.T) {
 	// checks against --serverpubkey. The two-node fixture used Bootstrap for all.
 	coreIndexers := make(map[*member]*httptest.Server)
 	for _, core := range boot.children {
-		coreIndexers[core] = startFakeL1Indexer(t, core.pub, utxos)
+		coreIndexers[core] = startFakeL1IndexerWithOrdinaryFunding(t, core.pub, utxos)
 	}
-	fake := startFakeL1Indexer(t, boot.pub, utxos)
+	fake := startFakeL1IndexerWithOrdinaryFunding(t, boot.pub, utxos)
 	boot.node, defaultCore.node = startSatoshiNetNetwork(t, fake)
 	boot.online, defaultCore.online = true, true
 	onlineNodes := func() []*rpctest.Harness {

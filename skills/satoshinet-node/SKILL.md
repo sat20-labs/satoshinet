@@ -23,7 +23,7 @@ All three targets support BTC lucky mining. Its runtime switch is independent of
 
 - Target Linux/macOS host, authorized connection method, deployment account, absolute application/data directories, and new installation or upgrade. Detect OS, architecture, resources, existing node instances, and occupied ports.
 - Release repository/version or compatible source revisions. Default public repository: [sat20-labs/satoshinet](https://github.com/sat20-labs/satoshinet).
-- Operator-supplied valid 33-byte compressed public key for BTC mining or a signing role. A `miner`/`core` key must match its actual unlocked wallet and staking identity. Never substitute a maintainer key or reward address.
+- For a build that supports public-channel BTC Lucky settlement, collect the operator's SatoshiNet payout address on the selected network. For `miner`/`core` PoS and staking, collect the 33-byte compressed public key that matches the actual unlocked wallet. Use the operator's own address and key.
 - Current mainnet P2P peers, bootstrap identity/STP endpoint, selected L1 indexer, and any upstream core identity/STP endpoint, taken from the release's published network configuration or an operator-verified provider. P2P and HTTP endpoints are different services.
 
 Public service examples are L1 `https://apiprd.ordx.market/btc/mainnet`, L2 queries `https://apiprd.ordx.market/satsnet/mainnet`, and core STP `https://apiprd.ordx.market/stp/mainnet`. They are replaceable services, not required deployment hosts. Verify reachability from the target, mainnet identity, and current provider keys. External hosts need public endpoints rather than inaccessible LAN examples.
@@ -32,7 +32,7 @@ Apply these role-specific identity rules before startup:
 
 | Target | `serverpubkey` | Current L1 indexer identity requirement |
 | --- | --- | --- |
-| `ordinary` with BTC mining | Selected service/co-signing key | Verify it belongs to the chosen mining provider |
+| `ordinary` with BTC Lucky mining | Omit for public-channel settlement | Verify the template provider's Core identity and corresponding Core–Bootstrap channel |
 | `miner` | Upstream core key, also used by the wallet's `s@KEY@URL` peer | Indexer key equals the local wallet or upstream core key |
 | `core` | Empty, selecting the core startup branch | Indexer key equals the local wallet or bootstrap key |
 
@@ -81,11 +81,11 @@ Search the **complete startup logs** because startup records can scroll out of a
 
 When enabled, default workers to all available logical CPUs (`nproc` on Linux, `sysctl -n hw.logicalcpu` on macOS), accounting for imposed CPU limits; use `btcluckymininglowpriority=false` and process nice 0 unless the operator overrides them. Retain the role's `generate` value.
 
-Verify the configured L1 `/bestheight` and `/btc/lucky/info`: mainnet, `enabled`, `running`, `btcRpcConnected`, and no current backend error. Derive and record the expected reward address using the project's sorted 2-of-2 mainnet P2WSH construction: operator plus upstream service for `ordinary`/`miner`, operator plus bootstrap for `core`. Check existing `miningaddr` selection and compare the actual logged reward address.
+Check that the build implements [public-channel settlement](../../docs/btc-lucky-mining.md) before applying the new configuration. Verify the configured L1 `/bestheight` and `/btc/lucky/info` for the selected network, template availability, and backend errors. Compare the miner's configured SatoshiNet payout address and the template provider's Core–Bootstrap Bitcoin coinbase address with the runtime values.
 
 Find `BTC lucky miner started with N jobs` and `start succeeded running=true` in full logs, confirming workers, provider, and normal priority. Backend `activeJobs` counts cached jobs, not this host's workers. Template height normally refers to the next Bitcoin block. Startup `hashrate=0` is an initial snapshot; ordinary RPC `hashespersec` is not the live BTC lucky hashrate.
 
-Wait for SatoshiNet/indexer catch-up before attributing CPU usage to mining alone. Process CPU 100% represents one logical CPU; divide by available logical CPUs to express its share of the host. If historical rewards are requested, combine submission evidence with `/mainnet/v3/btc/lucky/blocks?pubkey=PUBLIC_KEY&start=0&limit=20`, distinguishing submission, BTC confirmation, and indexed SatoshiNet rewards.
+Wait for SatoshiNet/indexer catch-up before attributing CPU usage to mining alone. Process CPU 100% represents one logical CPU. To verify a reward, distinguish submission, Bitcoin confirmation and maturity, and confirmed SatoshiNet settlement. Query `/mainnet/v3/btc/lucky/blocks?address=SATOSHINET_ADDRESS&start=0&limit=20` on a build supporting the new flow. Verify the coinbase pays the public channel and one AnchorTx pays 85% to the configured address, 10% to the template Core, and 5% to Bootstrap.
 
 ## Diagnose and report
 

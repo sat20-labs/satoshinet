@@ -147,7 +147,7 @@ func runAgentPredictionAutoConfirmScenario(t *testing.T, scenario agentPredictio
 	require.NoError(t, err)
 
 	lockedUtxo := templateLockedOutPoint("agent-gas", 0)
-	fakeL1 := startFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()),
+	fakeL1 := startFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()),
 		map[string]*indexercommon.AssetsInUtxo{
 			lockedUtxo: {
 				OutPoint: lockedUtxo,
