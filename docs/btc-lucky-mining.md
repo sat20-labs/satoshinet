@@ -1,11 +1,11 @@
 # BTC Lucky Mining
 
-本文定义待实现的公共通道自动分账方案。链上没有需要迁移的 Lucky Mining 结果，本次直接切换到以下格式和流程。
+BTC Lucky Mining 在 Bitcoin 上把挖矿奖励全额付给公共矿池双签通道，成熟后在聪网上自动分账。
 
 ## 矿工配置与 Bitcoin 出块
 
 - 节点和 PWA 共用 Go 矿工。矿工只填写当前网络的**聪网收款地址**。节点配置项为 `btcluckyrewardaddr`，PWA 在挖矿页面填写或选用钱包的聪网地址。聪网 PoS 的 `miningpubkey` 和 `miningaddr` 沿用原有用途。
-- 提供模板的 L1 索引器绑定实际服务的 Core。矿工从可信的服务配置得到该 Core 和 Bootstrap 的公共通道地址。该地址用于 Bitcoin coinbase 的全额奖励输出，收款方在矿工开始计算该模板时确定。
+- 同一网络的 L1 索引器使用同一个公共矿池通道。模板返回 `public_channel_address`，矿工用它构造 Bitcoin coinbase 的全额奖励输出；索引器自己的身份公钥不决定收款通道。各索引器的模板时间和交易列表可以不同。
 - Coinbase 输入脚本在区块高度、`satoshinet` 标记和 8 字节 `extraNonce` 后，用一个规范的数据推送编码矿工收款地址对应的聪网付款脚本。校验脚本类型、编码和 Bitcoin coinbase 输入脚本长度。交易 ID 和区块 Merkle 根绑定收款脚本与公共通道奖励输出。
 
 ### 模板与广播
@@ -17,8 +17,6 @@
 
 ### 节点配置示例
 
-以下示例适用于实现本方案后的构建。
-
 ```ini
 btcluckymining=1
 btcluckyrewardaddr=YOUR_SATOSHINET_ADDRESS
@@ -28,15 +26,23 @@ btcluckymininglowprioritysleep=1ms
 
 indexerscheme=http
 indexerhost=127.0.0.1:8009
-indexerproxy=testnet
+indexerproxy=btc/mainnet
 ```
 
-主端点负责模板归属，备用端点负责提交。切换网络时使用对应的索引器路径和聪网收款地址。
+切换网络时使用对应的索引器路径和聪网收款地址。更换模板来源不应改变矿池地址；向备用端点提交时保留已经计算的完整区块。
+
+启用挖矿后，启动日志先打印 `reward_address`。收到首个有效模板，以及后来模板的 coinbase 地址发生变化时，同一行打印 `coinbase_address` 和 `reward_address`。前者是 BTC 全额奖励的公共矿池通道，后者是配置的聪网矿工分账地址。
+
+### L1 索引器的公共矿池配置
+
+- Indexer 优先使用 `share_rpc.bitcoin.lucky_coinbase_address`，留空时使用当前网络的默认通道地址。显式地址必须是当前 BTC 网络的有效 P2WSH 地址，否则 indexer 在加载配置时退出。
+- 同一网络的模板源使用同一个矿池地址。上线前核对各源的 `/btc/lucky/template` 返回的 `public_channel_address` 和 `/btc/lucky/info` 返回的 `service.publicChannelAddress`。
+- 分账 Core 用本机钱包和 Bootstrap 构造公共通道，通道地址与矿池地址一致时才处理奖励。钱包用矿池地址查询待到账奖励，已到账金额来自已确认的 AnchorTx。
 
 ## 成熟后自动分账
 
 1. Core 从公共通道的 Bitcoin UTXO 中发现奖励。以链上的 coinbase 为准，核对 `satoshinet` 标记、收款脚本、原始 outpoint、金额、公共通道脚本、未花费状态，以及当前主链的区块哈希和确认数。成熟度沿用 L1 索引器 `share_rpc.bitcoin.coinbase_maturity`，通过 `/btc/lucky/info` 提供。默认 100 个确认，隔离测试链按其配置执行。
-2. Core 在成熟后签发一笔输出绑定的 AnchorTx，直接分配 coinbase 全额。聪网输出按矿工 85%、提供模板的 Core 10%、Bootstrap 5% 排列。服务费以聪为单位向下取整，余数归矿工，相同脚本合并并保留第一次出现的顺序。矿工直接收到普通聪网余额，分账由这一笔 AnchorTx 完成。
+2. 公共通道的矿池 Core 在成熟后签发一笔输出绑定的 AnchorTx，直接分配 coinbase 全额。聪网输出按矿工 85%、矿池 Core 10%、Bootstrap 5% 排列。服务费以聪为单位向下取整，余数归矿工，相同脚本合并并保留第一次出现的顺序。矿工直接收到普通聪网余额，分账由这一笔 AnchorTx 完成；提供模板的索引器不参与分账。
 3. 复用现有 `AscendData` 和 funding outpoint 的唯一性校验。重启或暂时广播失败后，从当前主链和已有 Anchor 记录继续处理。成熟前被重组移除的奖励退出待结算列表。Anchor 已确认后，深度 Bitcoin 重组仍可能影响其抵押来源，BTC 区块高度与哈希用于核验来源状态。
 4. 原始 Bitcoin coinbase 留在公共通道作抵押。待结算奖励由公共通道的 Lucky 入口独占处理，公共通道通用 Anchor 和选币也须避免提前消费或以普通资金绕过分账。结算后按现有公共通道规则管理其抵押。原始 BTC 由 Core 和 Bootstrap 的 2-of-2 控制，矿工控制 AnchorTx 支付到自己地址的聪网余额。
 
