@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -26,6 +25,8 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 const (
@@ -177,64 +178,37 @@ func devETHNativeTAmount(s string, positive bool) *big.Int {
 	return v
 }
 
-func devETHNativeTAppendAmount(dst []byte, value *big.Int) []byte {
-	v := new(big.Int).Set(value)
-	for v.BitLen() > 7 {
-		dst = append(dst, byte(v.Uint64()&127)|128)
-		v.Rsh(v, 7)
-	}
-	return append(dst, byte(v.Uint64()))
-}
-
-func devETHNativeTAppendField(dst []byte, data []byte) []byte {
-	return append(binary.AppendUvarint(dst, uint64(len(data))), data...)
-}
-
-// Render exactly the existing proof-free named input/output vector, not an
-// alternative accepted carrier. The existing XAP v0 envelope, v1 common
-// MsgTx, Tiered T output and u128 amount codecs define these bytes. The result
-// must equal the actual signed H calldata, byte for byte. In particular no
-// node-side general XAP parser or new wire form is exposed here.
+// Reconstruct the exact compact carrier with the shared encoder. The bytes
+// must still match the original signed H calldata and host receipt roots;
+// neither this encoding nor the subsequent Base reconstruction proves the
+// historical deployment definitions or source maturity.
 func devETHNativeTCalldata(universe [32]byte, spends []wire.OutPoint, lock []byte, assets wire.TxAssets,
-	fee, extra *big.Int) ([]byte, []byte, error) {
-	var base bytes.Buffer
-	base.Write(binary.LittleEndian.AppendUint32(nil, 1))
-	base.Write(universe[:])
-	base.Write(binary.LittleEndian.AppendUint16(nil, devASCENDETH))
-	if err := wire.WriteVarInt(&base, 0, uint64(len(spends))); err != nil {
-		return nil, nil, err
+	fee, extra *big.Int) ([]byte, error) {
+	t := txcore.TieredTransfer{
+		Context: envelope.Context{Universe: universe, Chain: devASCENDETH},
+		Fee: fee, ExtraFee: extra,
 	}
 	for _, prev := range spends {
-		ref := binary.LittleEndian.AppendUint32(bytes.Clone(prev.Hash[:]), prev.Index)
-		if err := wire.WriteVarBytes(&base, 0, ref); err != nil {
-			return nil, nil, err
-		}
-		base.Write(binary.LittleEndian.AppendUint32(nil, ^uint32(0)))
+		t.Inputs = append(t.Inputs, envelope.TxIn{
+			PreviousOutPoint: envelope.OutPoint{Hash: envelope.TxID(prev.Hash), Index: prev.Index},
+			Sequence: ^uint32(0),
+		})
 	}
-	if err := wire.WriteVarInt(&base, 0, 1); err != nil {
-		return nil, nil, err
+	out := txcore.TieredTransferOutput{
+		Tier: txcore.TierTransparent, SpendChain: devASCENDSN,
+		PublicCondition: bytes.Clone(lock),
 	}
-	base.WriteByte(0) // existing OutputPublic
-	out := devETHNativeTAppendField([]byte{1, 1, 2}, lock) // T, SN/regtest
-	out = binary.AppendUvarint(out, uint64(len(assets)))
 	for _, a := range assets {
-		out = devETHNativeTAppendField(out, []byte(a.Name.Ticker))
-		out = devETHNativeTAppendAmount(out, a.Amount.Value)
+		out.PublicAssets = append(out.PublicAssets, txcore.TieredPublicAsset{
+			Ticker: a.Name.Ticker, Amount: a.Amount.Value, Precision: uint8(a.Amount.Precision),
+		})
 	}
-	if err := wire.WriteVarBytes(&base, 0, out); err != nil {
-		return nil, nil, err
+	t.Outputs = append(t.Outputs, out)
+	body, err := txcore.EncodeTieredTransfer(t, MaxBlockBaseSize)
+	if err != nil {
+		return nil, err
 	}
-	f := devETHNativeTAppendAmount(nil, fee)
-	f = devETHNativeTAppendAmount(f, extra)
-	f = append(f, 0) // no recovery
-	if err := wire.WriteVarBytes(&base, 0, f); err != nil {
-		return nil, nil, err
-	}
-	base.Write([]byte{0, 0, 0, 0}) // existing LockTime
-	raw := binary.AppendUvarint([]byte{'X', 'A', 'P', 0}, uint64(base.Len()+1))
-	raw = append(raw, 3) // TRANSFER
-	raw = append(raw, base.Bytes()...)
-	return append(raw, 0, 0), base.Bytes(), nil // no separate authorization or proof
+	return envelope.Encode(envelope.Envelope{Operation: envelope.Transfer, Data: body}, MaxBlockBaseSize)
 }
 
 // Independently authenticate canonical block structure and transaction and
@@ -384,7 +358,7 @@ func prepareDevETHNativeTInbound(ctx context.Context, c *devASCENDClient, cfg De
 	if fee == nil || extra == nil || extra.Cmp(fee) > 0 {
 		return zero, errDevASCENDUnavailable
 	}
-	calldata, base, err := devETHNativeTCalldata(target.Universe, spends, r.Output.PayScript, basket, fee, extra)
+	calldata, err := devETHNativeTCalldata(target.Universe, spends, r.Output.PayScript, basket, fee, extra)
 	if err != nil {
 		return zero, errDevASCENDUnavailable
 	}
@@ -396,17 +370,22 @@ func prepareDevETHNativeTInbound(ctx context.Context, c *devASCENDClient, cfg De
 	if err != nil {
 		return zero, errDevASCENDUnavailable
 	}
-	preimage := append([]byte("XAP/hosted-txid/v1\x00"), 2, 2)
-	preimage = append(preimage, hostDisplay...)
-	p := chainhash.DoubleHashH(append(preimage, base...))
-	if p.String() != r.Output.TxID {
+	// The literal signed calldata was checked against both host roots.
+	// Derive the same shared Base/P as the original-host reducer.
+	frameEnvelope, err := envelope.Decode(calldata, MaxBlockBaseSize)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	_, sourceID, err := txcore.ReconstructEthereumSNTransparentBase(frameEnvelope,
+		envelope.Context{Universe: target.Universe, Chain: devASCENDETH}, q.HostTxID, precisions, MaxBlockBaseSize)
+	if err != nil || sourceID.String() != r.Output.TxID {
 		return zero, errDevASCENDUnavailable
 	}
 	script, err := sindexer.EncodePureXAPAscendScript(append([]byte{2, 2}, hostDisplay...))
 	if err != nil {
 		return zero, errDevASCENDUnavailable
 	}
-	tx, frame, err := wire.NewNativeXAPETHInboundTBase(target, cfg.TxVersion, script, r.Output.PayScript, basket, MaxBlockBaseSize)
+	tx, frame, err := wire.NewNativeXAPETHInboundTBase(target, cfg.TxVersion, script, []*wire.TxOut{wire.NewTxOut(0, basket, r.Output.PayScript)}, MaxBlockBaseSize)
 	if err != nil || frame.TxID() != slot.id || frame.WitnessID() != slot.id || !bytes.Equal(slot.raw, frame.FullBytes()) ||
 		wire.CheckNativeXAPTransparentOutput(tx.TxOut[0], precisions) != nil || ctx.Err() != nil {
 		return zero, errDevASCENDUnavailable
@@ -419,7 +398,7 @@ func prepareDevETHNativeTInbound(ctx context.Context, c *devASCENDClient, cfg De
 	if err != nil {
 		return zero, errDevASCENDUnavailable
 	}
-	origin := devBTCNativeMOrigin{host: slot.host, block: *block, parent: *parent, point: wire.OutPoint{Hash: p},
+	origin := devBTCNativeMOrigin{host: slot.host, block: *block, parent: *parent, point: wire.OutPoint{Hash: chainhash.Hash(sourceID)},
 		height: uint32(r.Original.Height), slot: r.Original.TxIndex, spends: spends, cut: cut,
 		eth: &devETHNativeTOrigin{receiptSHA: receiptSHA, upstream: slot.ethParent}}
 	if !origin.validETH() {

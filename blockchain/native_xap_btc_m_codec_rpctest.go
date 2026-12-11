@@ -25,17 +25,11 @@ func (cfg DevBTCNativeMConfig) rpctestNativeMFrames() (devBTCSemiFrameCodec, err
 	if cfg.ArrivalMode != DevBTCNativeArrivalM {
 		return devBTCSemiFrameCodec{}, errDevBTCNativeMDisabled
 	}
-	if s := cfg.mStorage; s != nil {
-		if !s.matchesConfig(&cfg) || !s.frames.valid() {
-			return devBTCSemiFrameCodec{}, errDevBTCNativeMUnavailable
-		}
-		return s.frames, nil
+	s := cfg.mStorage
+	if s == nil || !s.matchesConfig(&cfg) || !s.frames.valid() {
+		return devBTCSemiFrameCodec{}, errDevBTCNativeMUnavailable
 	}
-	return devBTCSemiFrameCodec{
-		parse:   wire.ParseNativeXAPBTCInboundMBase,
-		rebuild: wire.NewNativeXAPBTCInboundMBase,
-		encode:  wire.EncodeNativeXAPBTCInboundMBase,
-	}, nil
+	return s.frames, nil
 }
 
 // ParseRPCTestNativeMAnchor is the controller and miner's view of the same
@@ -47,6 +41,18 @@ func (cfg DevBTCNativeMConfig) ParseRPCTestNativeMAnchor(raw []byte, maxBytes in
 	}
 	target := wire.NativeXAPContext{Universe: cfg.Universe, ExecChain: [2]byte{1, 2}}
 	return frames.parse(raw, target, cfg.TxVersion, maxBytes)
+}
+
+// ParseRPCTestNativeFAnchor pins the slot to the verified instance, never
+// to the untrusted candidate output.
+func (cfg DevBTCNativeMConfig) ParseRPCTestNativeFAnchor(raw []byte, maxBytes int) (wire.NativeXAPBTCFullAnchor, *wire.NativeXAPFrame, error) {
+	f := cfg.fManifest
+	if cfg.ArrivalMode != DevBTCNativeArrivalF || f == nil ||
+		f.instance != cfg.Instance || f.btcGenesis != cfg.BitcoinGenesis || f.universe != cfg.Universe {
+		return wire.NativeXAPBTCFullAnchor{}, nil, errDevBTCNativeMUnavailable
+	}
+	target := wire.NativeXAPContext{Universe: cfg.Universe, ExecChain: [2]byte{1, 2}}
+	return parseDevBTCNativeFBase(raw, target, cfg.TxVersion, f, maxBytes)
 }
 
 // EncodeRPCTestNativeMAnchor re-encodes the one selected FE grammar for

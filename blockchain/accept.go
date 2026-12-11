@@ -63,6 +63,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// ffldb. Reexecute contracts even after a successful proposal: a hash does
 	// not bind the witness, and retained execution state may have been released.
 	prevalidated := false
+	var nativeView *UtxoViewpoint
 	if xap != nil || (b.contractBlockValidator != nil && prevNode == b.bestChain.Tip()) {
 		if err := b.requireContractParentReadyLocked(block); err != nil {
 			return false, err
@@ -74,6 +75,9 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 			b.releaseContractPostState(block.Hash())
 			b.cacheRejectedBlock(*block.Hash(), err)
 			return false, err
+		}
+		if xap.hasNativeEffects() {
+			nativeView = view
 		}
 		prevalidated = true
 		newNode.status |= statusValid
@@ -95,7 +99,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// such as making blocks that never become part of the main chain or
 	// blocks that fail to connect available for further analysis.
 	err = b.db.Update(func(dbTx database.Tx) error {
-		if b.DevBTCETHFullCombinedEnabled() && xap.contains(1) {
+		if b.DevBTCETHFullCombinedEnabled() && xap != nil && len(xap.bySlot) != 0 {
 			// Same exact-byte fence as native retries, but R is stock,
 			// witnessless metadata; nothing is deposited on SatoshiNet.
 			if _, err := b.requireDevBTCETHFullScope(dbTx); err != nil {
@@ -103,10 +107,13 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 			}
 			return dbStoreDevBTCNativeMBlock(dbTx, block)
 		}
-		if xap.hasNativeM() {
+		if xap.hasNativeEffects() {
 			if b.devBTCNativeM.pinsDevBTCNativeRawScope() {
 				return b.dbStoreDevBTCNativeScopedBlock(dbTx, prevNode, block)
 			}
+			return dbStoreDevBTCNativeMBlock(dbTx, block)
+		}
+		if xap.hasETHBTC() {
 			return dbStoreDevBTCNativeMBlock(dbTx, block)
 		}
 		return dbStoreBlock(dbTx, block)
@@ -132,7 +139,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// Connect the passed block to the chain while respecting proper chain
 	// selection according to the chain with the most proof of work.  This
 	// also handles validation of the transaction scripts.
-	isMainChain, err := b.connectBestChain(newNode, block, flags, xap)
+	isMainChain, err := b.connectBestChain(newNode, block, flags, xap, nativeView)
 	if err != nil {
 		return false, err
 	}

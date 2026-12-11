@@ -3,6 +3,7 @@
 package wire
 
 const nativeXAPSlottedMEnabled = true
+const nativeXAPFullMoveEnabled = true
 
 // NewNativeXAPBTCInboundMSlottedBase constructs the existing BTC Anchor FE
 // with one explicit local M slot. The caller supplies the authenticated slot,
@@ -11,8 +12,10 @@ func NewNativeXAPBTCInboundMSlottedBase(expected NativeXAPContext, expectedVersi
 	ascendScript, pkScript []byte, selected NativeXAPBTCInboundMOutput, expectedSpendChainSlot byte,
 	maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
 
-	return newNativeXAPBTCInboundMBase(expected, expectedVersion, ascendScript, pkScript, selected,
-		&expectedSpendChainSlot, maxBytes)
+	if !isNativeXAPAscendScriptFor(ascendScript, nativeXAPBitcoin) {
+		return nil, nil, ErrInvalidNativeXAPFrame
+	}
+	return NewNativeInboundMBase(expected, expectedVersion, ascendScript, pkScript, selected, expectedSpendChainSlot, maxBytes)
 }
 
 // ParseNativeXAPBTCInboundMSlottedBase consumes one exact BTC Anchor FE,
@@ -21,10 +24,9 @@ func NewNativeXAPBTCInboundMSlottedBase(expected NativeXAPContext, expectedVersi
 func ParseNativeXAPBTCInboundMSlottedBase(raw []byte, expected NativeXAPContext, expectedVersion int32,
 	expectedSpendChainSlot byte, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
 
-	tx, frame, err := parseNativeXAPTypedFrameWithOutputSyntax(raw, expected, expectedVersion, NativeXAPBaseForm,
-		min(maxBytes, MaxBlockPayload), true, nativeXAPOutputSyntax{semiSlot: &expectedSpendChainSlot})
-	if err != nil {
-		return nil, nil, err
+	tx, frame, err := ParseNativeInboundMBase(raw, expected, expectedVersion, expectedSpendChainSlot, maxBytes)
+	if err != nil || !isNativeXAPAscendScriptFor(tx.TxIn[0].SignatureScript, nativeXAPBitcoin) {
+		return nil, nil, ErrInvalidNativeXAPFrame
 	}
 	return tx, frame, nil
 }
@@ -35,7 +37,10 @@ func ParseNativeXAPBTCInboundMSlottedBase(raw []byte, expected NativeXAPContext,
 func EncodeNativeXAPBTCInboundMSlottedBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32,
 	expectedSpendChainSlot byte, maxBytes int) (*NativeXAPFrame, error) {
 
-	return encodeNativeXAPBTCInboundMBase(tx, expected, expectedVersion, &expectedSpendChainSlot, maxBytes)
+	if tx == nil || !isNativeXAPPureAscend(tx.TxIn) || !isNativeXAPAscendScriptFor(tx.TxIn[0].SignatureScript, nativeXAPBitcoin) {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	return EncodeNativeInboundMBase(tx, expected, expectedVersion, expectedSpendChainSlot, maxBytes)
 }
 
 // EncodeDevNativeXAPSemiLocalOutput writes one canonical M output using the

@@ -23,6 +23,8 @@ import (
 	btchash "github.com/btcsuite/btcd/chaincfg/chainhash"
 	btcscript "github.com/btcsuite/btcd/txscript"
 	btcwire "github.com/btcsuite/btcd/wire"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 const (
@@ -101,6 +103,7 @@ type devASCENDReply struct {
 	CarrierIndex uint32                `json:"carrier_index"`
 	RawBlock     []byte                `json:"raw_block"`
 	XAPTxID      string                `json:"xap_txid"`
+	BasketBase   []byte                `json:"basket_base,omitempty"`
 	Outputs      []devASCENDOutput     `json:"outputs"`
 	Deployments  []devASCENDDeployment `json:"deployments"`
 	Dependencies []devASCENDPoint      `json:"dependencies"`
@@ -317,7 +320,7 @@ func (f devASCENDFence) coversBTCASCEND(instance string, height uint64, blockHas
 }
 
 func (b *devASCENDReply) validProjection() bool {
-	if !devASCENDID(b.BlockHash) || !devASCENDID(b.ParentHash) || !devASCENDID(b.XAPTxID) ||
+	if len(b.BasketBase) != 0 || !devASCENDID(b.BlockHash) || !devASCENDID(b.ParentHash) || !devASCENDID(b.XAPTxID) ||
 		b.XAPTxID == b.HostTxID || b.Height == 0 || b.Height > devASCENDMaxHeight ||
 		b.TxIndex == 0 || b.TxIndex >= 1<<16-1 || b.CarrierIndex >= 1<<18 ||
 		len(b.Outputs) == 0 || len(b.Outputs) > 256 || b.Deployments == nil || b.Dependencies == nil ||
@@ -348,8 +351,14 @@ func (b *devASCENDReply) validProjection() bool {
 	}
 	physical := make(map[uint32]bool)
 	var foreign bool
+	semi := b.semiETH()
+	full := b.fullETH()
+	mixedFull := b.mixedFull()
 	for i, out := range b.Outputs {
-		if len(out.Assets) == 0 {
+		if mixedFull {
+			continue
+		}
+		if len(out.Assets) == 0 && !(semi && i == 0) && !full {
 			return false
 		}
 		switch out.SpendChain {
@@ -366,7 +375,7 @@ func (b *devASCENDReply) validProjection() bool {
 				if !btcscript.IsPayToTaproot(out.Lock) {
 					return false
 				}
-			} else {
+			} else if !full {
 				var zeroAddress [20]byte
 				if len(out.Lock) != 1+len(zeroAddress) || out.Lock[0] != 0x01 || bytes.Equal(out.Lock[1:], zeroAddress[:]) {
 					return false
@@ -389,7 +398,50 @@ func (b *devASCENDReply) validProjection() bool {
 			lastTicker = a.Ticker
 		}
 	}
-	return foreign
+	return foreign || mixedFull
+}
+
+func (b *devASCENDReply) mixedFull() bool {
+	if len(b.Outputs) < 4 || len(b.Outputs) > 5 {
+		return false
+	}
+	var sn, eth int
+	for i, out := range b.Outputs {
+		if out.Physical || out.TxID != b.XAPTxID || out.Index != uint32(i) || len(out.Lock) != 0 || len(out.Assets) != 0 {
+			return false
+		}
+		if i == 4 {
+			return out.SpendChain == devASCENDBTC && sn != 0 && eth != 0
+		}
+		switch out.SpendChain {
+		case devASCENDSN:
+			sn++
+		case devASCENDETH:
+			eth++
+		default:
+			return false
+		}
+	}
+	return sn != 0 && eth != 0
+}
+
+func (b *devASCENDReply) semiETH() bool {
+	if len(b.Outputs) != 2 {
+		return false
+	}
+	business, gas := b.Outputs[0], b.Outputs[1]
+	return !business.Physical && !gas.Physical && business.SpendChain == devASCENDETH &&
+		gas.SpendChain == devASCENDETH && business.Index == 0 && gas.Index == 1 &&
+		len(business.Assets) == 0 && len(gas.Assets) == 1 && gas.Assets[0].Ticker == "gas" &&
+		bytes.Equal(business.Lock, gas.Lock)
+}
+
+func (b *devASCENDReply) fullETH() bool {
+	if len(b.Outputs) != 1 {
+		return false
+	}
+	o := b.Outputs[0]
+	return !o.Physical && o.SpendChain == devASCENDETH && o.Index == 0 && o.TxID == b.XAPTxID && len(o.Lock) == 0 && len(o.Assets) == 0
 }
 
 // checkOriginal returns W at the exact slot after checking both Bitcoin
@@ -405,6 +457,34 @@ func (b *devASCENDReply) checkOriginal(host btchash.Hash) (btchash.Hash, btcwire
 	}
 	for _, out := range b.Outputs {
 		if out.Physical && !matchesDevASCENDPhysicalOutput(tx, b.CarrierIndex, &out) {
+			return zero, prev, false
+		}
+	}
+	if b.semiETH() {
+		var ctx envelope.Context
+		ctx.Chain = devASCENDBTC
+		if _, err := hex.Decode(ctx.Universe[:], []byte(b.Universe)); err != nil {
+			return zero, prev, false
+		}
+		mixed, err := txcore.ReadBTCMixedTransfer(tx, b.CarrierIndex, ctx, host, devASCENDMaxBody)
+		if err != nil {
+			return zero, prev, false
+		}
+		recipient, ok := mixed.SemiETHRecipient()
+		lock, err := txcore.EncodeEthereumEOACondition(devASCENDETH, recipient)
+		if !ok || err != nil || !bytes.Equal(lock, b.Outputs[0].Lock) {
+			return zero, prev, false
+		}
+	}
+	if b.fullETH() {
+		ctx := envelope.Context{Chain: devASCENDBTC}
+		if _, err := hex.Decode(ctx.Universe[:], []byte(b.Universe)); err != nil {
+			return zero, prev, false
+		}
+		slots := map[byte]uint32{0: devASCENDBTC, 1: devASCENDSN, 2: devASCENDETH}
+		mixed, err := txcore.ReadBTCFullMove(tx, b.CarrierIndex, ctx, host, w, slots, devASCENDMaxBody)
+		out, full := mixed.FullMoveOutput()
+		if err != nil || !full || mixed.TxID().String() != b.XAPTxID || out.Descriptor.SpendChain != devASCENDETH {
 			return zero, prev, false
 		}
 	}
@@ -433,7 +513,7 @@ func checkDevASCENDOriginal(raw []byte, blockHash, parentHash string, txIndex, c
 	reader := bytes.NewReader(raw)
 	if err := block.Deserialize(reader); err != nil || reader.Len() != 0 ||
 		block.BlockHash().String() != blockHash || block.Header.PrevBlock.String() != parentHash ||
-		uint64(txIndex) >= uint64(len(block.Transactions)) {
+		txIndex == 0 || uint64(txIndex) >= uint64(len(block.Transactions)) {
 		return nil, zero, false
 	}
 	var canonical bytes.Buffer
@@ -442,6 +522,19 @@ func checkDevASCENDOriginal(raw []byte, blockHash, parentHash string, txIndex, c
 	}
 	seen := make(map[btchash.Hash]bool, len(block.Transactions))
 	for _, tx := range block.Transactions {
+		if tx == nil || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 {
+			return nil, zero, false
+		}
+		for _, in := range tx.TxIn {
+			if in == nil {
+				return nil, zero, false
+			}
+		}
+		for _, out := range tx.TxOut {
+			if out == nil {
+				return nil, zero, false
+			}
+		}
 		id := tx.TxHash()
 		if seen[id] {
 			return nil, zero, false

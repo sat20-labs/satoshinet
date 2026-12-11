@@ -12,15 +12,38 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 )
 
+type devXAPPoolKey struct {
+	family byte
+	host   chainhash.Hash
+}
+
+func devPoolHost(tx *wire.MsgTx) (devXAPPoolKey, bool) {
+	if host, ok := scommon.DevETHXAPAscendHint(tx); ok {
+		return devXAPPoolKey{family: byte(scommon.DevXAPETHChain >> 8), host: host}, true
+	}
+	if host, ok := scommon.DevETHBTCCombinedHost(tx); ok {
+		return devXAPPoolKey{family: byte(scommon.DevXAPETHChain >> 8), host: host}, true
+	}
+	if !tx.IsNativeXAP() && !scommon.IsDevBTCETHCombinedMetadata(tx) {
+		return devXAPPoolKey{}, false
+	}
+	host, ok := scommon.DevBTCXAPAscendHint(tx)
+	return devXAPPoolKey{host: host}, ok
+}
+
 func (mp *TxPool) isDevXAPCombinedCandidate(tx *btcutil.Tx) bool {
 	// Classification must not depend on whether the development provider
 	// is installed. Otherwise malformed registrations can fall through
 	// to ordinary Anchor validation or the orphan path.
-	return tx != nil && scommon.HasDevXAPCombinedHint(tx.MsgTx())
+	if tx == nil {
+		return false
+	}
+	_, eth := scommon.DevETHXAPAscendHint(tx.MsgTx())
+	return eth || scommon.HasDevXAPCombinedHint(tx.MsgTx())
 }
 
 // checkOrAcceptDevXAPCombined uses the normal transaction pool and relay APIs,
-// but the only conflict key for this metadata is its authenticated BTC host.
+// with the authenticated origin chain and host as its registration key.
 // Source preparation is outside mp.mtx. The proof is used in this call only,
 // never stored in the pool or inherited by the miner.
 func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*MempoolAcceptResult, *TxDesc, error) {
@@ -49,16 +72,20 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 	if err != nil {
 		return nil, nil, err
 	}
-	if mp.haveTransaction(hash) || mp.devXAPByHost[host] != (chainhash.Hash{}) {
-		return nil, nil, txRuleError(wire.RejectDuplicate, "BTC host already has a pending development XAP combined registration")
+	key, ok := devPoolHost(tx.MsgTx())
+	if !ok || key.host != host {
+		return nil, nil, blockchain.ErrDevXAPCombinedUnavailable
+	}
+	if mp.haveTransaction(hash) || mp.devXAPByHost[key] != (chainhash.Hash{}) {
+		return nil, nil, txRuleError(wire.RejectDuplicate, "host already has a pending XAP registration")
 	}
 	result := &MempoolAcceptResult{TxSize: GetTxVirtualSize(tx), bestHeight: height}
 	if !add {
 		return result, nil, nil
 	}
 
-	// R has no ordinary inputs, fees, address, channel, or spendable output.
-	// Do not touch the synthetic prevout tracker or legacy Anchor tables.
+	// R has no ordinary inputs or fees. Its actual native outputs are
+	// created only on canonical connection, outside the ordinary pool path.
 	// Give each pool admission its own message identity. If a miner later
 	// rejects this snapshot, it cannot remove a newer admission of the same R.
 	ownedTx := btcutil.NewTx(tx.MsgTx().Copy())
@@ -70,7 +97,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 	ownedTx.HasWitness()
 	txD := &TxDesc{TxDesc: mining.TxDesc{Tx: ownedTx, Added: time.Now(), Height: height}}
 	mp.pool[*hash] = txD
-	mp.devXAPByHost[host] = *hash
+	mp.devXAPByHost[key] = *hash
 	atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
 	return result, txD, nil
 }
@@ -78,7 +105,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 // RemoveStaleDevXAPCombined removes only the pool occurrence a template
 // observed, not a newer source-checked admission with the same transaction ID.
 func (mp *TxPool) RemoveStaleDevXAPCombined(observed *wire.MsgTx) {
-	if mp.cfg.PrepareDevXAPCombined == nil || !scommon.IsDevBTCETHCombinedMetadata(observed) {
+	if _, ok := devPoolHost(observed); mp.cfg.PrepareDevXAPCombined == nil || !ok {
 		return
 	}
 	id := observed.TxHash()

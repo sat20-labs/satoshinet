@@ -1,5 +1,3 @@
-//go:build xapnative
-
 package txscript
 
 import (

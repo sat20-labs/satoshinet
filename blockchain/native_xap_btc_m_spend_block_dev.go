@@ -140,7 +140,7 @@ func (b *BlockChain) repinDevMToTBlock(ctx context.Context, block *btcutil.Block
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	parent, err := b.devMToTLiveParentLocked(parentHeight, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(parentHeight, parentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +153,7 @@ func (b *BlockChain) repinDevMToTBlock(ctx context.Context, block *btcutil.Block
 		return nil, AssetIndexerNotReadyError{TargetHeight: int(parentHeight), TargetHash: parentHash}
 	}
 	if err := b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, parent); err != nil {
 			return err
 		}
 		have, err := dbTx.HasBlock(&blockHash)

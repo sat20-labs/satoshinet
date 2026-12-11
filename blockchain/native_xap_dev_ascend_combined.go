@@ -54,9 +54,8 @@ func matchDevBTCETHCombinedPair(target wire.NativeXAPContext, candidate *wire.Ms
 		return zero, errDevASCENDUnavailable
 	}
 
-	// The complete proof-free source vector was authenticated by the
-	// development source; its physical BTC outputs were matched to the
-	// original native vouts. No SN, second ETH or other leg can be dropped.
+	// The source validated the complete vector. A verified M export uses
+	// one shared ETH payment condition for P:0 and its companion GAS.
 	var selected *devASCENDOutput
 	for i := range reply.Outputs {
 		o := &reply.Outputs[i]
@@ -64,6 +63,9 @@ func matchDevBTCETHCombinedPair(target wire.NativeXAPContext, candidate *wire.Ms
 		case devASCENDBTC: // the prepared source already matched the physical vout
 		case devASCENDETH:
 			if selected != nil {
+				if reply.semiETH() {
+					continue
+				}
 				return zero, errDevASCENDUnavailable
 			}
 			selected = o
@@ -90,7 +92,11 @@ func matchDevBTCETHCombinedPair(target wire.NativeXAPContext, candidate *wire.Ms
 		height:     uint32(reply.Height),
 		blockHash:  *birthHash,
 	}
-	if err := checkNativeXAPTransparentBTCETHDescendPair(original, selected.Lock, out); err != nil {
+	if reply.fullETH() {
+		if derived, ok := DevBTCETHFullStockMember(candidate); !ok || derived != original.hostTxID {
+			return zero, errDevASCENDUnavailable
+		}
+	} else if err := checkNativeXAPTransparentBTCETHDescendPair(original, selected.Lock, out); err != nil {
 		return zero, errDevASCENDUnavailable
 	}
 	return original, nil // original P:n, never the candidate's DESCENDING vout

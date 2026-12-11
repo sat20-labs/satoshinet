@@ -148,11 +148,9 @@ func (b *BlockChain) PrepareDevNativeTBTCOrdinaryQuote(ctx context.Context, pare
 		if err != nil {
 			return zero, err
 		}
-		previous := txscript.NativeXAPPrevout{Output: before.previous, Assets: make(map[wire.AssetName]txscript.NativeXAPRegisteredAsset, len(terms.deployments))}
-		for _, d := range terms.deployments {
-			previous.Assets[d.name] = txscript.NativeXAPRegisteredAsset{
-				Deployment: txscript.NativeXAPDeployment{Chain: d.hostChain, HostTxID: d.hostTxID.String()}, Precision: d.precision,
-			}
+		previous, err := nativeXAPSignaturePrevout(before.previous, terms.deployments)
+		if err != nil {
+			return zero, err
 		}
 		if err := checkDevNativeTBTCOrdinaryBalance(m.target, registration, previous, exact, result.Fee); err != nil {
 			return zero, err

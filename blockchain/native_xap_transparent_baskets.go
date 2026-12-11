@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -32,6 +33,13 @@ type nativeXAPDeploymentID struct {
 	hash  chainhash.Hash
 }
 
+// Native XAP assets are deployed only on Bitcoin in the instance's
+// network, independently of their MintChain and later spend domain.
+// The accepted parent registry must also authenticate the deployment H.
+func validNativeXAPDeploymentChain(chain [2]byte, network byte) bool {
+	return chain == ([2]byte{0, network})
+}
+
 func (d nativeXAPDeploymentRef) id() nativeXAPDeploymentID {
 	return nativeXAPDeploymentID{chain: d.hostChain, hash: d.hostTxID}
 }
@@ -52,6 +60,7 @@ func projectNativeXAPTransparentBaskets(parent *blockNode, ctx wire.NativeXAPCon
 		return zero, wire.ErrInvalidNativeXAPFrame
 	}
 	if parent == nil || parent.height < 0 || ctx.Universe == ([32]byte{}) || prepared == nil || len(tx.TxIn) == 0 ||
+		prepared.parentHash != parent.hash || prepared.parentHeight != parent.height || prepared.context != ctx ||
 		len(prepared.ordered) != len(tx.TxIn) || len(prepared.byID) != len(tx.TxIn) {
 		return notReady(fmt.Errorf("native XAP basket projection requires all prepared parent inputs"))
 	}
@@ -70,8 +79,8 @@ func projectNativeXAPTransparentBaskets(parent *blockNode, ctx wire.NativeXAPCon
 	names := make(map[nativeXAPDeploymentID]wire.AssetName)
 	precisions := make(map[string]uint8)
 	remember := func(name wire.AssetName, d nativeXAPDeploymentRef) error {
-		if d.name != name || d.hostChain != ([2]byte{0, ctx.ExecChain[1]}) || d.hostTxID == (chainhash.Hash{}) {
-			return fmt.Errorf("native XAP asset %s has no matching Bitcoin deployment", name.String())
+		if d.name != name || !validNativeXAPDeploymentChain(d.hostChain, ctx.ExecChain[1]) || d.hostTxID == (chainhash.Hash{}) {
+			return fmt.Errorf("native XAP asset %s has no matching deployment", name.String())
 		}
 		key := d.id()
 		if old, ok := registered[name]; ok && old != d {
@@ -117,6 +126,19 @@ func projectNativeXAPTransparentBaskets(parent *blockNode, ctx wire.NativeXAPCon
 		if accepted == nil || in.original == nil || in.original.outpoint != in.id || in.original.birth.Universe != ctx.Universe ||
 			in.original.spendChain != ctx.ExecChain {
 			return notReady(fmt.Errorf("native XAP basket input %d lacks matching parent origin evidence", i))
+		}
+		// A second reader at the same block hash must also agree about the
+		// original output and its consumption state, not only its registry.
+		current, err := accepted.lookupNativeXAPPrevious(ctx.Universe, in.id)
+		if err != nil {
+			return notReady(err)
+		}
+		if current == nil || current.spent || current.original != *in.original ||
+			current.output.SAssets != nil || current.output.Value != in.previous.Value ||
+			!bytes.Equal(current.output.PkScript, in.previous.PkScript) ||
+			!equalNativeXAPParentAssets(current.output.Assets, in.previous.Assets) ||
+			!slices.Equal(current.deployments, in.deployments) {
+			return notReady(fmt.Errorf("native XAP basket input %d differs from the accepted predecessor", i))
 		}
 		for j, d := range in.deployments {
 			name := in.previous.Assets[j].Name
@@ -190,17 +212,17 @@ func nativeXAPTransparentTransferGasDelta(baskets nativeXAPTransparentBaskets, f
 	if fixedGas.chain[0] != 0 || fixedGas.hash == (chainhash.Hash{}) {
 		return nil, nativeXAPParentNotReady(nil, fmt.Errorf("missing authenticated native XAP Gas deployment"))
 	}
-	return nativeXAPTransparentDelta(baskets, fixedGas.chain, &fixedGas)
+	return nativeXAPTransparentDelta(baskets, fixedGas.chain[1], &fixedGas)
 }
 
 // checkNativeXAPTransparentConservation checks fee-free transfers, including
 // every native DeAnchor. It does not require a GAS input or fee deployment.
-func checkNativeXAPTransparentConservation(baskets nativeXAPTransparentBaskets, chain [2]byte) error {
-	_, err := nativeXAPTransparentDelta(baskets, chain, nil)
+func checkNativeXAPTransparentConservation(baskets nativeXAPTransparentBaskets, network byte) error {
+	_, err := nativeXAPTransparentDelta(baskets, network, nil)
 	return err
 }
 
-func nativeXAPTransparentDelta(baskets nativeXAPTransparentBaskets, chain [2]byte, feeAsset *nativeXAPDeploymentID) (*big.Int, error) {
+func nativeXAPTransparentDelta(baskets nativeXAPTransparentBaskets, network byte, feeAsset *nativeXAPDeploymentID) (*big.Int, error) {
 	if len(baskets.inputs) == 0 || len(baskets.outputs) == 0 {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
@@ -213,8 +235,8 @@ func nativeXAPTransparentDelta(baskets nativeXAPTransparentBaskets, chain [2]byt
 			if id.hash == (chainhash.Hash{}) || entry.amount == nil || entry.amount.Sign() <= 0 || entry.amount.BitLen() > 128 {
 				return wire.ErrInvalidNativeXAPFrame
 			}
-			if id.chain != chain {
-				return nativeXAPParentNotReady(nil, fmt.Errorf("native XAP basket belongs to another deployment chain"))
+			if !validNativeXAPDeploymentChain(id.chain, network) {
+				return nativeXAPParentNotReady(nil, fmt.Errorf("native XAP basket deployment is not on the instance Bitcoin network"))
 			}
 			if d, ok := deployments[id]; ok && d != entry.deployment {
 				return wire.ErrInvalidNativeXAPFrame

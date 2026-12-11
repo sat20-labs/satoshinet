@@ -40,8 +40,8 @@ type NativeXAPBlock struct {
 // ParseNativeXAPTransparentBlock parses exactly one pinned raw block. It
 // uses the stock header, transaction count and legacy transaction decoder.
 // Explicit native markers are never retried as legacy. The detached mixed
-// profile recognizes transparent Full and pure BTC M or ETH T Anchor
-// Base only. Ordinary unsigned Base is not a block slot. Historical and
+// profile recognizes transparent Full and pure Anchor Base for BTC/ETH T
+// or BTC M. Ordinary unsigned Base is not a block slot. Historical and
 // PoS v2 coinbase stacks are preserved without authenticating the schedule,
 // either commitment, a Bootstrap approval or source evidence.
 func ParseNativeXAPTransparentBlock(raw []byte, expected NativeXAPBlockRef, expectedVersion int32, maxBytes int) (*NativeXAPBlock, error) {
@@ -112,7 +112,8 @@ func readNativeXAPBlockTx(r *bytes.Reader, expected NativeXAPContext, expectedVe
 	stream := io.MultiReader(bytes.NewReader(header[:]), r)
 	if header[4] == TxFlagMarker && isNativeXAPMarker(header[5]) {
 		if header[5] == nativeXAPBaseMarker {
-			tx, frame, err := readNativeXAPTypedFrame(stream, expected, expectedVersion, NativeXAPBaseForm, maxBytes, true)
+			tx, frame, err := readNativeXAPTypedFrameWithOutputSyntax(stream, expected, expectedVersion,
+				NativeXAPBaseForm, maxBytes, true, nativeXAPOutputSyntax{stock: true})
 			if err != nil {
 				return nil, nil, err
 			}

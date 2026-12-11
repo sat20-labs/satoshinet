@@ -38,9 +38,11 @@ func TestDevNativeMToTSlottedSignatures(t *testing.T) {
 		EntryCount: 2, EncryptionKey: [32]byte{7}, Commitment: [32]byte{8},
 		Ephemeral: [32]byte{9}, Ciphertext: bytes.Repeat([]byte{10}, 4*32), Tag: [32]byte{11},
 	}
-	legacy, legacyAnchor, err := wire.NewNativeXAPBTCInboundMBase(context, wire.TxVersion, ascend, payScript, selected, wire.MaxBlockPayload)
+	legacy, _, err := wire.NewNativeXAPBTCInboundMSlottedBase(context, wire.TxVersion, ascend, payScript, selected, 0, wire.MaxBlockPayload)
 	require.NoError(t, err)
-	legacyR := wire.OutPoint{Hash: legacyAnchor.TxID()}
+	// Synthetic invalid predecessor only: a chain tag is not a slot.
+	legacy.TxOut[0].SAssets.SpendChain = 0x0102
+	legacyR := wire.OutPoint{Hash: chainhash.Hash{13}}
 
 	funding := wire.OutPoint{Hash: chainhash.Hash{12}, Index: 1}
 	outputs := []*wire.TxOut{wire.NewTxOut(0, wire.TxAssets{
@@ -74,19 +76,8 @@ func TestDevNativeMToTSlottedSignatures(t *testing.T) {
 		return CheckDevNativeXAPMToTSlottedKeyPathSignatures(full.FullBytes(), context, wire.TxVersion,
 			full.TxID(), full.WitnessID(), r, previous, wire.MaxBlockPayload, expectedSlot)
 	}
-	checkLegacy := func(full *wire.NativeXAPSemiSpendFull, r wire.OutPoint, previous map[wire.OutPoint]*wire.TxOut) error {
-		return CheckDevNativeXAPMToTKeyPathSignatures(full.FullBytes(), context, wire.TxVersion,
-			full.TxID(), full.WitnessID(), r, previous, wire.MaxBlockPayload)
-	}
-
-	// Establish a positive legacy control, so shape/profile mismatch cannot
-	// accidentally pass the negative assertions by using an invalid witness.
+	// The old implicit-chain output is retained solely as a rejection fixture.
 	legacyBase, legacyPrev := buildBase(t, legacyR, legacy.TxOut[0], 7, false)
-	legacySig, err := SignDevNativeMToTInput(legacyBase.BaseBytes(), context, wire.TxVersion, legacyR,
-		legacyPrev, 0, SigHashDefault, payKey, wire.MaxBlockPayload)
-	require.NoError(t, err)
-	legacyFull := buildFull(t, legacyBase, []wire.TxWitness{{legacySig}})
-	require.NoError(t, checkLegacy(legacyFull, legacyR, legacyPrev))
 
 	for _, slot := range []byte{0, 37} {
 		t.Run(fmt.Sprintf("slot-%d", slot), func(t *testing.T) {
@@ -129,17 +120,10 @@ func TestDevNativeMToTSlottedSignatures(t *testing.T) {
 			_, err = sign(vin, SigHashDefault, fundingKey, slot)
 			require.Error(t, err)
 
-			// Both directions use genuinely signed Full frames; neither can
-			// be reclassified by the other entry point. Keep the R and
-			// locking script fixed in a separate malformed snapshot check.
-			_, err = SignDevNativeMToTInput(base.BaseBytes(), context, wire.TxVersion, r,
-				previous, vin, SigHashDefault, payKey, wire.MaxBlockPayload)
-			require.ErrorIs(t, err, wire.ErrInvalidNativeXAPFrame)
-			require.ErrorIs(t, checkLegacy(full, r, previous), wire.ErrInvalidNativeXAPFrame)
+			// The only signer rejects the obsolete implicit-chain prevout.
 			_, err = SignDevNativeMToTSlottedInput(legacyBase.BaseBytes(), context, wire.TxVersion, legacyR,
 				legacyPrev, 0, SigHashDefault, payKey, wire.MaxBlockPayload, slot)
 			require.ErrorIs(t, err, wire.ErrInvalidNativeXAPFrame)
-			require.ErrorIs(t, checkSlotted(legacyFull, legacyR, legacyPrev, slot), wire.ErrInvalidNativeXAPFrame)
 			mixed := maps.Clone(previous)
 			mixed[r] = legacy.TxOut[0]
 			require.ErrorIs(t, checkSlotted(full, r, mixed, slot), wire.ErrInvalidNativeXAPFrame)

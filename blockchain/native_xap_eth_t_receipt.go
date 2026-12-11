@@ -9,11 +9,12 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
 )
 
 const (
 	devETHNativeTReceiptVersion   = 5 // different local layout; never an on-chain tag
-	devETHNativeTReceiptSize      = 1 + 13*chainhash.HashSize + 6*4 + 2*devBTCNativeMPrevoutSize
+	devETHNativeTReceiptHead      = 1 + 5*chainhash.HashSize + 6*4
 	DevETHNativeTRegistrationMode = "eth-inbound-t/v1"
 )
 
@@ -24,17 +25,22 @@ type devETHNativeTOrigin struct {
 
 func (o devBTCNativeMOrigin) validETH() bool {
 	z := chainhash.Hash{}
-	if o.eth == nil || o.eth.receiptSHA == ([sha256.Size]byte{}) || !o.eth.upstream.valid() ||
-		o.host == z || o.witness != z || o.block == z || o.parent == z || o.parent == o.block ||
-		o.point.Hash == z || o.point.Hash == o.host || o.point.Index != 0 || o.height == 0 ||
-		o.slot >= 1<<16-1 || o.carrier != 0 ||
-		o.cut.epoch == z || o.cut.tip == z || o.cut.height < o.height ||
-		o.cut.height == o.height && o.cut.tip != o.block || len(o.spends) != 2 {
+	if o.eth == nil || o.host == z || o.witness != z || o.block == z ||
+		o.point.Hash == z || o.point.Hash == o.host || o.point.Index >= envelope.MaxTxOutputs || o.height == 0 ||
+		o.slot >= 1<<16-1 || o.carrier != 0 || len(o.spends) == 0 || len(o.spends) > devBTCNativeMMaxSourceSpends {
 		return false
 	}
-	a, c := o.spends[0], o.spends[1]
-	return a.Hash != z && a.Hash == c.Hash && a.Hash != o.host && a.Hash != o.point.Hash &&
-		a.Index <= 1 && c.Index <= 1 && a.Index != c.Index
+	seen := make(map[wire.OutPoint]struct{}, len(o.spends))
+	for _, in := range o.spends {
+		if in.Hash == z || in.Hash == o.host || in.Hash == o.point.Hash || in.Index >= envelope.MaxTxOutputs {
+			return false
+		}
+		if _, duplicate := seen[in]; duplicate {
+			return false
+		}
+		seen[in] = struct{}{}
+	}
+	return true
 }
 
 func devNativeArrivalReceiptKey(host chainhash.Hash, mode wire.PrivacyMode) [2 + chainhash.HashSize]byte {
@@ -54,15 +60,13 @@ func devNativeArrivalSpendKey(universe [32]byte, mode wire.PrivacyMode, prev wir
 }
 
 func (r devBTCNativeMReceipt) encodeETH() []byte {
-	o, p := r.origin, r.origin.eth.upstream
-	buf := make([]byte, 1, devETHNativeTReceiptSize)
+	o := r.origin
+	buf := make([]byte, 1, devETHNativeTReceiptHead+len(o.spends)*devBTCNativeMPrevoutSize)
 	buf[0] = devETHNativeTReceiptVersion
-	for _, h := range [...]chainhash.Hash{o.block, o.parent, o.point.Hash, r.id, r.block, r.parent,
-		o.cut.epoch, o.cut.tip, p.bitcoinHost, p.registration, p.block, p.virtual.Hash} {
+	for _, h := range [...]chainhash.Hash{o.block, o.point.Hash, r.id, r.block, r.parent} {
 		buf = append(buf, h[:]...)
 	}
-	buf = append(buf, o.eth.receiptSHA[:]...)
-	for _, v := range [...]uint32{o.height, o.slot, uint32(r.height), r.slot, o.cut.height, p.virtual.Index} {
+	for _, v := range [...]uint32{o.height, o.slot, o.point.Index, uint32(r.height), r.slot, uint32(len(o.spends))} {
 		buf = binary.LittleEndian.AppendUint32(buf, v)
 	}
 	for _, prev := range o.spends {
@@ -73,34 +77,34 @@ func (r devBTCNativeMReceipt) encodeETH() []byte {
 }
 
 func decodeDevETHNativeTReceipt(raw []byte, host chainhash.Hash) (*devBTCNativeMReceipt, error) {
-	if len(raw) != devETHNativeTReceiptSize || raw[0] != devETHNativeTReceiptVersion {
+	if len(raw) < devETHNativeTReceiptHead || raw[0] != devETHNativeTReceiptVersion {
 		return nil, devBTCNativeMCorruption("missing or malformed typed Ethereum T receipt")
 	}
 	r := devBTCNativeMReceipt{mode: devETHNativeTMode, origin: devBTCNativeMOrigin{host: host, eth: &devETHNativeTOrigin{}}}
-	o, p := &r.origin, &r.origin.eth.upstream
+	o := &r.origin
 	raw = raw[1:]
-	for _, h := range [...]*chainhash.Hash{&o.block, &o.parent, &o.point.Hash, &r.id, &r.block, &r.parent,
-		&o.cut.epoch, &o.cut.tip, &p.bitcoinHost, &p.registration, &p.block, &p.virtual.Hash} {
+	for _, h := range [...]*chainhash.Hash{&o.block, &o.point.Hash, &r.id, &r.block, &r.parent} {
 		copy(h[:], raw[:chainhash.HashSize])
 		raw = raw[chainhash.HashSize:]
 	}
-	copy(o.eth.receiptSHA[:], raw[:sha256.Size])
-	raw = raw[sha256.Size:]
 	o.height = binary.LittleEndian.Uint32(raw)
 	o.slot = binary.LittleEndian.Uint32(raw[4:])
-	r.height = int32(binary.LittleEndian.Uint32(raw[8:]))
-	r.slot = binary.LittleEndian.Uint32(raw[12:])
-	o.cut.height = binary.LittleEndian.Uint32(raw[16:])
-	p.virtual.Index = binary.LittleEndian.Uint32(raw[20:])
-	p.hash = r.parent // the bound h34 child, not a second independent value
+	o.point.Index = binary.LittleEndian.Uint32(raw[8:])
+	r.height = int32(binary.LittleEndian.Uint32(raw[12:]))
+	r.slot = binary.LittleEndian.Uint32(raw[16:])
+	count := binary.LittleEndian.Uint32(raw[20:])
 	raw = raw[24:]
-	o.spends = make([]wire.OutPoint, 2)
+	if count == 0 || count > devBTCNativeMMaxSourceSpends || len(raw) != int(count)*devBTCNativeMPrevoutSize {
+		return nil, devBTCNativeMCorruption("invalid Ethereum source input vector")
+	}
+	o.spends = make([]wire.OutPoint, count)
 	for i := range o.spends {
 		copy(o.spends[i].Hash[:], raw[:chainhash.HashSize])
 		o.spends[i].Index = binary.LittleEndian.Uint32(raw[chainhash.HashSize:])
 		raw = raw[devBTCNativeMPrevoutSize:]
 	}
-	if !r.validOrigin() || r.id == (chainhash.Hash{}) || r.block == (chainhash.Hash{}) || r.block == r.parent {
+	if !r.validOrigin() || r.id == (chainhash.Hash{}) || r.block == (chainhash.Hash{}) ||
+		r.parent == (chainhash.Hash{}) || r.block == r.parent {
 		return nil, devBTCNativeMCorruption("invalid typed Ethereum T provenance")
 	}
 	return &r, nil

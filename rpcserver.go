@@ -822,12 +822,12 @@ func createTxRawResult(chainParams *chaincfg.Params, mtx *wire.MsgTx,
 		Version:  uint32(mtx.Version),
 		LockTime: mtx.LockTime,
 	}
-	if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeMAnchorForLegacyIndex(mtx) {
+	if chainParams.Net == wire.RegNet && scommon.IsNativeMAnchorForLegacyIndex(mtx) {
 		// The native input is an external Anchor and the output carries a
 		// typed asset. Leave vin/vout explicitly null instead of presenting
 		// them as an ordinary local prevout and a zero-sat asset-free output.
 		txReply.NativeXAP = "btc-inbound-m"
-	} else if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeFAnchorForLegacyIndex(mtx) {
+	} else if chainParams.Net == wire.RegNet && scommon.IsNativeFAnchorForLegacyIndex(mtx) {
 		// The complete F frame is witnessless; its actual TxID and
 		// WitnessHash must agree. Do not project its fixed lock or ASCEND.
 		if txReply.Txid != txReply.Hash {
@@ -2405,11 +2405,11 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	var targetDifficulty string
 	latestHash := &s.cfg.Chain.BestSnapshot().Hash
 	template := state.template
-	devXAP := s.cfg.Chain.DevXAPCombinedEnabled()
+	devXAP := s.cfg.Chain.DevXAPCombinedEnabled() || s.cfg.Chain.IndexedNativeSpendEnabled()
 	refreshDevXAP := false
 	if devXAP && template != nil && time.Since(state.lastGenerated) >= gbtRegenerateSeconds*time.Second {
 		for _, tx := range template.Block.Transactions {
-			if scommon.IsDevBTCETHCombinedMetadata(tx) {
+			if scommon.IsDevBTCETHCombinedMetadata(tx) || scommon.IsDevETHBTCCombinedMetadata(tx) || tx.IsNativeXAP() {
 				refreshDevXAP = true
 				break
 			}
@@ -3707,8 +3707,8 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 	if err != nil {
 		return nil, err
 	}
-	devPureXAP := rawTxn.NativeXAP != "" ||
-		(s.cfg.ChainParams.Net == wire.RegNet && scommon.IsDevBTCETHCombinedMetadata(mtx))
+	devPureXAP := rawTxn.NativeXAP != "" || (s.cfg.ChainParams.Net == wire.RegNet &&
+		(scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevETHBTCCombinedMetadata(mtx)))
 	if blockchain.IsAnchorTx(mtx) && !devPureXAP {
 		ascendInfo, err := anchortx.ParseAnchorScript(mtx.TxIn[0].SignatureScript)
 		if err != nil {
@@ -3758,7 +3758,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 
 		mtx := tx.MsgTx()
-		if regtest && scommon.IsDevBTCETHCombinedMetadata(mtx) {
+		if regtest && (scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevETHBTCCombinedMetadata(mtx)) {
 			return nil, nil // R:0 is metadata, never an unspent output
 		}
 		if c.Vout > uint32(len(mtx.TxOut)-1) {
@@ -3770,6 +3770,10 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 
 		txOut := mtx.TxOut[c.Vout]
+		if regtest && c.Vout == uint32(len(mtx.TxOut)-1) && wire.IsEmptyBTCXAPD3(txOut) &&
+			scommon.IsDevETHBTCCombined(mtx) {
+			return nil, nil
+		}
 		if txOut == nil {
 			errStr := fmt.Sprintf("Output index: %d for txid: %s "+
 				"does not exist", c.Vout, txHash)
@@ -4463,7 +4467,7 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	}
 	var msgTx wire.MsgTx
 	err = msgTx.DeserializeBytes(serializedTx)
-	if err == nil && msgTx.IsNativeXAP() {
+	if err == nil && !s.cfg.Chain.SupportsNativeRelay(&msgTx) {
 		err = wire.ErrNativeXAPWireDisabled
 	}
 	if err != nil {
@@ -4666,7 +4670,12 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 
 	block, err := btcutil.NewBlockFromBytes(serializedBlock)
 	if err == nil && block.MsgBlock().HasNativeXAPTransactions() {
-		err = wire.ErrNativeXAPWireDisabled
+		for _, tx := range block.MsgBlock().Transactions {
+			if !s.cfg.Chain.SupportsNativeRelay(tx) {
+				err = wire.ErrNativeXAPWireDisabled
+				break
+			}
+		}
 	}
 	if err != nil {
 		return nil, &btcjson.RPCError{

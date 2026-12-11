@@ -68,7 +68,7 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
-	parent, err := b.devMToTLiveParentLocked(devBTCNativeStockPOSV2Height+2, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(devBTCNativeStockPOSV2Height+2, parentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkDevMToTDurableParent(dbTx, parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, parent); err != nil {
 			return err
 		}
 		p32, err := dbFetchHashByHeight(dbTx, birth.parent.height)
@@ -112,7 +112,7 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 			return devBTCNativeMCorruption("native T birth has no unique committed receipt")
 		}
 		op := plan.nativeMAt(1)
-		if op == nil || op.output == nil {
+		if op == nil || len(op.outputs) != 1 || op.outputs[0] == nil {
 			return devBTCNativeMCorruption("native T receipt is absent from slot 1")
 		}
 		r := op.receipt
@@ -128,29 +128,24 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 		// Gas-only is the observation profile, not a rule for other T
 		// births. The caller must separately pin the actual Gas deployment.
 		gas := wire.AssetName{Protocol: "xap", Type: chainidentity.ASSET_TYPE_FT, Ticker: "gas"}
-		if len(op.output.Assets) != 1 || op.output.Assets[0].Name != gas {
+		if len(op.outputs[0].Assets) != 1 || op.outputs[0].Assets[0].Name != gas {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
 		}
-		want, err := wire.EncodeNativeXAPBTCInboundTOutput(op.output, MaxBlockBaseSize)
-		if err != nil || len(op.output.PkScript) != 34 {
+		want, err := wire.EncodeNativeXAPBTCInboundTOutput(op.outputs[0], MaxBlockBaseSize)
+		if err != nil || len(op.outputs[0].PkScript) != 34 {
 			return devBTCNativeMCorruption("native T archive has an invalid canonical output")
 		}
-		if _, err := schnorr.ParsePubKey(op.output.PkScript[2:]); err != nil {
+		if _, err := schnorr.ParsePubKey(op.outputs[0].PkScript[2:]); err != nil {
 			return devBTCNativeMCorruption("native T archive has an invalid P2TR key")
 		}
 
-		// A known nil/spent cache entry is authoritative. Only a true
-		// miss may fall back to the scoped v3 decoder in this same view.
-		entry, cached := b.utxoCache.cachedEntries.get(native)
-		if !cached {
-			utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-			if utxos == nil {
-				return devBTCNativeMCorruption("missing canonical UTXO bucket for native T")
-			}
-			entry, err = dbFetchUtxoEntry(dbTx, utxos, native)
-			if err != nil {
-				return err
-			}
+		reader, err := b.nativeXAPParentUTXOs(dbTx, nil)
+		if err != nil {
+			return err
+		}
+		entry, err := reader.read(native)
+		if err != nil {
+			return err
 		}
 		if entry == nil || entry.IsSpent() {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)

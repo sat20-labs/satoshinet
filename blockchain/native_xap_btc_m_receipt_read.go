@@ -56,6 +56,7 @@ type DevBTCNativeMRegistrationSpend struct {
 }
 
 type DevBTCNativeMRegistrationRecord struct {
+	Basket                 bool                             `json:"basket,omitempty"`
 	OriginChain            uint16                           `json:"origin_chain"`
 	OriginHostTxID         string                           `json:"origin_host_txid"`
 	OriginWTxID            string                           `json:"origin_wtxid"`
@@ -69,7 +70,7 @@ type DevBTCNativeMRegistrationRecord struct {
 	DestinationChain       uint16                           `json:"destination_chain"`
 	RegistrationTxID       string                           `json:"registration_txid"`
 	RegistrationWTxID      string                           `json:"registration_wtxid"`
-	RegistrationVout       uint32                           `json:"registration_vout"`
+	RegistrationVout       *uint32                          `json:"registration_vout,omitempty"`
 	RegistrationBlockHash  string                           `json:"registration_block_hash"`
 	RegistrationParentHash string                           `json:"registration_parent_hash"`
 	RegistrationHeight     int32                            `json:"registration_height"`
@@ -86,11 +87,12 @@ type DevBTCNativeMRegistrationRecord struct {
 // It performs no source I/O or mutation and deliberately does not require
 // R:0 to be currently unspent. Its output is provenance, not spend authority.
 func (b *BlockChain) ReadDevBTCNativeMRegistration(host chainhash.Hash) (*DevBTCNativeMRegistrationRead, error) {
-	if b == nil || b.devBTCNativeM == nil || b.devBTCNativeM.mode != wire.PrivacyModeSemi {
+	if b == nil || b.devBTCNativeM == nil ||
+		!b.devBTCNativeM.supportsArrival(wire.PrivacyModeSemi) && !b.devBTCNativeM.supportsArrival(devBTCBasketMode) {
 		return nil, ErrDevBTCNativeMRegistrationDisabled
 	}
 	var expected *devBTCNativeArchiveScope
-	if m := b.devBTCNativeM; m.hasDevBTCNativeMStorage() {
+	if m := b.devBTCNativeM; m.pinsDevBTCNativeRawScope() {
 		expected = &devBTCNativeArchiveScope{universe: m.target.Universe, instance: m.instance, bitcoinGenesis: m.btcGenesis}
 	}
 	return b.readDevBTCNativeRegistration(host, wire.PrivacyModeSemi, expected)
@@ -105,12 +107,16 @@ func (b *BlockChain) DevBTCNativeFRegistrationEnabled() bool {
 	return b != nil && b.devBTCNativeM != nil && b.devBTCNativeM.mode == wire.PrivacyModeFull
 }
 
+func (b *BlockChain) DevBTCNativeFArchiveEnabled() bool {
+	return b != nil && b.devBTCNativeM != nil && b.devBTCNativeM.supportsArrival(wire.PrivacyModeFull)
+}
+
 // ReadDevBTCNativeFRegistration supplies only canonical archived provenance
 // for the exact configured BTC F source. It does not check current Bitcoin
 // maturity, read the live source or imply that R:0 can be spent.
 func (b *BlockChain) ReadDevBTCNativeFRegistration(host chainhash.Hash, universe [32]byte,
 	instance, bitcoinGenesis string) (*DevBTCNativeFRegistrationRead, error) {
-	if !b.DevBTCNativeFRegistrationEnabled() {
+	if !b.DevBTCNativeFArchiveEnabled() {
 		return nil, ErrDevBTCNativeFRegistrationDisabled
 	}
 	read, err := b.readDevBTCNativeRegistration(host, wire.PrivacyModeFull,
@@ -125,12 +131,16 @@ func (b *BlockChain) DevBTCNativeTRegistrationEnabled() bool {
 	return b != nil && b.devBTCNativeM != nil && b.devBTCNativeM.mode == devBTCNativeTMode
 }
 
+func (b *BlockChain) DevBTCNativeTArchiveEnabled() bool {
+	return b != nil && b.devBTCNativeM != nil && b.devBTCNativeM.supportsArrival(devBTCNativeTMode)
+}
+
 // ReadDevBTCNativeTRegistration reads the exact canonical T v4 birth for the
 // configured Bitcoin source. It does not evaluate current maturity, unspent
 // state or source fees.
 func (b *BlockChain) ReadDevBTCNativeTRegistration(host chainhash.Hash, universe [32]byte,
 	instance, bitcoinGenesis string) (*DevBTCNativeTRegistrationRead, error) {
-	if !b.DevBTCNativeTRegistrationEnabled() {
+	if !b.DevBTCNativeTArchiveEnabled() {
 		return nil, ErrDevBTCNativeTRegistrationDisabled
 	}
 	read, err := b.readDevBTCNativeRegistration(host, devBTCNativeTMode,
@@ -152,7 +162,8 @@ func (b *BlockChain) readDevBTCNativeRegistration(host chainhash.Hash, mode wire
 		return nil, b.posDurabilityErr
 	}
 	m, tip := b.devBTCNativeM, b.bestChain.Tip()
-	if tip == nil || m == nil || m.mode != mode || (m.pinsDevBTCNativeRawScope() && (expected == nil ||
+	wantBasket := mode == wire.PrivacyModeSemi && m != nil && m.supportsArrival(devBTCBasketMode)
+	if tip == nil || m == nil || (!m.supportsArrival(mode) && !wantBasket) || (m.pinsDevBTCNativeRawScope() && (expected == nil ||
 		expected.universe != m.target.Universe || expected.instance != m.instance || expected.bitcoinGenesis != m.btcGenesis)) {
 		return nil, errDevBTCNativeMUnavailable
 	}
@@ -172,6 +183,9 @@ func (b *BlockChain) readDevBTCNativeRegistration(host chainhash.Hash, mode wire
 		if err != nil || r == nil {
 			return err
 		}
+		if r.mode != mode && !(wantBasket && r.mode == devBTCBasketMode) {
+			return nil
+		}
 		if !r.onParentBranch(tip) {
 			return devBTCNativeMCorruption("native receipt is not on the canonical read branch")
 		}
@@ -188,21 +202,26 @@ func (b *BlockChain) readDevBTCNativeRegistration(host chainhash.Hash, mode wire
 		// Bind the lookup row to the actual FE slot and its checked reverse
 		// owners. Use archived output provenance, not the current UTXO set.
 		op := plan.nativeMAt(int(r.slot))
-		if op == nil || op.receipt.mode != mode || op.receipt.origin.host != host || op.receipt.id != r.id {
+		if op == nil || op.receipt.mode != r.mode || op.receipt.origin.host != host || op.receipt.id != r.id {
 			return devBTCNativeMCorruption("native receipt does not match its canonical block slot")
 		}
 		o := op.receipt.origin
 		reg := DevBTCNativeMRegistrationRecord{
+			Basket:      r.mode == devBTCBasketMode,
 			OriginChain: sindexer.DevXAPBTCChain, OriginHostTxID: host.String(), OriginWTxID: o.witness.String(),
 			OriginBlockHash: o.block.String(), OriginParentHash: o.parent.String(),
 			OriginHeight: o.height, OriginTxIndex: o.slot, OriginCarrierIndex: o.carrier,
 			XAPTxID: o.point.Hash.String(), XAPVout: o.point.Index,
 			DestinationChain: sindexer.DevXAPSNChain,
-			RegistrationTxID: r.id.String(), RegistrationWTxID: r.id.String(), RegistrationVout: r.outpoint().Index,
+			RegistrationTxID: r.id.String(), RegistrationWTxID: r.id.String(),
 			RegistrationBlockHash: r.block.String(), RegistrationParentHash: r.parent.String(),
 			RegistrationHeight: r.height, RegistrationTxIndex: r.slot,
 			SourceSpends:      make([]DevBTCNativeMRegistrationSpend, 0, len(o.spends)),
 			SourceReplayEpoch: o.cut.epoch.String(), SourceTipHeight: o.cut.height, SourceTipHash: o.cut.tip.String(),
+		}
+		if !reg.Basket {
+			vout := r.outpoint().Index
+			reg.RegistrationVout = &vout
 		}
 		for _, prev := range o.spends {
 			reg.SourceSpends = append(reg.SourceSpends, DevBTCNativeMRegistrationSpend{TxID: prev.Hash.String(), Vout: prev.Index})

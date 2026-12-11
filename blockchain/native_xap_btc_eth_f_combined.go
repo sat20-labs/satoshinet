@@ -16,12 +16,6 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 )
 
-const (
-	devBTCETHFullParentHeight = devBTCNativeStockPOSV2Height + 2
-	devBTCETHFullRegHeight    = devBTCETHFullParentHeight + 1
-	devBTCETHFullChildHeight  = devBTCETHFullRegHeight + 1
-)
-
 // DevBTCETHFullCombinedProfile selects the distinct, controlled external-to-
 // external F fixture. An empty D3 is never a profile selector.
 type DevBTCETHFullCombinedProfile struct {
@@ -31,7 +25,7 @@ type DevBTCETHFullCombinedProfile struct {
 
 type devBTCETHFullCombinedMode struct {
 	instance, bitcoin, ethereum, satoshinet string
-	bootstrap                             *secp256k1.PublicKey
+	bootstrap                               *secp256k1.PublicKey
 }
 
 func devBTCETHFullID(s string) bool {
@@ -102,37 +96,9 @@ func DevBTCETHFullStockMember(tx *wire.MsgTx) (chainhash.Hash, bool) {
 	return h, true
 }
 
-func checkDevBTCETHFullBlockPhase(block *wire.MsgBlock, height int32) error {
-	if block == nil {
-		return ErrDevXAPCombinedUnavailable
-	}
-	if height >= devBTCNativeStockPOSV2Height && height <= devBTCETHFullChildHeight {
-		want := 1
-		if height == devBTCETHFullRegHeight {
-			want = 2
-		}
-		if len(block.Transactions) != want || block.Transactions[0] == nil ||
-			!IsCoinBaseTx(block.Transactions[0]) {
-			return ErrDevXAPCombinedUnavailable
-		}
-		if want == 2 {
-			if _, ok := DevBTCETHFullStockMember(block.Transactions[1]); !ok {
-				return ErrDevXAPCombinedUnavailable
-			}
-			return nil
-		}
-	}
-	for _, tx := range block.Transactions {
-		if tx.IsNativeXAP() || sindexer.HasDevXAPCombinedHint(tx) {
-			return ErrDevXAPCombinedUnavailable
-		}
-	}
-	return nil
-}
-
 // Caller holds the chain lock and closes this DB view before source I/O.
 func (b *BlockChain) dbDevBTCETHFullParent(dbTx database.Tx, p *blockNode) error {
-	if p == nil || p != b.bestChain.Tip() || p.height != devBTCETHFullParentHeight {
+	if p == nil || p != b.bestChain.Tip() {
 		return ErrDevXAPCombinedUnavailable
 	}
 	if _, err := b.requireDevBTCETHFullScope(dbTx); err != nil {
@@ -154,6 +120,9 @@ func (b *BlockChain) prepareDevBTCETHFullBlock(block *btcutil.Block, flags Behav
 	if !b.DevBTCETHFullCombinedEnabled() {
 		return nil, ErrDevXAPCombinedDisabled
 	}
+	if !b.interceptDevXAPCombined(block.MsgBlock()) {
+		return nil, nil
+	}
 
 	b.chainLock.RLock()
 	tip, durableErr := b.bestChain.Tip(), b.posDurabilityErr
@@ -174,13 +143,9 @@ func (b *BlockChain) prepareDevBTCETHFullBlock(block *btcutil.Block, flags Behav
 		b.chainLock.RUnlock()
 		return nil, ErrDevXAPCombinedUnavailable
 	}
-	if err := checkDevBTCETHFullBlockPhase(block.MsgBlock(), height); err != nil {
+	if !b.chainParams.POSV2Active(height) || height >= 1<<31-1 {
 		b.chainLock.RUnlock()
-		return nil, err
-	}
-	if height != devBTCETHFullRegHeight {
-		b.chainLock.RUnlock()
-		return nil, nil
+		return nil, ErrDevXAPCombinedUnavailable
 	}
 
 	var archived *btcutil.Block
@@ -212,33 +177,47 @@ func (b *BlockChain) prepareDevBTCETHFullBlock(block *btcutil.Block, flags Behav
 	}
 	msg := actual.MsgBlock()
 	hash := msg.BlockHash()
-	if *block.Hash() != hash || msg.Header.PrevBlock != tip.hash ||
-		checkDevBTCETHFullBlockPhase(msg, height) != nil {
+	if *block.Hash() != hash || msg.Header.PrevBlock != tip.hash {
 		return nil, ErrDevXAPCombinedUnavailable
 	}
 	if err := checkBlockSanity(actual, b.chainParams.PowLimit, b.timeSource, flags&^BFFastAdd); err != nil {
 		return nil, err
 	}
-	tx := msg.Transactions[1].Copy()
-	h, _ := DevBTCETHFullStockMember(tx)
-	slot := devXAPCombinedCandidate{tx: tx, receipt: devXAPCombinedReceipt{
-		originHost: h, regID: tx.TxHash(), regWitness: tx.WitnessHash(), regBlock: hash, regHeight: height, regIndex: 1,
-		full: &devBTCETHFullCert{registrationParent: tip.hash},
-	}}
-	slots := []devXAPCombinedCandidate{slot}
+	var slots []devXAPCombinedCandidate
+	hosts := make(map[chainhash.Hash]bool)
+	for i, tx := range msg.Transactions {
+		if !sindexer.HasDevXAPCombinedHint(tx) {
+			continue
+		}
+		h, ok := DevBTCETHFullStockMember(tx)
+		if !ok || i == 0 || i >= 1<<16-1 || hosts[h] {
+			return nil, rejectDevXAPCombined("invalid or duplicate BTC to ETH F registration")
+		}
+		hosts[h] = true
+		slots = append(slots, devXAPCombinedCandidate{tx: tx, receipt: devXAPCombinedReceipt{
+			originHost: h, regID: tx.TxHash(), regWitness: tx.WitnessHash(), regBlock: hash, regHeight: height, regIndex: uint32(i),
+			full: &devBTCETHFullCert{registrationParent: tip.hash},
+		}})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), devXAPCombinedPreparationTimeout)
 	defer cancel()
 	if err := b.devXAPCombined.source(ctx, slots); err != nil {
 		return nil, err
 	}
-	r := slots[0].receipt
-	if ctx.Err() != nil || !r.validBTCETHFull() || r.originHost != h ||
-		!r.matchesTx(tx, 1, hash, height) || r.full.registrationParent != tip.hash {
-		return nil, ErrDevXAPCombinedUnavailable
+	bySlot := make(map[uint32]devXAPCombinedReceipt, len(slots))
+	spends := make(map[wire.OutPoint]bool, len(slots))
+	for _, candidate := range slots {
+		r := candidate.receipt
+		if ctx.Err() != nil || !r.matchesTx(candidate.tx, r.regIndex, hash, height) ||
+			r.full.registrationParent != tip.hash || spends[r.full.sourceSpend] {
+			return nil, ErrDevXAPCombinedUnavailable
+		}
+		spends[r.full.sourceSpend] = true
+		bySlot[r.regIndex] = r
 	}
 	deadline, _ := ctx.Deadline()
 	return &devXAPCombinedBlock{parent: tip.hash, hash: hash, height: height, validUntil: deadline,
-		bySlot: map[uint32]devXAPCombinedReceipt{1: r}, nativeMRaw: archived}, nil
+		bySlot: bySlot, nativeMRaw: archived}, nil
 }
 
 // After the unlocked proof read, bind it to the genuine local durable
@@ -253,52 +232,30 @@ func (b *BlockChain) checkDevBTCETHFullBinding(node *blockNode, block *btcutil.B
 	if node != nil {
 		height, parent = node.height, node.parent
 	}
-	if err := checkDevBTCETHFullBlockPhase(block.MsgBlock(), height); err != nil {
-		return err
-	}
-	if height != devBTCETHFullRegHeight && height != devBTCETHFullChildHeight {
-		if p != nil {
-			return ErrDevXAPCombinedUnavailable
-		}
+	if p == nil && (parent == nil || parent != tip || !b.chainParams.POSV2Active(parent.height)) {
 		return nil
 	}
 	if parent == nil || parent != tip || block.MsgBlock().Header.PrevBlock != parent.hash {
 		return ErrDevXAPCombinedUnavailable
 	}
-	// A template has only the PoS nonce. Actual acceptance still requires
-	// stock POS validation and, for its final approval witness, the same
-	// immutable fixture key that cold readback uses. A fully signed block
-	// from another otherwise eligible sorter cannot make the scope reopen fail.
-	switch len(block.MsgBlock().Transactions[0].TxIn[0].Witness) {
-	case 1:
-	case 2:
-		if err := b.checkDevBTCETHFullApproval(block, height); err != nil {
-			return ErrDevXAPCombinedUnavailable
-		}
-	default:
-		return ErrDevXAPCombinedUnavailable
-	}
-	if height == devBTCETHFullChildHeight {
-		if p != nil {
-			return ErrDevXAPCombinedUnavailable
-		}
+	if p == nil {
 		return b.db.View(func(dbTx database.Tx) error {
 			prev, err := dbFetchBlockByNode(dbTx, parent)
 			if err != nil {
 				return err
 			}
-			_, err = b.dbCanonicalDevBTCETHFull(dbTx, parent, prev)
-			return err
+			if b.interceptDevXAPCombined(prev.MsgBlock()) {
+				return b.checkDevBTCETHFullWitness(block, height)
+			}
+			return nil
 		})
 	}
-	if node == nil || p == nil || len(p.bySlot) != 1 || p.hasNativeM() || !p.fresh() ||
+	if node == nil || len(p.bySlot) == 0 || p.hasNativeM() || !p.fresh() ||
 		node.height != p.height || node.hash != p.hash || p.parent != parent.hash {
 		return ErrDevXAPCombinedUnavailable
 	}
-	r, found := p.bySlot[1]
-	if !found || !r.validBTCETHFull() || r.full.registrationParent != parent.hash ||
-		!r.matchesTx(block.MsgBlock().Transactions[1], 1, *block.Hash(), height) {
-		return ErrDevXAPCombinedUnavailable
+	if err := b.checkDevBTCETHFullWitness(block, height); err != nil {
+		return err
 	}
 	return b.db.View(func(dbTx database.Tx) error {
 		if err := b.dbDevBTCETHFullParent(dbTx, parent); err != nil {
@@ -333,3 +290,20 @@ func (b *BlockChain) checkDevBTCETHFullBinding(node *blockNode, block *btcutil.B
 	})
 }
 
+// The template has only its PoS nonce. Actual approval must use the same
+// pinned Bootstrap key used to verify the canonical R and direct successor.
+func (b *BlockChain) checkDevBTCETHFullWitness(block *btcutil.Block, height int32) error {
+	txs := block.MsgBlock().Transactions
+	if len(txs) == 0 || !IsCoinBaseTx(txs[0]) {
+		return ErrDevXAPCombinedUnavailable
+	}
+	switch len(txs[0].TxIn[0].Witness) {
+	case 1:
+		return nil
+	case 2:
+		if err := b.checkDevBTCETHFullApproval(block, height); err == nil {
+			return nil
+		}
+	}
+	return ErrDevXAPCombinedUnavailable
+}

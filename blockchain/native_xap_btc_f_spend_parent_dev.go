@@ -68,7 +68,7 @@ func (b *BlockChain) readDevBTCNativeFParent(ctx context.Context, parentHash, ho
 
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
-	parent, err := b.devMToTLiveParentLocked(devBTCNativeStockPOSV2Height+2, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(devBTCNativeStockPOSV2Height+2, parentHash)
 	if err != nil {
 		return zero, err
 	}
@@ -83,7 +83,7 @@ func (b *BlockChain) readDevBTCNativeFParent(ctx context.Context, parentHash, ho
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkDevMToTDurableParent(dbTx, parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, parent); err != nil {
 			return err
 		}
 		block, err := dbReadDevBTCNativeFBlock(dbTx, birth, bootstrap)
@@ -107,31 +107,32 @@ func (b *BlockChain) readDevBTCNativeFParent(ctx context.Context, parentHash, ho
 		if plan == nil || len(plan.nativeM) != 1 {
 			return devBTCNativeMCorruption("native F birth has no unique committed receipt")
 		}
-		op := plan.nativeMAt(1)
-		if op == nil {
+		// An unknown requested R is unavailable, not archive corruption.
+		if candidate := plan.nativeMAt(1); candidate == nil {
 			return devBTCNativeMCorruption("native F receipt is absent from slot 1")
+		} else if candidate.receipt.outpoint() != native || candidate.receipt.origin.host != host {
+			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
+		}
+		op, err := nativeXAPRegistrationFromPlan(parent, birth, plan, native)
+		if err != nil {
+			return err
 		}
 		r := op.receipt
 		if r.origin.host != host || r.outpoint() != native {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
 		}
 		if r.mode != wire.PrivacyModeFull || r.slot != 1 || !r.onParentBranch(parent) ||
-			op.output == nil || member.TxHash() != r.id || member.WitnessHash() != r.id {
+			len(op.outputs) != 1 || op.outputs[0] == nil || member.TxHash() != r.id || member.WitnessHash() != r.id {
 			return devBTCNativeMCorruption("native F archived identity differs from its literal FE")
 		}
 
-		// A known nil or spent cache row is not a miss. Never resurrect
-		// it from disk, and never install a row in the cache on this path.
-		entry, cached := b.utxoCache.cachedEntries.get(native)
-		if !cached {
-			utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-			if utxos == nil {
-				return devBTCNativeMCorruption("missing canonical UTXO bucket for native F")
-			}
-			entry, err = dbFetchUtxoEntryForNative(dbTx, utxos, native, m)
-			if err != nil {
-				return err
-			}
+		reader, err := b.nativeXAPParentUTXOs(dbTx, m)
+		if err != nil {
+			return err
+		}
+		entry, err := reader.read(native)
+		if err != nil {
+			return err
 		}
 		if entry == nil || entry.IsSpent() {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
@@ -144,7 +145,7 @@ func (b *BlockChain) readDevBTCNativeFParent(ctx context.Context, parentHash, ho
 		}
 		out := &wire.TxOut{Value: entry.Amount(), PkScript: bytes.Clone(entry.pkScript), SAssets: entry.SAssets()}
 		got, gotErr := serializeStoredNativeFForManifest(out, entry.BlockHeight(), false, m.fManifest)
-		want, wantErr := serializeStoredNativeFForManifest(op.output, birth.height, false, m.fManifest)
+		want, wantErr := serializeStoredNativeFForManifest(op.outputs[0], birth.height, false, m.fManifest)
 		if gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
 			return devBTCNativeMCorruption("native F R:0 differs from the canonical FE output")
 		}

@@ -27,16 +27,13 @@ type devMToTCommit struct {
 	view   *UtxoViewpoint
 }
 
-func (c *devMToTCommit) put(dbTx database.Tx, m *devBTCNativeMContext) error {
+func (c *devMToTCommit) putRecord(dbTx database.Tx) error {
 	bucket := dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket)
 	if bucket == nil || !bytes.Equal(bucket.Get(devBTCNativeMScopeKey), c.record.scope[:]) ||
 		bucket.Get(devMToTCommitKey) != nil {
 		return devBTCNativeMCorruption("native M to T commit scope is absent or already occupied")
 	}
-	if err := bucket.Put(devMToTCommitKey, c.record.encode()); err != nil {
-		return err
-	}
-	return dbPutUtxoViewScoped(dbTx, c.view, m)
+	return bucket.Put(devMToTCommitKey, c.record.encode())
 }
 
 func (r devMToTRecord) encode() []byte {
@@ -172,7 +169,7 @@ func (b *BlockChain) dbDevMToTOrigin(dbTx database.Tx, parent *blockNode, host, 
 		return nil, err
 	}
 	op := prepared.nativeMAt(int(r.slot))
-	if op == nil || op.output == nil || op.receipt.id != id || op.receipt.origin.host != host {
+	if op == nil || len(op.outputs) != 1 || op.outputs[0] == nil || op.receipt.id != id || op.receipt.origin.host != host {
 		return nil, devBTCNativeMCorruption("native M to T birth does not match its actual FE slot")
 	}
 	return op, nil
@@ -187,12 +184,15 @@ func checkDevMToTUndo(m *devBTCNativeMContext, op *devBTCNativeMOperation, tx *w
 	a := stxos[0]
 	got, gotErr := m.encodeStoredNativeM(&wire.TxOut{Value: a.Amount, Assets: a.Assets,
 		PkScript: a.PkScript, SAssets: a.SAssets}, a.Height, a.IsCoinBase)
-	want, wantErr := m.encodeStoredNativeM(op.output, op.receipt.height, false)
+	want, wantErr := m.encodeStoredNativeM(op.outputs[0], op.receipt.height, false)
 	if gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
 		return devBTCNativeMCorruption("native M to T journal R:0 differs from the archived birth")
 	}
-	_, err := devMToTSatFee(tx, stxos[1].Amount)
-	return err
+	fee, err := devMToTSatFee(tx, stxos[1].Amount)
+	if err != nil {
+		return err
+	}
+	return checkNativeXAPSatsNetworkFee(tx, nativeXAPJournalPrevouts(stxos), uint64(devMToTHeight), fee)
 }
 
 func dbCheckDevMToTUTXO(dbTx database.Tx, id wire.OutPoint, raw []byte) error {
@@ -204,7 +204,7 @@ func dbCheckDevMToTUTXO(dbTx database.Tx, id wire.OutPoint, raw []byte) error {
 		return devBTCNativeMCorruption("native T UTXO has no matching committed M to T output")
 	}
 	hash, err := dbFetchHashByHeight(dbTx, devMToTHeight)
-	if err != nil || *hash != r.block {
+	if err != nil || hash == nil || *hash != r.block {
 		return devBTCNativeMCorruption("native M to T UTXO is not on the canonical index")
 	}
 	return nil
@@ -253,50 +253,37 @@ func (b *BlockChain) dbCheckDevMToTCommit(dbTx database.Tx, node *blockNode, blo
 	if utxos == nil {
 		return devBTCNativeMCorruption("missing native M to T UTXO bucket")
 	}
+	if detachView != nil && *detachView.BestHash() != node.hash {
+		return devBTCNativeMCorruption("native M to T detach view is not at the spend")
+	}
 	for _, in := range member.MsgTx().TxIn {
-		key := outpointKey(in.PreviousOutPoint)
-		present := utxos.Get(*key) != nil
-		recycleOutpointKey(key)
-		if present {
+		raw, err := nativeXAPRawUTXOAtCut(dbTx, utxos, in.PreviousOutPoint, detachView, m)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
 			return devBTCNativeMCorruption("canonical native M to T input was not debited")
 		}
 	}
 	asset := wire.OutPoint{Hash: r.spend}
-	key := outpointKey(asset)
 	want, err := serializeStoredNativeT(member.MsgTx().TxOut[0], node.height, false)
-	same := err == nil && bytes.Equal(utxos.Get(*key), want)
-	recycleOutpointKey(key)
-	if !same || dbCheckDevMToTUTXO(dbTx, asset, want) != nil {
+	if err != nil {
+		return err
+	}
+	got, err := nativeXAPRawUTXOAtCut(dbTx, utxos, asset, detachView, m)
+	if err != nil || !bytes.Equal(got, want) || dbCheckDevMToTUTXO(dbTx, asset, want) != nil {
 		return devBTCNativeMCorruption("canonical native M to T asset UTXO differs")
 	}
-	// A later plain spend may have used the change. Verify it only at the
-	// actual h35 cut, using the owned undo view before current-block inputs.
-	if checkChange && len(member.MsgTx().TxOut) == 2 {
-		if detachView != nil && *detachView.BestHash() != node.hash {
-			return devBTCNativeMCorruption("native M to T detach view is not at the spend")
-		}
+	// A later ordinary spend may have used the change. Check it at the
+	// actual detach cut, rather than at the durable tip.
+	if (checkChange || detachView != nil) && len(member.MsgTx().TxOut) == 2 {
 		id := wire.OutPoint{Hash: r.spend, Index: 1}
-		out := member.MsgTx().TxOut[1]
-		want, err := serializeUtxoEntry(NewUtxoEntry(out, node.height, false))
+		want, err := serializeUtxoEntry(NewUtxoEntry(member.MsgTx().TxOut[1], node.height, false))
 		if err != nil {
 			return err
 		}
-		if detachView != nil {
-			if row, ok := detachView.entries[id]; ok {
-				if row == nil || row.IsSpent() || row.IsNativeXAPTransparent() || row.sAssets != nil {
-					return devBTCNativeMCorruption("native M to T change is missing in the detach view")
-				}
-				got, err := serializeUtxoEntry(row)
-				if err != nil || !bytes.Equal(got, want) {
-					return devBTCNativeMCorruption("native M to T change differs in the detach view")
-				}
-				return nil
-			}
-		}
-		key := outpointKey(id)
-		same := bytes.Equal(utxos.Get(*key), want)
-		recycleOutpointKey(key)
-		if !same {
+		got, err := nativeXAPRawUTXOAtCut(dbTx, utxos, id, detachView, m)
+		if err != nil || !bytes.Equal(got, want) {
 			return devBTCNativeMCorruption("canonical native M to T change differs")
 		}
 	}

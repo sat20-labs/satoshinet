@@ -11,7 +11,7 @@ func NewDevNativeXAPSpendBase(expected NativeXAPContext, version int32, inputs [
 
 	// Retain the existing proof relation's shape limit, not a limit of
 	// the native T vector codec or unsigned transaction constructor.
-	if len(inputs) > nativeXAPSemiSpendMaxInputs || len(outputs) > 2 {
+	if len(inputs) > 2 || len(outputs) > 2 {
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	return NewNativeXAPTransparentSpendBase(expected, version, inputs, outputs, txData, lockTime, maxBytes)

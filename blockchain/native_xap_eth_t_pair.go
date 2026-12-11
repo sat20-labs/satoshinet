@@ -27,7 +27,7 @@ func isDevNativeTArrival(mode wire.PrivacyMode) bool {
 // scope and its D3 routes. No caller can turn on two old node modes.
 func (b *BlockChain) DevETHNativeTRegistrationEnabled() bool {
 	return b != nil && b.devBTCNativeM != nil && b.devBTCNativeM.mode == devETHNativeTMode &&
-		b.devXAPCombined != nil
+		!b.devBTCNativeM.indexedETHInbound() && b.devXAPCombined != nil
 }
 
 func newDevETHNativeTPairCombined(cfg *DevBTCNativeMConfig, m *devBTCNativeMContext,

@@ -42,6 +42,13 @@ func IsDevXAPCombinedValidationError(err error) bool {
 		(errors.As(err, &rule) && rule.ErrorCode == ErrDevXAPCombinedInvalid)
 }
 
+// ShouldDiscardDevXAPCombined distinguishes an actual rejection from a
+// temporarily unavailable source or a stale parent observation. A retained
+// pool candidate must still pass fresh preparation and full block validation.
+func ShouldDiscardDevXAPCombined(err error) bool {
+	return IsDevXAPCombinedValidationError(err) && !errors.Is(err, ErrDevXAPCombinedUnavailable)
+}
+
 const devXAPCombinedPreparationTimeout = 30 * time.Second
 
 type devXAPCombinedSource func(context.Context, []devXAPCombinedCandidate) error
@@ -97,7 +104,7 @@ func (b *BlockChain) interceptDevXAPCombined(block *wire.MsgBlock) bool {
 			if sindexer.HasDevXAPCombinedHint(tx) {
 				return true
 			}
-		} else if sindexer.IsDevBTCETHCombinedMetadata(tx) {
+		} else if sindexer.IsDevBTCETHCombinedMetadata(tx) || sindexer.IsDevETHBTCCombinedMetadata(tx) {
 			return true
 		}
 	}
@@ -106,6 +113,7 @@ func (b *BlockChain) interceptDevXAPCombined(block *wire.MsgBlock) bool {
 
 type devXAPCombinedCandidate struct {
 	tx      *wire.MsgTx // only during source preparation, never a persistent authority
+	parent  chainhash.Hash
 	receipt devXAPCombinedReceipt
 }
 
@@ -115,7 +123,8 @@ type devXAPCombinedBlock struct {
 	validUntil   time.Time
 	bySlot       map[uint32]devXAPCombinedReceipt
 	nativeM      map[uint32]*devBTCNativeMOperation // stateful R:0; never metadata skip-all
-	nativeMRaw   *btcutil.Block                     // owned, already signed raw-only POS retry
+	nativeSpends map[uint32]*nativeXAPCheckedSpend // verified ordinary native spends at this parent
+ nativeMRaw   *btcutil.Block                     // owned, already signed raw-only POS retry
 
 	// A paired F observation carries the exact source identity only in
 	// this temporary plan, never in a receipt or a replay plan.
@@ -134,6 +143,17 @@ func (p *devXAPCombinedBlock) contains(i int) bool {
 	}
 	_, found := p.bySlot[uint32(i)]
 	return found
+}
+
+func (p *devXAPCombinedBlock) hasETHBTC() bool {
+	if p != nil {
+		for _, r := range p.bySlot {
+			if r.ethOrigin {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // prepareDevXAPCombinedBlock never performs source I/O under a chain,
@@ -187,7 +207,7 @@ func (b *BlockChain) prepareDevXAPCombinedBlock(block *btcutil.Block, flags Beha
 			return nil, rejectDevXAPCombined("duplicate BTC host in this block")
 		}
 		seen[h] = struct{}{}
-		slots = append(slots, devXAPCombinedCandidate{tx: tx, receipt: devXAPCombinedReceipt{
+		slots = append(slots, devXAPCombinedCandidate{tx: tx, parent: parent, receipt: devXAPCombinedReceipt{
 			originHost: h,
 			regID:      tx.TxHash(), regWitness: tx.WitnessHash(), regBlock: hash, regHeight: height, regIndex: uint32(j),
 		}})

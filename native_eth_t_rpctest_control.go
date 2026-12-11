@@ -28,15 +28,15 @@ const (
 
 func selectRPCTestETHNativeT() (string, bool, error) {
 	raw, config := os.LookupEnv(rpctestETHNativeTEnv)
-	fd, control := os.LookupEnv(nativeETHNativeTControlEnv)
+	_, control := os.LookupEnv(nativeETHNativeTControlEnv)
 	if !config && !control {
 		return "", false, nil
 	}
-	if raw == "" || fd != "3" {
-		return "", true, fmt.Errorf("%s and %s=3 are required together", rpctestETHNativeTEnv, nativeETHNativeTControlEnv)
+	if raw == "" || control {
+		return "", true, fmt.Errorf("%s requires ordinary transaction submission without %s", rpctestETHNativeTEnv, nativeETHNativeTControlEnv)
 	}
 	for _, other := range [...]string{rpctestNativeMEnv, nativeMControlEnv, rpctestNativeFEnv, nativeFControlEnv,
-		rpctestNativeTEnv, nativeTControlEnv, "SATOSHINET_RPCTEST_XAP_COMBINED"} {
+		rpctestNativeTEnv, nativeTControlEnv} {
 		if _, set := os.LookupEnv(other); set {
 			return "", true, fmt.Errorf("%s cannot be combined with %s", rpctestETHNativeTEnv, other)
 		}

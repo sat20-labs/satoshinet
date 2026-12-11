@@ -36,7 +36,7 @@ type nativeXAPOriginal struct {
 	blockHash  chainhash.Hash
 }
 
-// Deployment identity is the actual accepted BTC DEPLOY host transaction H.
+// Deployment identity is the actual accepted DEPLOY host chain and transaction H.
 // Unlike an inclusion locator it must not change if that H moves to a new block.
 type nativeXAPDeploymentRef struct {
 	name      wire.AssetName
@@ -47,8 +47,8 @@ type nativeXAPDeploymentRef struct {
 
 type nativeXAPAcceptedPrevious struct {
 	original    nativeXAPOriginal
-	output      wire.TxOut               // actual SatoshiNet lock and exact public basket
-	deployments []nativeXAPDeploymentRef // exact, in original TxAssets order
+	output      wire.TxOut               // complete actual T/M/F SatoshiNet output
+	deployments []nativeXAPDeploymentRef // exact public basket order; private identities are proven, not exposed
 	spent       bool                     // known spend in the verified prefix
 }
 
@@ -57,14 +57,20 @@ type nativeXAPPreparedInput struct {
 	previous    *wire.TxOut
 	original    *nativeXAPOriginal // nil only for an ordinary local sats input
 	deployments []nativeXAPDeploymentRef
+	height      int32 // physical UTXO birth, including ordinary sats
+	coinbase    bool  // must not change after maturity was checked
+	nativeT     bool
 }
 
 // nativeXAPPreparedInputs holds one private, ordered snapshot. The existing
 // script interface gets only detached copies; metadata not represented in an
 // ordinary TxOut remains alongside it for the future native signature path.
 type nativeXAPPreparedInputs struct {
-	ordered []nativeXAPPreparedInput
-	byID    map[wire.OutPoint]int
+	parentHash   chainhash.Hash
+	parentHeight int32
+	context      wire.NativeXAPContext
+	ordered      []nativeXAPPreparedInput
+	byID         map[wire.OutPoint]int
 }
 
 var _ txscript.PrevOutputFetcher = (*nativeXAPPreparedInputs)(nil)
@@ -77,11 +83,42 @@ func (p *nativeXAPPreparedInputs) FetchPrevOutput(id wire.OutPoint) *wire.TxOut 
 	if !ok {
 		return nil
 	}
-	return cloneNativeXAPTransparentPrevious(p.ordered[i].previous)
+	return cloneNativeXAPPrevious(p.ordered[i].previous)
 }
 
-func cloneNativeXAPTransparentPrevious(out *wire.TxOut) *wire.TxOut {
-	return wire.NewTxOut(out.Value, out.Assets.Clone(), bytes.Clone(out.PkScript))
+// nativeXAPSignaturePrevout projects an authenticated, ordered transparent
+// predecessor into the common signature input. The caller owns the original
+// output and must keep it and its deployment facts stable during signing.
+func nativeXAPSignaturePrevout(out *wire.TxOut, deployments []nativeXAPDeploymentRef) (txscript.NativeXAPPrevout, error) {
+	var zero txscript.NativeXAPPrevout
+	if out == nil || out.SAssets != nil || len(out.Assets) != len(deployments) {
+		return zero, wire.ErrInvalidNativeXAPFrame
+	}
+	prev := txscript.NativeXAPPrevout{Output: out}
+	if len(deployments) != 0 {
+		prev.Assets = make(map[wire.AssetName]txscript.NativeXAPRegisteredAsset, len(deployments))
+	}
+	for i, d := range deployments {
+		if d.name != out.Assets[i].Name || d.hostTxID == (chainhash.Hash{}) {
+			return zero, wire.ErrInvalidNativeXAPFrame
+		}
+		if _, duplicate := prev.Assets[d.name]; duplicate {
+			return zero, wire.ErrInvalidNativeXAPFrame
+		}
+		prev.Assets[d.name] = txscript.NativeXAPRegisteredAsset{
+			Deployment: txscript.NativeXAPDeployment{Chain: d.hostChain, HostTxID: d.hostTxID.String()},
+			Precision:  d.precision,
+		}
+	}
+	return prev, nil
+}
+
+func cloneNativeXAPPrevious(out *wire.TxOut) *wire.TxOut {
+	if out == nil {
+		return nil
+	}
+	return &wire.TxOut{Value: out.Value, Assets: out.Assets.Clone(),
+		PkScript: bytes.Clone(out.PkScript), SAssets: out.SAssets.Clone()}
 }
 
 func nativeXAPParentNotReady(parent *blockNode, cause error) error {
@@ -92,6 +129,9 @@ func nativeXAPParentNotReady(parent *blockNode, cause error) error {
 }
 
 func isNativeXAPParentSnapshot(parent *blockNode, accepted nativeXAPParentReader) bool {
+	if parent == nil || accepted == nil {
+		return false
+	}
 	height, hash, known := accepted.GetInternalTip()
 	return known && height == int(parent.height) && hash == parent.hash
 }
@@ -103,6 +143,16 @@ func isNativeXAPParentSnapshot(parent *blockNode, accepted nativeXAPParentReader
 // The caller owns the UTXO view and must hold it stable during this read.
 func prepareNativeXAPTransparentInputs(parent *blockNode, utxos *UtxoViewpoint,
 	ctx wire.NativeXAPContext, inputs []*wire.TxIn, accepted nativeXAPParentReader, params *chaincfg.Params) (*nativeXAPPreparedInputs, error) {
+	return prepareNativeXAPInputs(parent, utxos, ctx, inputs, accepted, params, nil)
+}
+
+// prepareNativeXAPInputs resolves a single ordered actual predecessor vector
+// for all tiers. Private slots must come from the authenticated instance,
+// not the transaction or the shape of the payment script. With nil slots
+// the existing transparent callers remain T-only.
+func prepareNativeXAPInputs(parent *blockNode, utxos *UtxoViewpoint,
+	ctx wire.NativeXAPContext, inputs []*wire.TxIn, accepted nativeXAPParentReader,
+	params *chaincfg.Params, slots map[byte]uint32) (*nativeXAPPreparedInputs, error) {
 
 	if parent == nil || parent.height < 0 || utxos == nil || params == nil || *utxos.BestHash() != parent.hash {
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("native XAP UTXO view does not match candidate parent"))
@@ -114,6 +164,7 @@ func prepareNativeXAPTransparentInputs(parent *blockNode, utxos *UtxoViewpoint,
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("native XAP accepted view does not match candidate parent"))
 	}
 	p := &nativeXAPPreparedInputs{
+		parentHash: parent.hash, parentHeight: parent.height, context: ctx,
 		ordered: make([]nativeXAPPreparedInput, 0, len(inputs)),
 		byID:    make(map[wire.OutPoint]int, len(inputs)),
 	}
@@ -130,10 +181,22 @@ func prepareNativeXAPTransparentInputs(parent *blockNode, utxos *UtxoViewpoint,
 			int64(parent.height)+1-int64(local.BlockHeight()) < int64(params.CoinbaseMaturity) {
 			return nil, ruleError(ErrImmatureSpend, fmt.Sprintf("native XAP input %s spends immature coinbase", id))
 		}
-		prev, err := prepareNativeXAPTransparentInput(parent, ctx, id, local, accepted)
+		var prev nativeXAPPreparedInput
+		var err error
+		if local != nil && local.sAssets != nil {
+			prev, err = prepareNativeXAPPrivateInput(parent, ctx, id, local, accepted, slots)
+		} else {
+			prev, err = prepareNativeXAPTransparentInput(parent, ctx, id, local, accepted)
+		}
 		if err != nil {
 			return nil, err
 		}
+		// Pin the complete physical UTXO metadata as well as its bytes.
+		// Ordinary sats inputs also have a birth and coinbase maturity;
+		// those must not be reacquired from a changed view at execution.
+		prev.height = local.BlockHeight()
+		prev.coinbase = local.IsCoinBase()
+		prev.nativeT = local.IsNativeXAPTransparent()
 		p.byID[id] = len(p.ordered)
 		p.ordered = append(p.ordered, prev)
 	}
@@ -159,7 +222,7 @@ func prepareNativeXAPTransparentInput(parent *blockNode, ctx wire.NativeXAPConte
 	if local.sAssets != nil {
 		return zero, ruleError(ErrBadTxInput, "native XAP transparent preflight does not spend M/F outputs")
 	}
-	if local.BlockHeight() < 0 || local.BlockHeight() > parent.height || local.Amount() < 0 {
+	if local.BlockHeight() <= 0 || local.BlockHeight() > parent.height || local.Amount() < 0 {
 		return notReady(fmt.Errorf("local UTXO is not in the candidate parent prefix"))
 	}
 	if local.IsSpent() {
@@ -174,9 +237,11 @@ func prepareNativeXAPTransparentInput(parent *blockNode, ctx wire.NativeXAPConte
 		}
 		return nativeXAPPreparedInput{id: id, previous: wire.NewTxOut(local.Amount(), nil, bytes.Clone(local.PkScript()))}, nil
 	}
-	// A native T custody flag is not sufficient to authenticate the
-	// asset. Resolve its actual birth and deployments below, then compare
-	// the full accepted output with this parent-bound UTXO.
+	if !local.IsNativeXAPTransparent() {
+		return zero, ruleError(ErrBadTxInput, "native XAP asset input lacks the actual native custody flag")
+	}
+	// The custody flag is necessary but not sufficient: resolve the
+	// actual birth and deployments from the same accepted parent.
 	if accepted == nil || !isNativeXAPParentSnapshot(parent, accepted) {
 		return notReady(fmt.Errorf("verified native XAP predecessor view is unavailable at the candidate parent"))
 	}
@@ -214,13 +279,56 @@ func prepareNativeXAPTransparentInput(parent *blockNode, ctx wire.NativeXAPConte
 		return notReady(fmt.Errorf("verified native XAP predecessor view changed during lookup"))
 	}
 	prev := nativeXAPPreparedInput{
-		id: id, previous: cloneNativeXAPTransparentPrevious(&record.output), original: &from,
+		id: id, previous: cloneNativeXAPPrevious(&record.output), original: &from,
 		deployments: slices.Clone(record.deployments),
 	}
 	return prev, nil
 }
 
+// prepareNativeXAPPrivateInput binds a typed local predecessor to the
+// already authenticated parent facts. It neither decrypts the private basket
+// nor replaces the proof verifier; that verifier must establish authorization,
+// exact asset identities and conservation before a state transition.
+func prepareNativeXAPPrivateInput(parent *blockNode, ctx wire.NativeXAPContext,
+	id wire.OutPoint, local *UtxoEntry, accepted nativeXAPParentReader,
+	slots map[byte]uint32) (nativeXAPPreparedInput, error) {
+	var zero nativeXAPPreparedInput
+	if len(slots) == 0 {
+		return zero, ruleError(ErrBadTxInput, "private native XAP predecessor requires an authenticated instance slot")
+	}
+	if local == nil || local.IsSpent() {
+		return zero, ruleError(ErrMissingTxOut, "private native XAP predecessor is not unspent")
+	}
+	if local.BlockHeight() <= 0 || local.BlockHeight() > parent.height ||
+		!validNativeSpendLocalOutput(ctx, slots, id, nativeSpendEntryOutput(local), local.IsNativeXAPTransparent(), local.IsCoinBase()) {
+		return zero, nativeXAPParentNotReady(parent, fmt.Errorf("invalid local private native XAP predecessor %s", id))
+	}
+	if accepted == nil || !isNativeXAPParentSnapshot(parent, accepted) {
+		return zero, nativeXAPParentNotReady(parent, fmt.Errorf("private native XAP predecessor facts are unavailable"))
+	}
+	record, err := accepted.lookupNativeXAPPrevious(ctx.Universe, id)
+	if err != nil {
+		return zero, nativeXAPParentNotReady(parent, err)
+	}
+	if record == nil || record.spent || record.output.SAssets == nil ||
+		len(record.deployments) != 0 || len(record.output.Assets) != 0 ||
+		!equalNativeSpendOutput(nativeSpendEntryOutput(local), &record.output) {
+		return zero, nativeXAPParentNotReady(parent, fmt.Errorf("private native XAP predecessor differs from authenticated output"))
+	}
+	from := record.original
+	if from.outpoint != id || from.birth != ctx || from.spendChain != ctx.ExecChain ||
+		from.hostTxID != id.Hash || from.height != uint32(local.BlockHeight()) ||
+		!nativeXAPParentContains(parent, local.BlockHeight(), from.blockHash) ||
+		!isNativeXAPParentSnapshot(parent, accepted) {
+		return zero, nativeXAPParentNotReady(parent, fmt.Errorf("private native XAP predecessor is not on the authenticated parent"))
+	}
+	return nativeXAPPreparedInput{id: id, previous: cloneNativeXAPPrevious(&record.output), original: &from}, nil
+}
+
 func nativeXAPParentContains(parent *blockNode, height int32, hash chainhash.Hash) bool {
+	if parent == nil || height < 0 || height > parent.height {
+		return false
+	}
 	ancestor := parent.Ancestor(height)
 	return ancestor != nil && hash != (chainhash.Hash{}) && ancestor.hash == hash
 }
@@ -249,15 +357,15 @@ func checkNativeXAPParentDeployments(universe [32]byte, record *nativeXAPAccepte
 	precisions := make(map[string]uint8, len(assets))
 	for i := range assets {
 		a, d := &assets[i], record.deployments[i]
-		if a.BindingSat != 0 || d.name != a.Name || d.hostChain != ([2]byte{0, 2}) || d.hostTxID == (chainhash.Hash{}) {
-			return fmt.Errorf("invalid original native XAP asset or BTC deployment reference")
+		if a.BindingSat != 0 || d.name != a.Name || !validNativeXAPDeploymentChain(d.hostChain, record.original.spendChain[1]) || d.hostTxID == (chainhash.Hash{}) {
+			return fmt.Errorf("invalid original native XAP asset or deployment reference")
 		}
 		current, err := accepted.lookupNativeXAPDeployment(universe, a.Name)
 		if err != nil {
 			return err
 		}
 		if current != d {
-			return fmt.Errorf("actual BTC DEPLOY no longer matches original asset %s", a.Name.String())
+			return fmt.Errorf("actual DEPLOY no longer matches original asset %s", a.Name.String())
 		}
 		precisions[a.Name.Ticker] = d.precision
 	}

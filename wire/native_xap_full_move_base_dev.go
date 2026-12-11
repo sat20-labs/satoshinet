@@ -1,5 +1,3 @@
-//go:build xapnative
-
 package wire
 
 // DevNativeXAPFullMoveBase is a detached projection of one unsigned local F→F
@@ -31,13 +29,11 @@ func NewDevNativeXAPFullMoveBase(expected NativeXAPContext, previous OutPoint,
 		return nil, ErrInvalidNativeXAPFrame
 	}
 
-	tx := newNativeXAPTx(TxVersion, expected, txData, 0)
-	tx.AddTxIn(NewTxIn(&previous, nil, nil))
-	tx.AddTxOut(out)
-	syntax := nativeXAPOutputSyntax{move: &nativeXAPFullMoveSyntax{
-		context: expected, previous: previous, slot: expectedSpendChainSlot,
-	}}
-	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, TxVersion, maxBytes, nil, false, syntax)
+	if out.SAssets.Mode != PrivacyModeFull || out.SAssets.SpendChain != uint32(expectedSpendChainSlot) {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	return NewNativeXAPSpendBase(expected, TxVersion, []*TxIn{NewTxIn(&previous, nil, nil)},
+		[]*TxOut{out}, txData, 0, maxBytes)
 }
 
 // ParseDevNativeXAPFullMoveBase consumes exactly one 00 FE draft, with no
@@ -55,9 +51,20 @@ func ParseDevNativeXAPFullMoveBase(raw []byte, expected NativeXAPContext, expect
 	if err != nil {
 		return DevNativeXAPFullMoveBase{}, nil, err
 	}
+	if len(tx.TxOut) != 1 || tx.TxOut[0].SAssets.SpendChain != uint32(expectedSpendChainSlot) {
+		return DevNativeXAPFullMoveBase{}, nil, ErrInvalidNativeXAPFrame
+	}
 	return DevNativeXAPFullMoveBase{
 		Previous: tx.TxIn[0].PreviousOutPoint,
 		Output:   tx.TxOut[0],
 		TxData:   tx.nativeXAP.txData,
 	}, frame, nil
+}
+
+// ParseNativeFBase pins the source input and the local chain slot. The
+// verifier separately resolves every D3 destination against its instance.
+func ParseNativeFBase(raw []byte, ctx NativeXAPContext, prior OutPoint, local byte, limit int) (*MsgTx, *NativeXAPFrame, error) {
+	syntax := nativeXAPOutputSyntax{move: &nativeXAPFullMoveSyntax{context: ctx, previous: prior, slot: local}}
+	return parseNativeXAPTypedFrameWithOutputSyntax(raw, ctx, TxVersion, NativeXAPBaseForm,
+		min(limit, MaxBlockPayload), false, syntax)
 }

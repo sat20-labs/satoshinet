@@ -4,7 +4,6 @@ package txscript
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 
 	"github.com/sat20-labs/satoshinet/btcec/schnorr"
@@ -13,35 +12,11 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 )
 
-// CheckDevNativeXAPMToTKeyPathSignatures checks the original stacks of one
-// exact native M-to-T Full against a complete, independently authenticated
-// prevout snapshot. The caller pins the version, context, both transaction
-// IDs and actual registration R:0, and keeps the snapshot immutable during
-// the read. This isolated regtest leaf does not authenticate those facts,
-// verify the proof, determine the fees or maturity, or authorize admission.
-func CheckDevNativeXAPMToTKeyPathSignatures(raw []byte, expected wire.NativeXAPContext,
-	expectedVersion int32, baseID, witnessID chainhash.Hash, registration wire.OutPoint,
-	previous map[wire.OutPoint]*wire.TxOut, maxBytes int) error {
-
-	return checkDevNativeXAPMToTKeyPathSignatures(raw, expected, expectedVersion, baseID, witnessID,
-		registration, previous, maxBytes, nil)
-}
-
-// CheckDevNativeXAPMToTSlottedKeyPathSignatures uses the same key-path
-// verification with an explicit predecessor grammar. The caller must
-// authenticate the expected slot independently of the prevout bytes and
-// authenticate the exact R:0 as in the legacy entry. Zero is a real slot.
+// CheckDevNativeXAPMToTSlottedKeyPathSignatures verifies key-path signatures
+// against independently authenticated prevouts and the explicit local slot.
 func CheckDevNativeXAPMToTSlottedKeyPathSignatures(raw []byte, expected wire.NativeXAPContext,
 	expectedVersion int32, baseID, witnessID chainhash.Hash, registration wire.OutPoint,
 	previous map[wire.OutPoint]*wire.TxOut, maxBytes int, expectedSpendChainSlot byte) error {
-
-	return checkDevNativeXAPMToTKeyPathSignatures(raw, expected, expectedVersion, baseID, witnessID,
-		registration, previous, maxBytes, &expectedSpendChainSlot)
-}
-
-func checkDevNativeXAPMToTKeyPathSignatures(raw []byte, expected wire.NativeXAPContext,
-	expectedVersion int32, baseID, witnessID chainhash.Hash, registration wire.OutPoint,
-	previous map[wire.OutPoint]*wire.TxOut, maxBytes int, expectedSpendChainSlot *byte) error {
 
 	maxBytes = min(maxBytes, wire.MaxBlockPayload)
 	var zero chainhash.Hash
@@ -61,57 +36,41 @@ func checkDevNativeXAPMToTKeyPathSignatures(raw []byte, expected wire.NativeXAPC
 	if err != nil {
 		return err
 	}
-	stacks := full.InputWitnesses()
-	if base.TxID() != baseID || len(stacks) != len(tx.TxIn) {
+	if base.TxID() != baseID {
 		return wire.ErrInvalidNativeXAPFrame
 	}
-	parts, err := prepDevNativeMToT(tx, registration, previous, stacks, maxBytes, expectedSpendChainSlot)
+	registry, err := devNativeMToTPrevouts(tx, registration, previous, maxBytes, expectedSpendChainSlot)
 	if err != nil {
 		return err
 	}
-	return verifyNativeXAPTaprootInputs(parts)
+	return CheckNativeSemiSignatures(full.FullBytes(), expected, expectedVersion,
+		baseID, witnessID, registry, maxBytes, expectedSpendChainSlot)
 }
 
-// Share the exact M prevout projection between the checker of a witnessed
-// Full and the signer of an unsigned Base. Only the latter supplies nil
-// stacks; shape and prevout checks are otherwise identical.
-func prepDevNativeMToT(tx *wire.MsgTx, registration wire.OutPoint, previous map[wire.OutPoint]*wire.TxOut,
-	stacks []wire.TxWitness, maxBytes int, expectedSpendChainSlot *byte) (*nativeXAPTaprootIngredients, error) {
+// Retain the old test profile's exact registration and basket shape as an
+// adapter, not part of the common signature verifier's authorization rule.
+func devNativeMToTPrevouts(tx *wire.MsgTx, registration wire.OutPoint, previous map[wire.OutPoint]*wire.TxOut,
+	maxBytes int, expectedSpendChainSlot byte) (map[wire.OutPoint]NativeXAPPrevout, error) {
 
-	if registration.Hash == (chainhash.Hash{}) || registration.Index != 0 || len(previous) < 1 || len(previous) > 2 ||
-		len(tx.TxIn) != len(previous) || stacks != nil && len(stacks) != len(tx.TxIn) ||
+	if tx == nil || registration.Hash == (chainhash.Hash{}) || registration.Index != 0 ||
+		len(previous) < 1 || len(previous) > 2 || len(tx.TxIn) != len(previous) ||
 		!isDevNativeXAPMToTOutputShape(tx.TxOut) {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
-	var context, data, amounts bytes.Buffer
-	if err := tx.WriteNativeXAPContext(&context); err != nil {
-		return nil, err
+	if _, _, ok := tx.NativeXAPFields(); !ok {
+		return nil, wire.ErrInvalidNativeXAPFrame
 	}
-	if err := tx.WriteNativeXAPTxData(&data, maxBytes-context.Len()); err != nil {
-		return nil, err
-	}
-	outputs := sha256.New()
-	if err := tx.WriteNativeXAPOutputs(outputs, maxBytes-context.Len()-data.Len()); err != nil {
-		return nil, err
-	}
-
-	inputs := make([]nativeXAPTaprootInput, len(tx.TxIn))
-	scripts := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
+	registry := make(map[wire.OutPoint]NativeXAPPrevout, len(previous))
 	foundM := false
 	for i, in := range tx.TxIn {
+		if in == nil {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
 		ref := in.PreviousOutPoint
 		out := previous[ref]
 		if out == nil || !IsPayToTaproot(out.PkScript) || out.Value < 0 ||
 			out.Value > btcutil.MaxSatoshi || len(out.Assets) != 0 {
 			return nil, fmt.Errorf("native M-to-T input %d has no matching P2TR prevout: %w", i, wire.ErrInvalidNativeXAPFrame)
-		}
-		input := nativeXAPTaprootInput{prevout: ref, pkScript: bytes.Clone(out.PkScript), value: out.Value}
-		if stacks != nil {
-			sig, err := nativeXAPKeyPathSignature(stacks[i])
-			if err != nil {
-				return nil, err
-			}
-			input.signature = sig
 		}
 		if ref.Hash == registration.Hash {
 			s := out.SAssets
@@ -119,46 +78,44 @@ func prepDevNativeMToT(tx *wire.MsgTx, registration wire.OutPoint, previous map[
 				len(s.Disclosure) > maxBytes || len(s.Recovery) > maxBytes {
 				return nil, wire.ErrInvalidNativeXAPFrame
 			}
-			typed := s.Clone()
-			// This detached leaf covers the one M2-to-T2 layout only.
-			count, err := wire.ReadVarInt(bytes.NewReader(typed.Disclosure), 0)
+			count, err := wire.ReadVarInt(bytes.NewReader(s.Disclosure), 0)
 			if err != nil || count != 2 {
 				return nil, wire.ErrInvalidNativeXAPFrame
 			}
-			pinned := &wire.TxOut{
-				Value: input.value, PkScript: input.pkScript, SAssets: typed,
-			}
-			// Check only the exact R:0 shape. These bytes are not added
-			// to the signing hash, and a bad explicit slot is never
-			// passed through the legacy encoder.
-			if expectedSpendChainSlot == nil {
-				_, err = wire.EncodeNativeXAPBTCInboundMOutput(pinned, maxBytes)
-			} else {
-				_, err = wire.EncodeDevNativeXAPSemiLocalOutput(pinned, *expectedSpendChainSlot, maxBytes)
-			}
-			if err != nil {
+			if _, err := wire.EncodeDevNativeXAPSemiLocalOutput(out, expectedSpendChainSlot, maxBytes); err != nil {
 				return nil, err
 			}
 			foundM = true
-		} else if out.SAssets != nil || input.value == 0 {
-			return nil, wire.ErrInvalidNativeXAPFrame // only ordinary sats funding
+		} else if out.SAssets != nil || out.Value == 0 {
+			return nil, wire.ErrInvalidNativeXAPFrame
 		}
-		// Both alternatives have no public TxAssets. The signed R:0
-		// already binds the canonical M output; do not repeat its SAssets.
-		writeTaprootInputAmount(&amounts, input.value, 0)
-		inputs[i] = input
-		scripts[ref] = &wire.TxOut{PkScript: input.pkScript}
+		registry[ref] = NativeXAPPrevout{Output: out}
 	}
 	if !foundM {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
-	parts := &nativeXAPTaprootIngredients{
-		version: tx.Version, lockTime: tx.LockTime, prevouts: calcHashPrevOuts(tx),
-		sequences: calcHashSequence(tx), pkScripts: calcHashInputScripts(tx, NewMultiPrevOutFetcher(scripts)),
-		amounts: chainhash.HashH(amounts.Bytes()), inputs: inputs, context: context.Bytes(), txData: data.Bytes(),
+	return registry, nil
+}
+
+// The signer uses exactly the same fixture prevout adapter and ordinary
+// native P2TR signature projection as the witnessed Full verifier.
+func prepDevNativeMToT(tx *wire.MsgTx, registration wire.OutPoint, previous map[wire.OutPoint]*wire.TxOut,
+	stacks []wire.TxWitness, maxBytes int, expectedSpendChainSlot byte) (*nativeXAPTaprootIngredients, error) {
+
+	registry, err := devNativeMToTPrevouts(tx, registration, previous, maxBytes, expectedSpendChainSlot)
+	if err != nil {
+		return nil, err
 	}
-	copy(parts.outputs[:], outputs.Sum(nil))
-	return parts, nil
+	if stacks != nil {
+		if len(stacks) != len(tx.TxIn) {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
+		for i, in := range tx.TxIn {
+			in.Witness = stacks[i]
+		}
+	}
+	ctx, _, _ := tx.NativeXAPFields()
+	return prepareNativeXAPTaprootIngredientsWithSemi(tx, tx.Version, ctx, registry, maxBytes, &expectedSpendChainSlot)
 }
 
 // The Base codec already checks the canonical T basket, including amounts,

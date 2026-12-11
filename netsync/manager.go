@@ -669,7 +669,7 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		// Do not request this transaction again until a new block
 		// has been processed.
 		// A malformed witness for R must not poison the same base TxID.
-		if !sm.chain.DevXAPCombinedEnabled() || !scommon.HasDevXAPCombinedHint(tmsg.tx.MsgTx()) {
+		if !tmsg.tx.MsgTx().IsNativeXAP() && (!sm.chain.DevXAPCombinedEnabled() || !scommon.HasDevXAPCombinedHint(tmsg.tx.MsgTx())) {
 			limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
 		}
 
@@ -1586,7 +1586,8 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		for _, tx := range block.Transactions()[1:] {
 			// The notification registry is read-locked here. XAP metadata
 			// may be rebroadcast after rollback, with fresh source proof.
-			if sm.chain.DevXAPCombinedEnabled() && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
+			if tx.MsgTx().IsNativeXAP() || sm.chain.DevXAPCombinedEnabled() &&
+				(scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) || scommon.IsDevETHBTCCombinedMetadata(tx.MsgTx())) {
 				continue
 			}
 			_, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,

@@ -79,7 +79,7 @@ func (b *BlockChain) ReadDevBTCNativeMToTArchive(n chainhash.Hash, universe [32]
 	if tip == nil || tip.height < devMToTHeight || m.target.Universe != universe || m.instance != instance || m.btcGenesis != genesis {
 		return nil, errDevBTCNativeMUnavailable
 	}
-	tip, err := b.devMToTLiveParentLocked(tip.height, tip.hash)
+	tip, err := b.nativeXAPLiveParentLocked(tip.height, tip.hash)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +89,7 @@ func (b *BlockChain) ReadDevBTCNativeMToTArchive(n chainhash.Hash, universe [32]
 	}
 	var reply *DevBTCNativeMToTArchiveRead
 	err = b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, tip); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, tip); err != nil {
 			return err
 		}
 		r, err := dbReadDevMToTRecord(dbTx)

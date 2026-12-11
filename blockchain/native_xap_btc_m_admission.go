@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg"
@@ -13,6 +14,8 @@ import (
 	"github.com/sat20-labs/satoshinet/database"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 // DevBTCNativeArrivalMode selects one isolated development profile, not a
@@ -34,22 +37,31 @@ const devBTCNativeFManifestScopeDomain = "native-btc-f-creation-bonded-manifest/
 // never a wire SAssets mode; the actual T output uses public TxAssets.
 const devBTCNativeTMode wire.PrivacyMode = 0x80
 
+// Receipt discriminator for a source whose signed BTC body is a v2 basket.
+// Each actual SatoshiNet output keeps its own T/M/F storage format.
+const devBTCBasketMode wire.PrivacyMode = 0x82
+
 // DevBTCNativeMConfig binds one isolated development database to a pure BTC
 // arrival profile. The F and T profiles are explicit in-process choices.
 type DevBTCNativeMConfig struct {
-	Socket         string
-	Instance       string
-	BitcoinGenesis string
+	Socket                  string
+	IndexerEndpoint         string // optional trusted effective indexer for ordinary native spends
+	FullExtras              map[string]*txcore.DevNativeFToFParameters
+	FullCreate, FullCreateM *txcore.FullNativeCreationProof
+	FullConversions         map[txcore.EthereumLocalFullProofKind]*txcore.NativeFConversion
+	FullMoveVerifier        *txcore.DevNativeFToFParameters // pinned offline verifier for the supported native F move
+	SemiVerifiers           *txcore.SemiVerifiers           // offline provisioned; every key is checked against the instance manifest
+	Instance                string
+	BitcoinGenesis          string
 	// EthereumGenesis opts the stock T fixture into ETH D3 only. An
 	// empty pin preserves its existing BTC D3 scope and bytes.
 	EthereumGenesis string
-	// EthereumSourceGenesis is required only by the independent ETH
-	// inbound fixture. It cannot configure the BTC-origin ETH D3 route.
+	// EthereumSourceGenesis pins the ETH source for native inbound T.
 	EthereumSourceGenesis string
-	Universe       [32]byte
-	TxVersion      int32
-	FirstHeight    int32
-	ArrivalMode    DevBTCNativeArrivalMode
+	Universe              [32]byte
+	TxVersion             int32
+	FirstHeight           int32
+	ArrivalMode           DevBTCNativeArrivalMode
 
 	// Set only by verifying the pinned F instance manifest. Nil keeps the
 	// existing development profile; a verified ChainSlot of zero is valid.
@@ -57,14 +69,50 @@ type DevBTCNativeMConfig struct {
 	mStorage  *devBTCNativeMStorage // only the explicit rpctest manifest binding sets this
 }
 
+// DevETHFullMovePin returns the F2 Move pin already authenticated in the
+// configured instance manifest.
+func (cfg *DevBTCNativeMConfig) DevETHFullMovePin() (txcore.Budget, [32]byte, error) {
+	opt, _ := txcore.EthereumLocalFullMove.Option()
+	if cfg == nil || cfg.ArrivalMode != DevETHNativeArrivalT || cfg.fManifest == nil {
+		return txcore.Budget{}, [32]byte{}, errDevBTCNativeFManifest
+	}
+	f := cfg.fManifest
+	if f.moveRelation != opt.Relation || f.moveFingerprint == ([32]byte{}) {
+		return txcore.Budget{}, [32]byte{}, errDevBTCNativeFManifest
+	}
+	return txcore.Budget{Bytes: f.budgetBytes, Work: f.budgetWork}, f.moveFingerprint, nil
+}
+
+// DevETHSemiMovePin returns the M relation already enrolled for the instance.
+func (cfg *DevBTCNativeMConfig) DevETHSemiMovePin() (txcore.Budget, [32]byte, error) {
+	if cfg != nil && cfg.ArrivalMode == DevETHNativeArrivalT && cfg.fManifest != nil {
+		m := cfg.fManifest
+		relation := txcore.EthereumSemiLocalMoveLayout().Relation()
+		for _, pin := range m.semiPins {
+			if pin.Relation == relation && pin.Fingerprint != ([32]byte{}) {
+				return txcore.Budget{Bytes: m.budgetBytes, Work: m.budgetWork}, pin.Fingerprint, nil
+			}
+		}
+	}
+	return txcore.Budget{}, [32]byte{}, errDevBTCNativeFManifest
+}
+
 // The launcher and context keep only this owned, immutable projection and
 // its pin binding, not the manifest bytes or an externally supplied slot.
 type devBTCNativeFVerifiedManifest struct {
+	policyPin            [32]byte
 	instance, btcGenesis string
 	universe             [32]byte
 	snGenesis            chainhash.Hash
 	spendChainSlot       byte
 	startHeight          uint64
+	budgetBytes          int
+	budgetWork           uint64
+	moveRelation         string
+	moveFingerprint      [32]byte
+	namedFullPins        map[string][32]byte
+	semiPins             []txcore.SemiVerifierPin
+	slots                map[byte]uint32
 }
 
 var (
@@ -79,17 +127,23 @@ type devBTCNativeMSource interface {
 }
 
 type devBTCNativeMContext struct {
-	target      wire.NativeXAPContext
-	version     int32
-	firstHeight int32
-	scope       chainhash.Hash
-	mode        wire.PrivacyMode
-	source      devBTCNativeMSource
-	instance    string
-	btcGenesis  string
-	ethGenesis  string
-	ethSourceGenesis string
-	fManifest       *devBTCNativeFVerifiedManifest
+	target                  wire.NativeXAPContext
+	version                 int32
+	firstHeight             int32
+	scope                   chainhash.Hash
+	mode                    wire.PrivacyMode
+	source                  devBTCNativeMSource
+	indexClient             *indexapi.Client
+	fullExtras              map[string]*txcore.DevNativeFToFParameters
+	fullCreate, fullCreateM *txcore.FullNativeCreationProof
+	fullConversions         map[txcore.EthereumLocalFullProofKind]*txcore.NativeFConversion
+	fullMoveVerifier        *txcore.DevNativeFToFParameters
+	semiVerifiers           *txcore.SemiVerifiers
+	instance                string
+	btcGenesis              string
+	ethGenesis              string
+	ethSourceGenesis        string
+	fManifest               *devBTCNativeFVerifiedManifest
 
 	// Nil unless explicitly bound by a verified development profile.
 	mStorage *devBTCNativeMStorage
@@ -122,7 +176,7 @@ func newDevBTCNativeMContext(cfg *DevBTCNativeMConfig, params *chaincfg.Params) 
 	mode := wire.PrivacyModeSemi
 	scopeDomain := "native-btc-m-bonded/v2:"
 	if (cfg.ArrivalMode == DevETHNativeArrivalT) != (cfg.EthereumSourceGenesis != "") {
-		return nil, fmt.Errorf("development ETH inbound requires an explicit source genesis only in the named pair")
+		return nil, fmt.Errorf("native ETH inbound requires an explicit source genesis")
 	}
 	if cfg.EthereumGenesis != "" {
 		e, err := chainhash.NewHashFromStr(cfg.EthereumGenesis)
@@ -133,7 +187,13 @@ func newDevBTCNativeMContext(cfg *DevBTCNativeMConfig, params *chaincfg.Params) 
 	}
 	switch cfg.ArrivalMode {
 	case DevBTCNativeArrivalM:
+		if cfg.mStorage == nil {
+			return nil, fmt.Errorf("development BTC native M arrival requires a verified instance slot")
+		}
 	case DevBTCNativeArrivalF:
+		if cfg.fManifest == nil {
+			return nil, fmt.Errorf("development BTC native F arrival requires a verified instance slot")
+		}
 		if params.POSV2Height != devBTCNativeStockPOSV2Height || cfg.FirstHeight != devBTCNativeStockPOSV2Height ||
 			cfg.TxVersion != wire.TxVersion {
 			return nil, fmt.Errorf("development BTC native F arrival requires the stock RegNet PoS schedule and transaction version")
@@ -153,26 +213,31 @@ func newDevBTCNativeMContext(cfg *DevBTCNativeMConfig, params *chaincfg.Params) 
 	case DevETHNativeArrivalT:
 		genesis, err := chainhash.NewHashFromStr(cfg.EthereumSourceGenesis)
 		if err != nil || *genesis == (chainhash.Hash{}) || genesis.String() != cfg.EthereumSourceGenesis ||
-			params.POSV2Height != devBTCNativeStockPOSV2Height || cfg.FirstHeight != devBTCNativeStockPOSV2Height ||
-			cfg.TxVersion != wire.TxVersion {
-			return nil, fmt.Errorf("development ETH inbound requires a pinned genesis and the stock RegNet schedule and version")
+			cfg.IndexerEndpoint == "" || cfg.TxVersion != wire.TxVersion {
+			return nil, fmt.Errorf("native ETH inbound requires a pinned genesis, native transaction version and XAP Indexer")
 		}
-		mode, scopeDomain = devETHNativeTMode, "native-eth-t-pair/v1:"
+		mode, scopeDomain = devETHNativeTMode, "native-eth-t-indexed/v1:"
 	default:
 		return nil, fmt.Errorf("unsupported development BTC native arrival mode")
 	}
 	if f := cfg.fManifest; f != nil {
-		if mode != wire.PrivacyModeFull || f.instance != cfg.Instance ||
+		if (mode != wire.PrivacyModeFull && mode != devETHNativeTMode) || f.instance != cfg.Instance ||
 			f.btcGenesis != cfg.BitcoinGenesis || f.universe != cfg.Universe || f.snGenesis != *params.GenesisHash {
 			return nil, fmt.Errorf("verified development BTC native F manifest does not match node pins")
 		}
 		// Instance already commits to the manifest, including its slot.
 		// Keep this seal distinct from the legacy F rule.
-		scopeDomain = devBTCNativeFManifestScopeDomain
+		if mode == wire.PrivacyModeFull {
+			scopeDomain = devBTCNativeFManifestScopeDomain
+		}
 	}
-	source, err := openDevBTCNativeMSource(*cfg)
-	if err != nil {
-		return nil, err
+	var source devBTCNativeMSource
+	var err error
+	if mode != devETHNativeTMode {
+		source, err = openDevBTCNativeMSource(*cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Instance and genesis are fixed-width canonical identities validated by
 	// the source constructor. The authenticated F instance includes its
@@ -197,6 +262,82 @@ func newDevBTCNativeMContext(cfg *DevBTCNativeMConfig, params *chaincfg.Params) 
 		instance: cfg.Instance, btcGenesis: cfg.BitcoinGenesis, ethGenesis: cfg.EthereumGenesis,
 		ethSourceGenesis: cfg.EthereumSourceGenesis, fManifest: cfg.fManifest,
 	}
+	if v := cfg.SemiVerifiers; v != nil {
+		if cfg.IndexerEndpoint == "" {
+			return nil, fmt.Errorf("native M verifier set requires an authenticated instance and indexer")
+		}
+		if mode == devETHNativeTMode {
+			f := cfg.fManifest
+			if f == nil || v.Budget() != (txcore.Budget{Bytes: f.budgetBytes, Work: f.budgetWork}) || !slices.Equal(v.Pins(), f.semiPins) {
+				return nil, errDevBTCNativeFManifest
+			}
+		} else if mode != wire.PrivacyModeSemi || cfg.mStorage == nil {
+			return nil, fmt.Errorf("native M verifier set requires an authenticated M instance")
+		}
+	}
+	ctx.semiVerifiers = cfg.SemiVerifiers
+	if v := cfg.FullMoveVerifier; v != nil {
+		f := cfg.fManifest
+		if cfg.IndexerEndpoint == "" || (mode != wire.PrivacyModeFull && mode != devETHNativeTMode) || f == nil || v.Relation() != f.moveRelation ||
+			v.Fingerprint() != f.moveFingerprint || v.Budget() != (txcore.Budget{Bytes: f.budgetBytes, Work: f.budgetWork}) {
+			return nil, fmt.Errorf("native F verifier requires the pinned instance relation and indexer")
+		}
+		ctx.fullMoveVerifier = v
+		if mode == devETHNativeTMode {
+			ctx.fullExtras = make(map[string]*txcore.DevNativeFToFParameters)
+			for _, kind := range []txcore.EthereumLocalFullProofKind{
+				txcore.EthereumLocalFullSplit, txcore.EthereumLocalFullExit, txcore.SatoshiNetFullSplitExit,
+			} {
+				opt, _ := kind.Option()
+				extra := cfg.FullExtras[opt.Relation]
+				if extra == nil || extra.Relation() != opt.Relation || extra.Budget() != v.Budget() || extra.Fingerprint() != f.namedFullPins[opt.Relation] {
+					return nil, errDevBTCNativeFManifest
+				}
+				ctx.fullExtras[opt.Relation] = extra
+			}
+		}
+	}
+	for kind, v := range map[txcore.EthereumLocalFullProofKind]*txcore.FullNativeCreationProof{
+		txcore.SatoshiNetLocalTToF: cfg.FullCreate, txcore.SatoshiNetLocalMToF: cfg.FullCreateM,
+	} {
+		if v == nil {
+			continue
+		}
+		opt, _ := kind.Option()
+		budget, _, err := cfg.DevETHFullMovePin()
+		pin, pinErr := cfg.NativeFExtraPin(opt.Relation)
+		fp, fpErr := v.Fingerprint()
+		if err != nil || pinErr != nil || fpErr != nil || ctx.fullMoveVerifier == nil ||
+			budget != ctx.fullMoveVerifier.Budget() || v.Relation() != opt.Relation || fp != pin {
+			return nil, errDevBTCNativeFManifest
+		}
+	}
+	ctx.fullCreate, ctx.fullCreateM = cfg.FullCreate, cfg.FullCreateM
+	ctx.fullConversions = make(map[txcore.EthereumLocalFullProofKind]*txcore.NativeFConversion, len(cfg.FullConversions))
+	for kind, v := range cfg.FullConversions {
+		switch kind {
+		case txcore.SatoshiNetLocalFToM, txcore.SatoshiNetLocalFToT, txcore.SatoshiNetLocalFTToMT, txcore.LocalFundedF1, txcore.LocalFundedF2:
+		default:
+			return nil, errDevBTCNativeFManifest
+		}
+		if v == nil {
+			return nil, errDevBTCNativeFManifest
+		}
+		opt, _ := kind.Option()
+		budget, _, err := cfg.DevETHFullMovePin()
+		pin, pinErr := cfg.NativeFExtraPin(opt.Relation)
+		fp, fpErr := v.Fingerprint()
+		if err != nil || pinErr != nil || fpErr != nil || budget != v.Budget() || v.Relation() != opt.Relation || fp != pin {
+			return nil, errDevBTCNativeFManifest
+		}
+		ctx.fullConversions[kind] = v
+	}
+	if cfg.IndexerEndpoint != "" {
+		ctx.indexClient, err = indexapi.NewClient(cfg.IndexerEndpoint, cfg.Instance, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cfg.mStorage != nil {
 		ctx.scope, ctx.mStorage = cfg.mStorage.scope, cfg.mStorage
 		if _, err := ctx.nativeMStorageCodec(); err != nil {
@@ -207,17 +348,27 @@ func newDevBTCNativeMContext(cfg *DevBTCNativeMConfig, params *chaincfg.Params) 
 }
 
 type devBTCNativeMCandidate struct {
-	host, id chainhash.Hash
-	slot     uint32
-	mode     wire.PrivacyMode
-	raw      []byte      // exact canonical FE; not kept by the operation
-	output   *wire.TxOut // owned, never exposed to the source
-	ethParent devETHNativeTParent // set from local canonical storage before unlocked source reads
+	host, id   chainhash.Hash
+	slot       uint32
+	mode       wire.PrivacyMode
+	raw        []byte        // exact canonical FE; not kept by the operation
+	outputs    []*wire.TxOut // owned, never exposed to the source
+	btcMixed   bool
+	btcIndexed bool
+	btcMSlots  map[byte]uint32
+	ethParent  devETHNativeTParent // set from local canonical storage before unlocked source reads
+}
+
+func (c devBTCNativeMCandidate) receiptMode(o devBTCNativeMOrigin) wire.PrivacyMode {
+	if o.basket {
+		return devBTCBasketMode
+	}
+	return c.mode
 }
 
 type devBTCNativeMOperation struct {
 	receipt devBTCNativeMReceipt
-	output  *wire.TxOut // cloned and immutable after the whole block is prepared
+	outputs []*wire.TxOut // cloned and immutable after the whole block is prepared
 }
 
 func (p *devXAPCombinedBlock) nativeMAt(slot int) *devBTCNativeMOperation {
@@ -247,46 +398,125 @@ func hasNativeXAPBlockTxs(block *wire.MsgBlock) bool {
 
 func (m *devBTCNativeMContext) candidate(tx *wire.MsgTx, slot int) (devBTCNativeMCandidate, error) {
 	var zero devBTCNativeMCandidate
-	if slot == 0 || tx == nil || len(tx.TxOut) != 1 || tx.TxOut[0] == nil {
+	if slot == 0 || tx == nil || len(tx.TxOut) == 0 || tx.TxOut[0] == nil ||
+		len(tx.TxOut) != 1 && !m.indexedETHInbound() {
 		return zero, errDevBTCNativeMUnavailable
 	}
 	var frame *wire.NativeXAPFrame
-	var output *wire.TxOut
+	var outputs []*wire.TxOut
+	var btcMixed bool
 	out := tx.TxOut[0]
-	if !isDevNativeTArrival(m.mode) && (out.SAssets == nil || out.SAssets.Mode != m.mode) {
+	mode := m.mode
+	host, found := sindexer.DevBTCXAPAscendHint(tx)
+	if found && m.indexedBTCInbound() {
+		return m.indexedBTCCandidate(tx, slot, host)
+	}
+	if mode == devETHNativeTMode && (!m.indexedBTCInbound() || !found) {
+		host, found = sindexer.DevETHXAPAscendHint(tx)
+	} else if mode == devETHNativeTMode && out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeSemi &&
+		m.semiVerifiers != nil && wire.BTCETHD3Start(tx.TxOut) < len(tx.TxOut) {
+		mode = wire.PrivacyModeSemi
+	} else if mode == devETHNativeTMode && out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeFull &&
+		m.fullMoveVerifier != nil && len(tx.TxOut) == 4 && wire.BTCETHFullD3Start(tx.TxOut) < len(tx.TxOut) {
+		mode = wire.PrivacyModeFull
+	} else if mode == devETHNativeTMode {
+		mode = devBTCNativeTMode
+	}
+	if !found || host == (chainhash.Hash{}) || !isDevNativeTArrival(mode) && (out.SAssets == nil || out.SAssets.Mode != mode) {
 		return zero, errDevBTCNativeMUnavailable
 	}
-	switch m.mode {
+	switch mode {
 	case devBTCNativeTMode, devETHNativeTMode:
-		encode := wire.EncodeNativeXAPBTCInboundTBase
-		if m.mode == devETHNativeTMode {
-			encode = wire.EncodeNativeXAPETHInboundTBase
-			if len(out.Assets) != 2 || (out.Assets[0].Name.Ticker == "gas") == (out.Assets[1].Name.Ticker == "gas") {
+		if mode == devETHNativeTMode && out.SAssets != nil {
+			var f *wire.NativeXAPFrame
+			var err error
+			switch out.SAssets.Mode {
+			case wire.PrivacyModeSemi:
+				if m.fManifest == nil {
+					return zero, errDevBTCNativeMUnavailable
+				}
+				f, err = wire.EncodeNativeInboundMBase(tx, m.target, m.version, m.fManifest.spendChainSlot, MaxBlockBaseSize)
+			case wire.PrivacyModeFull:
+				if m.fManifest == nil || m.fullMoveVerifier == nil {
+					return zero, errDevBTCNativeMUnavailable
+				}
+				var raw bytes.Buffer
+				if err := tx.Serialize(&raw); err != nil {
+					return zero, errDevBTCNativeMUnavailable
+				}
+				_, f, err = wire.ParseNativeXAPFullInboundBase(raw.Bytes(), m.target, m.version,
+					m.fManifest.spendChainSlot, MaxBlockBaseSize)
+			default:
 				return zero, errDevBTCNativeMUnavailable
 			}
+			if err != nil {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			_, btcMixed = nativeAnchorOutputs(tx, mode)
+			frame, outputs = f, []*wire.TxOut{cloneNativeXAPPrevious(out)}
+			break
+		}
+		encode := wire.EncodeNativeXAPBTCInboundTBase
+		if mode == devETHNativeTMode {
+			encode = wire.EncodeNativeXAPETHInboundTBase
 		}
 		f, err := encode(tx, m.target, m.version, MaxBlockBaseSize)
 		if err != nil {
 			return zero, errDevBTCNativeMUnavailable
 		}
 		frame = f
-		output = &wire.TxOut{Value: out.Value, Assets: out.Assets.Clone(), PkScript: bytes.Clone(out.PkScript)}
+		local, mixed := nativeAnchorOutputs(tx, mode)
+		btcMixed = mixed
+		outputs = make([]*wire.TxOut, len(local))
+		for i, out := range local {
+			outputs[i] = cloneNativeXAPPrevious(out)
+		}
 	case wire.PrivacyModeSemi:
+		if m.indexedBTCInbound() && m.mode == devETHNativeTMode {
+			if m.fManifest == nil {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			f, err := wire.EncodeNativeInboundMBase(tx, m.target, m.version, m.fManifest.spendChainSlot, MaxBlockBaseSize)
+			if err != nil {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			frame = f
+			local, _ := nativeAnchorOutputs(tx, mode)
+			outputs = make([]*wire.TxOut, len(local))
+			for i, out := range local {
+				outputs[i] = cloneNativeXAPPrevious(out)
+			}
+			break
+		}
 		profile, err := m.nativeMStorageCodec()
 		if err != nil {
 			return zero, err
 		}
-		encode := wire.EncodeNativeXAPBTCInboundMBase
-		if profile != nil {
-			encode = profile.frames.encode
+		if profile == nil {
+			return zero, errDevBTCNativeMUnavailable
 		}
-		f, err := encode(tx, m.target, m.version, MaxBlockBaseSize)
+		f, err := profile.frames.encode(tx, m.target, m.version, MaxBlockBaseSize)
 		if err != nil {
 			return zero, errDevBTCNativeMUnavailable
 		}
 		frame = f
-		output = &wire.TxOut{PkScript: bytes.Clone(out.PkScript), SAssets: out.SAssets.Clone()}
+		outputs = []*wire.TxOut{{PkScript: bytes.Clone(out.PkScript), SAssets: out.SAssets.Clone()}}
 	case wire.PrivacyModeFull:
+		if m.indexedBTCInbound() && m.mode == devETHNativeTMode {
+			if m.fManifest == nil {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			f, err := wire.NewNativeBTCMixedFBase(m.target, m.version, tx.TxIn[0].SignatureScript,
+				m.fManifest.spendChainSlot, tx.TxOut, MaxBlockBaseSize)
+			if err != nil || f.TxID() != tx.TxHash() || f.WitnessID() != tx.WitnessHash() {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			frame = f
+			for _, out := range tx.TxOut[:wire.BTCETHFullD3Start(tx.TxOut)] {
+				outputs = append(outputs, cloneNativeXAPPrevious(out))
+			}
+			break
+		}
 		if !tx.IsNativeXAP() || len(out.SAssets.Recovery) > MaxBlockBaseSize {
 			return zero, errDevBTCNativeMUnavailable
 		}
@@ -298,15 +528,8 @@ func (m *devBTCNativeMContext) candidate(tx *wire.MsgTx, slot int) (devBTCNative
 		if err != nil {
 			return zero, errDevBTCNativeMUnavailable
 		}
-		frame, output = f, anchor.Output
+		frame, outputs = f, []*wire.TxOut{anchor.Output}
 	default:
-		return zero, errDevBTCNativeMUnavailable
-	}
-	host, ok := sindexer.DevBTCXAPAscendHint(tx)
-	if m.mode == devETHNativeTMode {
-		host, ok = sindexer.DevETHXAPAscendHint(tx)
-	}
-	if !ok || host == (chainhash.Hash{}) {
 		return zero, errDevBTCNativeMUnavailable
 	}
 	r := frame.TxID()
@@ -314,32 +537,86 @@ func (m *devBTCNativeMContext) candidate(tx *wire.MsgTx, slot int) (devBTCNative
 		return zero, errDevBTCNativeMUnavailable
 	}
 	return devBTCNativeMCandidate{
-		host: host, id: r, slot: uint32(slot), mode: m.mode, raw: frame.FullBytes(), output: output,
+		host: host, id: r, slot: uint32(slot), mode: mode, raw: frame.FullBytes(), outputs: outputs, btcMixed: btcMixed,
 	}, nil
+}
+
+func (m *devBTCNativeMContext) indexedBTCCandidate(tx *wire.MsgTx, slot int, host chainhash.Hash) (devBTCNativeMCandidate, error) {
+	var zero devBTCNativeMCandidate
+	start := wire.BTCAnchorReceiptCount(tx.TxOut)
+	var spendSlot byte
+	for _, out := range tx.TxOut[:start] {
+		if out != nil && out.SAssets != nil {
+			if m.fManifest == nil {
+				return zero, errDevBTCNativeMUnavailable
+			}
+			spendSlot = m.fManifest.spendChainSlot
+			break
+		}
+	}
+	frame, err := wire.NewNativeBTCBasketAnchor(m.target, m.version, tx.TxIn[0].SignatureScript, spendSlot, tx.TxOut, MaxBlockBaseSize)
+	if err != nil || frame.TxID() != tx.TxHash() || frame.TxID() != tx.WitnessHash() || host == (chainhash.Hash{}) {
+		return zero, errDevBTCNativeMUnavailable
+	}
+	// The legacy hint is used only after the accepted origin establishes v1.
+	mode := devBTCNativeTMode
+	if start > 0 && tx.TxOut[0].SAssets != nil {
+		mode = tx.TxOut[0].SAssets.Mode
+	}
+	outs := make([]*wire.TxOut, start)
+	for i, out := range tx.TxOut[:start] {
+		outs[i] = cloneNativeXAPPrevious(out)
+	}
+	return devBTCNativeMCandidate{host: host, id: frame.TxID(), slot: uint32(slot), mode: mode,
+		raw: frame.BaseBytes(), outputs: outs, btcIndexed: true}, nil
+}
+
+// An authenticated ETH Anchor may end with a BTC marker. Its actual local
+// outputs retain their physical indices and the marker has no UTXO effect.
+func nativeAnchorOutputs(tx *wire.MsgTx, mode wire.PrivacyMode) ([]*wire.TxOut, bool) {
+	outputs := tx.TxOut
+	mixed := mode == devETHNativeTMode && len(outputs) > 1 && wire.IsEmptyBTCXAPD3(outputs[len(outputs)-1])
+	if mode == devBTCBasketMode {
+		outputs = outputs[:wire.BTCAnchorReceiptCount(outputs)]
+	} else if mode == devBTCNativeTMode || mode == wire.PrivacyModeSemi {
+		outputs = outputs[:wire.BTCETHD3Start(outputs)]
+	} else if mode == wire.PrivacyModeFull {
+		outputs = outputs[:wire.BTCETHFullD3Start(outputs)]
+	} else if mixed {
+		outputs = outputs[:len(outputs)-1]
+	}
+	return outputs, mixed
 }
 
 func (m *devBTCNativeMContext) candidates(block *btcutil.Block) ([]devBTCNativeMCandidate, error) {
 	raw := block.MsgBlock()
 	txs := block.Transactions()
 	var result []devBTCNativeMCandidate
-	hosts := make(map[chainhash.Hash]struct{})
+	hosts := make(map[[2 + chainhash.HashSize]byte]struct{})
 	for i, msg := range raw.Transactions {
 		if !msg.IsNativeXAP() {
+			if m.indexedETHInbound() && sindexer.IsDevETHBTCCombinedMetadata(msg) {
+				continue // independently checked stock receipt
+			}
 			if sindexer.HasDevXAPCombinedHint(msg) {
 				// No legacy ASCEND fallback or mixed development rule.
 				return nil, errDevBTCNativeMUnavailable
 			}
 			continue
 		}
+		if m.indexedETHInbound() && !IsAnchorTx(msg) {
+			continue // ordinary native spends use their own prepared entries
+		}
 		slot, err := m.candidate(msg, i)
 		if err != nil || i >= len(txs) || txs[i].MsgTx() != msg ||
 			*txs[i].Hash() != slot.id || *txs[i].WitnessHash() != slot.id {
 			return nil, errDevBTCNativeMUnavailable
 		}
-		if _, duplicate := hosts[slot.host]; duplicate {
+		key := devNativeArrivalReceiptKey(slot.host, slot.mode)
+		if _, duplicate := hosts[key]; duplicate {
 			return nil, errDevBTCNativeMUnavailable
 		}
-		hosts[slot.host] = struct{}{}
+		hosts[key] = struct{}{}
 		result = append(result, slot)
 	}
 	if len(result) == 0 || len(txs) != len(raw.Transactions) {
@@ -354,6 +631,7 @@ func (m *devBTCNativeMContext) candidates(block *btcutil.Block) ([]devBTCNativeM
 func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlags, allowUnsigned bool) (*devXAPCombinedBlock, error) {
 	m := b.devBTCNativeM
 	newNative := hasNativeXAPBlockTxs(block.MsgBlock())
+	ethBTC := ethBTCMember(block.MsgBlock())
 	if m == nil {
 		if newNative {
 			return nil, errDevBTCNativeMDisabled
@@ -393,7 +671,7 @@ func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlag
 			b.chainLock.RUnlock()
 			return nil, err
 		}
-	} else if stored == nil && (newNative || pairedCombined) && block.MsgBlock().Header.PrevBlock == tip.hash && tip.height+1 >= m.firstHeight {
+	} else if stored == nil && (newNative || pairedCombined || ethBTC) && block.MsgBlock().Header.PrevBlock == tip.hash && tip.height+1 >= m.firstHeight {
 		// A crash between raw storage and the separate header-index flush
 		// leaves no node to recover. The same hash must still be retried
 		// using its exact previously stored approval witness.
@@ -422,6 +700,21 @@ func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlag
 
 	raw := actual.MsgBlock()
 	height := tip.height + 1
+	// Ordinary transparent spends use the same block admission and commit
+	// entry as other transactions. Do not treat them as synthetic Anchors.
+	if m.indexedNativeSpendEnabled() && (m.hasIndexedNativeSpendBlock(raw) || m.indexedETHInbound() && (hasNativeXAPBlockTxs(raw) || ethBTCMember(raw))) {
+		if actual != block {
+			if err := b.checkDevBTCNativeMStoredProposal(actual, block, allowUnsigned); err != nil {
+				return nil, err
+			}
+		}
+		plan, err := b.prepareIndexedNativeTransparentBlock(actual, tip, flags)
+		if err != nil {
+			return nil, err
+		}
+		plan.nativeMRaw = rawOnly
+		return plan, nil
+	}
 	if err := b.checkDevETHNativeTPhase(raw, height); err != nil {
 		return nil, err
 	}
@@ -446,19 +739,12 @@ func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlag
 		plan.nativeMRaw = rawOnly
 		return plan, nil
 	}
-	// Only the concrete, same-manifest F adapter may prepare a bound
-	// proposal. Pending raw retries need this fresh observation as well.
-	source := m.source
-	pairedF, err := m.requireDevBTCNativeFPairedSource(source)
-	if err != nil {
-		return nil, err
-	}
 	slottedM, err := m.nativeMStorageCodec()
 	if err != nil {
 		return nil, err
 	}
 	hash := raw.BlockHash()
-	if height < m.firstHeight || (slottedM != nil && height != m.firstHeight+1) ||
+	if !m.btcAnchorHeight(height) ||
 		!b.chainParams.POSV2Active(height) ||
 		raw.Header.PrevBlock != tip.hash || *actual.Hash() != hash {
 		return nil, errDevBTCNativeMUnavailable
@@ -478,28 +764,9 @@ func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlag
 		}
 		return nil, err
 	}
-	if m.mode == devETHNativeTMode {
-		if len(slots) != 1 {
-			return nil, errDevBTCNativeMUnavailable
-		}
-		b.chainLock.RLock()
-		parent, err := b.devETHNativeTCurrentParentLocked(tip)
-		b.chainLock.RUnlock()
-		if err != nil {
-			return nil, err
-		}
-		slots[0].ethParent = parent
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), devXAPCombinedPreparationTimeout)
 	defer cancel()
-	var origins []devBTCNativeMOrigin
-	if slottedM != nil {
-		origins, err = prepareDevBTCNativeMWithProfile(ctx, source, slots, slottedM)
-	} else if pairedF != nil {
-		origins, err = pairedF.prepare(ctx, slots)
-	} else {
-		origins, err = source.prepare(ctx, slots)
-	}
+	origins, pairedF, err := m.prepareBTCAnchors(ctx, slots)
 	if err != nil || ctx.Err() != nil || len(origins) != len(slots) {
 		return nil, errDevBTCNativeMUnavailable
 	}
@@ -514,11 +781,39 @@ func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlag
 		if !r.matches(slot, result) {
 			return nil, errDevBTCNativeMUnavailable
 		}
-		result.nativeM[slot.slot] = &devBTCNativeMOperation{receipt: r, output: slot.output}
+		result.nativeM[slot.slot] = &devBTCNativeMOperation{receipt: r, outputs: slot.outputs}
 	}
 	// Set only after every operation has matched the prepared evidence.
 	result.nativeFPairedSource = pairedF
 	return result, nil
+}
+
+func (m *devBTCNativeMContext) btcAnchorHeight(height int32) bool {
+	return height >= m.firstHeight && (!m.hasDevBTCNativeMStorage() || height == m.firstHeight+1)
+}
+
+// Both the pool and a candidate block authenticate the actual signed BTC
+// original with the configured profile. An admission never supplies block evidence.
+func (m *devBTCNativeMContext) prepareBTCAnchors(ctx context.Context,
+	slots []devBTCNativeMCandidate) ([]devBTCNativeMOrigin, *devBTCNativeFPairedSource, error) {
+	source := m.source
+	pairedF, err := m.requireDevBTCNativeFPairedSource(source)
+	if err != nil || source == nil {
+		if err == nil {
+			err = errDevBTCNativeMUnavailable
+		}
+		return nil, nil, err
+	}
+	storage, err := m.nativeMStorageCodec()
+	if err != nil {
+		return nil, nil, err
+	}
+	if storage != nil {
+		origins, err := prepareDevBTCNativeMWithProfile(ctx, source, slots, storage)
+		return origins, nil, err
+	}
+	origins, err := source.prepare(ctx, slots)
+	return origins, pairedF, err
 }
 
 func dbFetchOwnedDevBTCNativeMBlock(dbTx database.Tx, hash *chainhash.Hash) (*btcutil.Block, error) {
@@ -578,6 +873,9 @@ func dbStoreDevBTCNativeMBlock(dbTx database.Tx, block *btcutil.Block) error {
 // parent and still-current operation. Cold replay uses a separate reader and
 // can never use this as admission authority.
 func (b *BlockChain) checkDevXAPPlanBinding(node *blockNode, block *btcutil.Block, p *devXAPCombinedBlock) error {
+	if p.hasNativeSpends() || p.hasNativeM() && b.devBTCNativeM.indexedETHInbound() || p.hasETHBTC() {
+		return b.checkIndexedNativeSpendBinding(node, block, p)
+	}
 	if b.DevETHNativeTRegistrationEnabled() {
 		if err := b.checkDevETHNativeTPlanPhaseLocked(node, block, p); err != nil {
 			return err
@@ -629,20 +927,30 @@ func (b *BlockChain) checkDevXAPPlanBinding(node *blockNode, block *btcutil.Bloc
 	if err != nil || len(slots) != len(p.nativeM) {
 		return errDevBTCNativeMUnavailable
 	}
-	if m.mode == devETHNativeTMode {
-		if len(slots) != 1 {
-			return errDevBTCNativeMUnavailable
-		}
-		parent, err := b.devETHNativeTCurrentParentLocked(node.parent)
-		op := p.nativeMAt(int(slots[0].slot))
-		if err != nil || op == nil || op.receipt.origin.eth == nil || op.receipt.origin.eth.upstream != parent {
-			return errDevBTCNativeMUnavailable
-		}
-	}
 	for _, slot := range slots {
 		if op := p.nativeM[slot.slot]; op == nil || !op.receipt.matches(slot, p) {
 			return errDevBTCNativeMUnavailable
 		}
 	}
 	return nil
+}
+
+func (cfg *DevBTCNativeMConfig) NativeFExtraPin(name string) ([32]byte, error) {
+	if cfg != nil && cfg.ArrivalMode == DevETHNativeArrivalT && cfg.fManifest != nil {
+		if fp, ok := cfg.fManifest.namedFullPins[name]; ok && fp != ([32]byte{}) {
+			return fp, nil
+		}
+	}
+	return [32]byte{}, errDevBTCNativeFManifest
+}
+func (m *devBTCNativeMContext) nativeFVerifier(tx *wire.MsgTx) *txcore.DevNativeFToFParameters {
+	if m == nil || tx == nil || !tx.IsNativeXAPFullMove() {
+		return nil
+	}
+	kind := txcore.NativeFMoveKind(len(tx.TxOut), sindexer.HasXAPDescendD3Hint(tx))
+	if kind == txcore.EthereumLocalFullMove {
+		return m.fullMoveVerifier
+	}
+	opt, _ := kind.Option()
+	return m.fullExtras[opt.Relation]
 }

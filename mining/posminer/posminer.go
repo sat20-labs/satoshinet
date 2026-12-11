@@ -145,7 +145,8 @@ func (m *POSMiner) submitBlock(block *btcutil.Block) bool {
 
 	// The development validator may prepare BTC evidence. It rechecks
 	// the exact parent itself; do not wait for it under submitBlockLock.
-	if m.g.BlockChain().DevXAPCombinedEnabled() {
+	chain := m.g.BlockChain()
+	if chain.DevXAPCombinedEnabled() || chain.IndexedNativeSpendEnabled() || chain.PrivateBTCAnchorEnabled() {
 		m.submitBlockLock.Unlock()
 		locked = false
 	}
@@ -504,7 +505,7 @@ func (m *POSMiner) OnTimeGenerateBlock() (*wire.MsgBlock, error) {
 		return nil, fmt.Errorf("not build from tip block")
 	}
 	if err := m.g.BlockChain().CheckConnectBlockTemplate(block); err != nil {
-		if blockchain.IsDevXAPCombinedValidationError(err) && *prevHash == m.GetBlockHash() {
+		if blockchain.ShouldDiscardDevXAPCombined(err) && *prevHash == m.GetBlockHash() {
 			m.g.DiscardDevXAPTemplateRegistrations(msgblock)
 		}
 		return nil, fmt.Errorf("CheckConnectBlockTemplate failed: %w", err)
@@ -613,7 +614,8 @@ func (m *POSMiner) GenerateNewBlock() (*wire.MsgBlock, error) {
 	// in the memory pool as a source of transactions to potentially
 	// include in the block.
 	utils.Log.Tracef("NewBlockTemplate...")
-	unlocked := m.g.BlockChain().DevXAPCombinedEnabled()
+	chain := m.g.BlockChain()
+	unlocked := chain.DevXAPCombinedEnabled() || chain.IndexedNativeSpendEnabled() || chain.PrivateBTCAnchorEnabled()
 	if unlocked {
 		m.submitBlockLock.Unlock()
 	}

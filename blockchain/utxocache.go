@@ -524,18 +524,21 @@ func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOu
 	bindOutputs bool, xap *devXAPCombinedBlock) error {
 	// Fast-add, known-valid attach and cold replay can reach this common
 	// path without the normal input verifier. Check the whole block before
-	// spending even its first ordinary input, including any planned R:0.
+	// spending its first ordinary input or adding a planned R:vout.
 	if err := s.checkLegacyNativeMBlock(block, xap); err != nil {
 		return err
 	}
 
 	for i, tx := range block.Transactions() {
 		if op := xap.nativeMAt(i); op != nil {
-			// Only the exact typed arrival operation creates this output.
+			// Only the exact typed arrival operation creates these outputs.
 			// No local input, spend-journal item or AnchorTxInfo.
-			nativeT := isDevNativeTArrival(op.receipt.mode)
-			if err := s.addTxOutWithNativeT(op.receipt.outpoint(), op.output, false, block.Height(), nativeT); err != nil {
-				return err
+			for i, out := range op.outputs {
+				nativeT := isDevNativeTArrival(nativeArrivalUTXOMode(op.receipt.mode, out))
+				id := wire.OutPoint{Hash: op.receipt.id, Index: uint32(i)}
+				if err := s.addTxOutWithNativeT(id, out, false, block.Height(), nativeT); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -552,14 +555,19 @@ func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOu
 }
 
 func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCombinedBlock) error {
+	if err := checkNativeXAPRegistrationMembers(block, xap); err != nil {
+		return err
+	}
 	var needed []wire.OutPoint
 	var arrivals map[wire.OutPoint]struct{}
 	if xap.hasNativeM() {
 		arrivals = make(map[wire.OutPoint]struct{}, len(xap.nativeM))
 		for _, op := range xap.nativeM {
-			id := op.receipt.outpoint()
-			arrivals[id] = struct{}{}
-			needed = append(needed, id)
+			for i := range op.outputs {
+				id := wire.OutPoint{Hash: op.receipt.id, Index: uint32(i)}
+				arrivals[id] = struct{}{}
+				needed = append(needed, id)
+			}
 		}
 	}
 	seen := make(map[wire.OutPoint]struct{})
@@ -567,12 +575,18 @@ func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCom
 	for i, tx := range block.Transactions() {
 		msg := tx.MsgTx()
 		if op := xap.nativeMAt(i); op != nil {
-			if !msg.IsNativeXAP() || !IsAnchorTx(msg) || len(msg.TxOut) != 1 || msg.TxOut[0] == nil ||
-				op.output == nil || op.receipt.id != *tx.Hash() || op.receipt.height != block.Height() {
+			if !msg.IsNativeXAP() || !IsAnchorTx(msg) || len(op.outputs) == 0 && op.receipt.mode != devBTCBasketMode ||
+				op.receipt.id != *tx.Hash() || op.receipt.height != block.Height() {
 				return AssertError("native M cache plan does not match its physical slot")
 			}
+			if op.receipt.mode == devBTCBasketMode {
+				// The common member check above matched every R:vout.
+				slots++
+				continue
+			}
 			out := msg.TxOut[0]
-			if isDevNativeTArrival(op.receipt.mode) {
+			mode := nativeArrivalUTXOMode(op.receipt.mode, out)
+			if isDevNativeTArrival(mode) {
 				ctx, _, _ := msg.NativeXAPFields()
 				encode := wire.EncodeNativeXAPBTCInboundTBase
 				if op.receipt.mode == devETHNativeTMode {
@@ -580,15 +594,23 @@ func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCom
 				}
 				frame, err := encode(msg, ctx, msg.Version, MaxBlockBaseSize)
 				if err != nil || frame.TxID() != op.receipt.id || frame.WitnessID() != op.receipt.id ||
-					*tx.WitnessHash() != op.receipt.id || op.output.SAssets != nil || op.output.Value != out.Value ||
-					!bytes.Equal(op.output.PkScript, out.PkScript) || !equalNativeXAPParentAssets(op.output.Assets, out.Assets) {
+					*tx.WitnessHash() != op.receipt.id {
 					return AssertError("native T cache output does not match its exact Anchor")
 				}
-			} else if out.SAssets == nil || out.SAssets.Mode != op.receipt.mode ||
-				op.output.SAssets == nil || op.output.SAssets.Mode != op.receipt.mode {
-				return AssertError("native M cache plan does not match its physical slot")
+			} else {
+				for _, receipt := range op.outputs {
+					if receipt.SAssets == nil || receipt.SAssets.Mode != mode {
+						return AssertError("private native cache plan does not match its physical slot")
+					}
+				}
 			}
 			slots++
+			continue
+		}
+		if checked := xap.nativeSpendAt(i); checked != nil {
+			if err := checkIndexedNativeMember(tx, checked); err != nil {
+				return err
+			}
 			continue
 		}
 		if msg.IsNativeXAP() {
@@ -614,7 +636,7 @@ func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCom
 			needed = append(needed, in.PreviousOutPoint)
 		}
 	}
-	if slots != len(arrivals) {
+	if xap.hasNativeM() && slots != len(xap.nativeM) {
 		return AssertError("native M cache plan contains a duplicate or missing arrival")
 	}
 	entries, err := s.fetchEntries(needed)
@@ -622,7 +644,7 @@ func (s *utxoCache) checkLegacyNativeMBlock(block *btcutil.Block, xap *devXAPCom
 		return err
 	}
 	for i, entry := range entries {
-		if i < slots && entry != nil {
+		if i < len(arrivals) && entry != nil {
 			return devBTCNativeMCorruption("registration output already exists in UTXO cache")
 		}
 		if err := rejectLegacyNativeMInput(entry); err != nil {
@@ -810,7 +832,7 @@ func (b *BlockChain) initConsistentState(tip *blockNode, interrupt <-chan struct
 				if err != nil {
 					return err
 				}
-				if hasDevTD3Block(block.MsgBlock()) {
+				if m.hasDevTD3Block(block) {
 					if *statusHash != tip.hash {
 						return devBTCNativeMCorruption("native T D3 database is at a non-atomic UTXO cut")
 					}
@@ -840,6 +862,18 @@ func (b *BlockChain) initConsistentState(tip *blockNode, interrupt <-chan struct
 				return err
 			}
 			if hasDevMToTBlock(block.MsgBlock()) {
+				if m.hasIndexedNativeSpendBlock(block.MsgBlock()) {
+					marker, err := dbReadDevMToTRecord(dbTx)
+					if err != nil {
+						return err
+					}
+					if marker == nil {
+						if *statusHash != tip.hash {
+							return devBTCNativeMCorruption("native semi spend lacks its atomic UTXO cut")
+						}
+						return b.checkCommittedIndexedNativeBlock(dbTx, node, block, nil, false)
+					}
+				}
 				if *statusHash != tip.hash {
 					return devBTCNativeMCorruption("native M to T database is at a non-atomic UTXO cut")
 				}
@@ -866,6 +900,9 @@ func (b *BlockChain) initConsistentState(tip *blockNode, interrupt <-chan struct
 					return err
 				}
 				_, err = b.dbCommittedDevBTCNativeM(dbTx, tip, block, true)
+				if err == nil {
+					_, err = b.dbCommittedETHBTC(dbTx, tip, block, nil)
+				}
 				return err
 			}); err != nil {
 				return err
@@ -929,12 +966,18 @@ func (b *BlockChain) initConsistentState(tip *blockNode, interrupt <-chan struct
 				return err
 			}
 			committed, err = b.dbCommittedDevBTCNativeM(dbTx, node, block, false)
+			if err == nil {
+				committed, err = b.dbCommittedETHBTC(dbTx, node, block, committed)
+			}
 			return err
 		})
 		if err != nil {
 			return err
 		}
 
+		if b.devBTCNativeM.hasIndexedNativeSpendBlock(block.MsgBlock()) && !b.isDevETHNativeTLocalBlock(block) {
+			return AssertError("native transparent block lacks its atomic UTXO consistency cut")
+		}
 		err = b.utxoCache.connectTransactions(block, nil, nil, b.chainParams.POSV2Active(block.Height()), committed)
 		if err != nil {
 			return err

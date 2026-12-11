@@ -1,9 +1,9 @@
 package common
 
 import (
-	"bytes"
-
+	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // BTCDescendD3Target describes the BTC output referenced by a transparent or
@@ -11,46 +11,27 @@ import (
 type BTCDescendD3Target struct {
 	Destination uint16
 	OutPoint    wire.OutPoint
-	PayScript   []byte
 }
 
-// EncodeBTCDescendD3TM writes the D3 payload only for the explicitly selected
-// BTC T/M form. The XAP body is the standard 36-byte OutPoint followed by the
-// complete PayScript. This does not qualify the target output or its lock.
+// EncodeBTCDescendD3TM adapts SatoshiNet's native hash type to the shared
+// existing D3 routing codec. This does not authenticate the BTC target.
 func EncodeBTCDescendD3TM(target BTCDescendD3Target) ([]byte, error) {
-	if target.Destination>>8 != 0 || len(target.PayScript) == 0 || len(target.PayScript) > MAX_PAYLOAD_LEN {
+	raw, err := xwire.EncodeBTCXAPDescendD3TM(uint32(target.Destination),
+		xwire.OutPoint{Hash: xwire.TxID(target.OutPoint.Hash), Index: target.OutPoint.Index})
+	if err != nil {
 		return nil, ErrInvalidDescendD3
 	}
-	var body bytes.Buffer
-	if err := wire.WriteOutPoint(&body, 0, 0, &target.OutPoint); err != nil {
-		return nil, err
-	}
-	body.Write(target.PayScript)
-	return EncodeDescendD3(DescendD3Payload{
-		Destination: target.Destination,
-		Kind:        DescendD3XAP,
-		PayScript:   body.Bytes(),
-	})
+	return raw, nil
 }
 
-// ParseBTCDescendD3TM reads only the explicitly selected BTC T/M form. It
-// cannot distinguish a historical XAP PayScript-only body from this form;
-// the caller must establish the format and authenticated tier before decoding.
-// An error never authorizes falling back to another format.
+// ParseBTCDescendD3TM accepts only the explicitly selected BTC T/M form.
 func ParseBTCDescendD3TM(raw []byte) (BTCDescendD3Target, error) {
-	var zero BTCDescendD3Target
-	frame, err := ParseDescendD3(raw)
-	if err != nil || frame.Kind != DescendD3XAP || frame.Destination>>8 != 0 {
-		return zero, ErrInvalidDescendD3
-	}
-	body := bytes.NewReader(frame.PayScript)
-	var target wire.OutPoint
-	if err := wire.ReadOutPoint(body, 0, 0, &target); err != nil || body.Len() == 0 {
-		return zero, ErrInvalidDescendD3
+	destination, target, err := xwire.ParseBTCXAPDescendD3TM(raw)
+	if err != nil {
+		return BTCDescendD3Target{}, ErrInvalidDescendD3
 	}
 	return BTCDescendD3Target{
-		Destination: frame.Destination,
-		OutPoint:    target,
-		PayScript:   frame.PayScript[len(frame.PayScript)-body.Len():],
+		Destination: uint16(destination),
+		OutPoint: wire.OutPoint{Hash: chainhash.Hash(target.Hash), Index: target.Index},
 	}, nil
 }

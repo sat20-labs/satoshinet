@@ -3,16 +3,18 @@ package blockchain
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-// Only the developer manifest binder can construct a codec for explicit
-// slots. A nil facet selects the original M format, not a fallback.
+// Only the verified manifest binder can construct a private-output codec.
+// A nil facet supplies no private-output storage authority.
 type devBTCNativeMStorage struct {
 	scope                chainhash.Hash
 	instance, btcGenesis string
@@ -58,6 +60,7 @@ func (cfg *DevBTCNativeMConfig) PreflightDevBTCNativeMIndexer(db database.DB, pa
 // Candidate and source reconstruction share the same wire grammar as each
 // other. The development binder also ties these to the stored-output codec.
 type devBTCSemiFrameCodec struct {
+	slot byte
 	parse   func([]byte, wire.NativeXAPContext, int32, int) (*wire.MsgTx, *wire.NativeXAPFrame, error)
 	rebuild func(wire.NativeXAPContext, int32, []byte, []byte, wire.NativeXAPBTCInboundMOutput, int) (*wire.MsgTx, *wire.NativeXAPFrame, error)
 	encode  devBTCSemiFrameEncoder
@@ -112,10 +115,10 @@ func (m *devBTCNativeMContext) encodeStoredNativeM(out *wire.TxOut, height int32
 	if err != nil {
 		return nil, err
 	}
-	if s != nil {
-		return s.encode(out, height, coinbase)
+	if s == nil {
+		return nil, AssertError("native M output requires its verified slot profile")
 	}
-	return serializeStoredNativeM(out, height, coinbase)
+	return s.encode(out, height, coinbase)
 }
 
 func (m *devBTCNativeMContext) encodeStoredNativeMInDB(dbTx database.Tx, out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
@@ -123,10 +126,10 @@ func (m *devBTCNativeMContext) encodeStoredNativeMInDB(dbTx database.Tx, out *wi
 	if err != nil {
 		return nil, err
 	}
-	if s != nil {
-		return s.encode(out, height, coinbase)
+	if s == nil {
+		return nil, AssertError("native M output requires its verified slot profile")
 	}
-	return serializeStoredNativeM(out, height, coinbase)
+	return s.encode(out, height, coinbase)
 }
 
 const (
@@ -159,56 +162,100 @@ func decodeStoredOutputHeader(serialized []byte) (uint64, int, error) {
 	return 0, limit, errDeserialize("truncated or oversized stored output header")
 }
 
-// UTXOs and spent outputs use exactly the same local versioned value.
-// The native frame already contains a bounded canonical length.
+// The unscoped journal/UTXO codec must reject private outputs. Scoped
+// UTXO and spent-output readers use the same local versioned value below.
 func serializeStoredNativeM(out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
-	return serializeStoredNativeMWithOutput(out, height, coinbase, wire.EncodeNativeXAPBTCInboundMOutput)
-}
-
-// The scoped caller selects the output grammar. The v1 record envelope is
-// the same and does not select or authenticate any instance.
-func serializeStoredNativeMWithOutput(out *wire.TxOut, height int32, coinbase bool,
-	encode func(*wire.TxOut, int) ([]byte, error)) ([]byte, error) {
-
-	if height <= 0 || coinbase {
-		return nil, AssertError("invalid native M output birth")
-	}
-	payload, err := encode(out, wire.MaxBlockPayload)
-	if err != nil {
-		return nil, err
-	}
-	var b bytes.Buffer
-	b.Grow(len(storedNativeMPrefix) + 1 + wire.VarIntSerializeSize(uint64(height)) + len(payload))
-	b.WriteString(storedNativeMPrefix)
-	b.WriteByte(storedNativeMVersion)
-	if err := wire.WriteVarInt(&b, 0, uint64(height)); err != nil {
-		return nil, err
-	}
-	b.Write(payload)
-	return b.Bytes(), nil
+	return nil, AssertError("native M output requires its verified slot profile")
 }
 
 func decodeStoredNativeM(serialized []byte) (*wire.TxOut, int32, int, error) {
-	return decodeStoredNativeMWithOutput(serialized, wire.DecodeNativeXAPBTCInboundMOutput)
+	return nil, 0, 0, errDeserialize("native M output requires its verified slot profile")
 }
 
-func decodeStoredNativeMWithOutput(serialized []byte,
-	decode func([]byte, int) (*wire.TxOut, int, error)) (*wire.TxOut, int32, int, error) {
-
-	offset := len(storedNativeMPrefix)
-	if len(serialized) <= offset || !bytes.HasPrefix(serialized, []byte(storedNativeMPrefix)) ||
-		serialized[offset] != storedNativeMVersion {
-		return nil, 0, 0, errDeserialize("unknown or truncated native M output storage prefix/version")
+// nativeXAPStorageSlot is resolved from the already verified instance and
+// exact durable scope. A stored output cannot select or change that slot.
+func (m *devBTCNativeMContext) nativeXAPStorageSlot(dbTx database.Tx) (byte, error) {
+	if m.hasDevBTCNativeMStorage() {
+		store, err := m.nativeMStorageForDB(dbTx)
+		if err != nil {
+			return 0, err
+		}
+		return store.spendChainSlot, nil
 	}
-	r := bytes.NewReader(serialized[offset+1:])
+	if m != nil && m.fManifest != nil {
+		if err := m.requireNativePrivateStorage(dbTx); err != nil {
+			return 0, err
+		}
+		return m.fManifest.spendChainSlot, nil
+	}
+	return 0, AssertError("private native UTXO requires its verified slot profile")
+}
+
+// Stored T custody is valid in a verified private instance as well as the
+// existing T-only scope. This is only a storage capability. The callers
+// must still commit the exact authenticated UTXO transition.
+func nativeXAPAllowsTStorage(dbTx database.Tx, m *devBTCNativeMContext) bool {
+	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
+		_, err := m.nativeXAPStorageSlot(dbTx)
+		return err == nil
+	}
+	return dbDevBTCNativeTStorage(dbTx)
+}
+
+func encodeStoredNativePrivateForSlot(out *wire.TxOut, height int32, coinbase bool, slot byte) ([]byte, error) {
+	if out == nil || out.SAssets == nil || out.SAssets.SpendChain != uint32(slot) ||
+		out.Value != 0 || len(out.Assets) != 0 {
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	var version byte
+	switch out.SAssets.Mode {
+	case wire.PrivacyModeSemi:
+		if !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
+		version = storedNativeMVersion
+	case wire.PrivacyModeFull:
+		version = storedNativeFVersion
+	default:
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	if height <= 0 || coinbase {
+		return nil, AssertError("invalid native private output birth")
+	}
+	var raw bytes.Buffer
+	raw.WriteString(storedNativeMPrefix)
+	raw.WriteByte(version)
+	if err := wire.WriteVarInt(&raw, 0, uint64(height)); err != nil {
+		return nil, err
+	}
+	if err := xwire.WriteTxOutput(&raw, out, wire.MaxBlockPayload-raw.Len()); err != nil {
+		return nil, err
+	}
+	return raw.Bytes(), nil
+}
+
+func decodeStoredNativePrivateForSlot(raw []byte, slot byte) (*wire.TxOut, int32, int, error) {
+	offset := len(storedNativeMPrefix)
+	if len(raw) <= offset || !bytes.HasPrefix(raw, []byte(storedNativeMPrefix)) ||
+		(raw[offset] != storedNativeMVersion && raw[offset] != storedNativeFVersion) {
+		return nil, 0, 0, errDeserialize("invalid native private storage prefix/version")
+	}
+	r := bytes.NewReader(raw[offset+1:])
 	h, err := wire.ReadVarInt(r, 0)
 	if err != nil || h == 0 || h > math.MaxInt32 {
-		return nil, 0, 0, errDeserialize("invalid native M output birth")
+		return nil, 0, 0, errDeserialize("invalid native private output birth")
 	}
-	offset = len(serialized) - r.Len()
-	out, n, err := decode(serialized[offset:], wire.MaxBlockPayload)
+	offset = len(raw) - r.Len()
+	limit := &io.LimitedReader{R: r, N: int64(min(r.Len(), wire.MaxBlockPayload-offset))}
+	start := limit.N
+	out, err := xwire.ReadTxOutput(limit)
 	if err != nil {
-		return nil, 0, 0, errDeserialize(fmt.Sprintf("invalid native M output: %v", err))
+		return nil, 0, 0, errDeserialize(fmt.Sprintf("invalid native private output: %v", err))
 	}
-	return out, int32(h), offset + n, nil
+	n := offset + int(start-limit.N)
+	canonical, err := encodeStoredNativePrivateForSlot(out, int32(h), false, slot)
+	if err != nil || !bytes.Equal(canonical, raw[:n]) {
+		return nil, 0, 0, errDeserialize("noncanonical or wrong-slot native private output")
+	}
+	return out, int32(h), n, nil
 }

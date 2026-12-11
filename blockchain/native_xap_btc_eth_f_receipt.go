@@ -24,12 +24,12 @@ const (
 type devBTCETHFullCert struct {
 	originParent, registrationParent chainhash.Hash
 	rawTxSHA, proofCarrierSHA        [32]byte
-	sourceSpend                    wire.OutPoint
-	sourceEpoch, sourceTip            chainhash.Hash
-	sourceTipHeight, carrier          uint32
+	sourceSpend                      wire.OutPoint
+	sourceEpoch, sourceTip           chainhash.Hash
+	sourceTipHeight, carrier         uint32
 }
 
-func (r devXAPCombinedReceipt) validBTCETHFull() bool {
+func (r devXAPCombinedReceipt) validBTCETHFullOrigin() bool {
 	c, z := r.full, (chainhash.Hash{})
 	return c != nil && r.originHost != z && r.originWitness != z && r.originWitness != r.originHost &&
 		r.originBlock != z && c.originParent != z && c.originParent != r.originBlock &&
@@ -39,9 +39,13 @@ func (r devXAPCombinedReceipt) validBTCETHFull() bool {
 		c.rawTxSHA != ([32]byte{}) && c.proofCarrierSHA != ([32]byte{}) && c.sourceEpoch != z &&
 		c.sourceTip != z && c.sourceTipHeight >= r.originHeight &&
 		(c.sourceTipHeight != r.originHeight || c.sourceTip == r.originBlock) &&
-		r.payScript == ([21]byte{}) && r.regID != z && r.regWitness == r.regID && r.regBlock != z &&
-		c.registrationParent != z && c.registrationParent != r.regBlock &&
-		r.regHeight == devBTCETHFullRegHeight && r.regIndex == 1
+		r.payScript == ([21]byte{}) && r.regID != z && r.regWitness == r.regID &&
+		c.registrationParent != z
+}
+
+func (r devXAPCombinedReceipt) validBTCETHFull() bool {
+	return r.validBTCETHFullOrigin() && r.regBlock != (chainhash.Hash{}) && r.full.registrationParent != r.regBlock &&
+		r.regHeight >= devBTCNativeStockPOSV2Height && r.regHeight < 1<<31-1 && r.regIndex > 0 && r.regIndex < 1<<16-1
 }
 
 func (r devXAPCombinedReceipt) encodeBTCETHFull() []byte {
@@ -125,7 +129,7 @@ func readDevBTCETHFullReceipt(k database.Bucket, h chainhash.Hash) (*devXAPCombi
 }
 
 func (b *BlockChain) devBTCETHFullUnused(dbTx database.Tx, r devXAPCombinedReceipt) error {
-	if !r.validBTCETHFull() {
+	if !r.validBTCETHFullOrigin() {
 		return ErrDevXAPCombinedUnavailable
 	}
 	k, err := b.requireDevBTCETHFullScope(dbTx)
@@ -143,24 +147,31 @@ func (b *BlockChain) devBTCETHFullUnused(dbTx database.Tx, r devXAPCombinedRecei
 }
 
 func (b *BlockChain) dbConnectDevBTCETHFull(dbTx database.Tx, p *devXAPCombinedBlock) error {
-	r, ok := p.bySlot[1]
-	if !ok || len(p.bySlot) != 1 || p.hasNativeM() || !r.validBTCETHFull() ||
-		r.regBlock != p.hash || r.full.registrationParent != p.parent || r.regHeight != p.height {
+	if p.hasNativeM() {
 		return AssertError("mismatched BTC to ETH F certificate at commit")
-	}
-	if err := b.devBTCETHFullUnused(dbTx, r); err != nil {
-		return err
 	}
 	k, err := b.requireDevBTCETHFullScope(dbTx)
 	if err != nil {
 		return err
 	}
-	rkey := devXAPCombinedKey(r.originHost)
-	owner := devBTCNativeMSpendKey(b.devXAPCombined.universe, r.full.sourceSpend)
-	if err := k.Put(rkey[:], r.encodeBTCETHFull()); err != nil {
-		return err
+	for slot, r := range p.bySlot {
+		if !r.validBTCETHFull() || r.regIndex != slot || r.regBlock != p.hash ||
+			r.full.registrationParent != p.parent || r.regHeight != p.height {
+			return AssertError("mismatched BTC to ETH F certificate at commit")
+		}
+		if err := b.devBTCETHFullUnused(dbTx, r); err != nil {
+			return err
+		}
+		rkey := devXAPCombinedKey(r.originHost)
+		owner := devBTCNativeMSpendKey(b.devXAPCombined.universe, r.full.sourceSpend)
+		if err := k.Put(rkey[:], r.encodeBTCETHFull()); err != nil {
+			return err
+		}
+		if err := k.Put(owner[:], r.originHost[:]); err != nil {
+			return err
+		}
 	}
-	return k.Put(owner[:], r.originHost[:])
+	return nil
 }
 
 // The approval signature is deliberately omitted by the witness commitment.
@@ -194,24 +205,22 @@ func (b *BlockChain) checkDevBTCETHFullApproval(block *btcutil.Block, height int
 // and pre-detach. No external network call or cold proof lookup is needed
 // to undo a certified canonical occurrence.
 func (b *BlockChain) dbCanonicalDevBTCETHFull(dbTx database.Tx, node *blockNode,
-	block *btcutil.Block) (*devXAPCombinedReceipt, error) {
-	if node == nil || block == nil || node.height != devBTCETHFullRegHeight || node.parent == nil ||
+	block *btcutil.Block, slot uint32, h chainhash.Hash) (*devXAPCombinedReceipt, error) {
+	if node == nil || block == nil || !b.chainParams.POSV2Active(node.height) || node.parent == nil ||
 		!b.bestChain.Contains(node) || *block.Hash() != node.hash || block.Height() != node.height ||
-		block.MsgBlock().Header.PrevBlock != node.parent.hash ||
-		checkDevBTCETHFullBlockPhase(block.MsgBlock(), node.height) != nil {
+		block.MsgBlock().Header.PrevBlock != node.parent.hash || slot == 0 || uint64(slot) >= uint64(len(block.MsgBlock().Transactions)) {
 		return nil, AssertError("missing exact canonical BTC to ETH F metadata member")
 	}
 	k, err := b.requireDevBTCETHFullScope(dbTx)
 	if err != nil {
 		return nil, err
 	}
-	tx := block.MsgBlock().Transactions[1]
-	h, _ := DevBTCETHFullStockMember(tx)
+	tx := block.MsgBlock().Transactions[slot]
 	r, err := readDevBTCETHFullReceipt(k, h)
 	if err != nil {
 		return nil, err
 	}
-	if r == nil || !r.matchesTx(tx, 1, node.hash, node.height) || r.full.registrationParent != node.parent.hash {
+	if r == nil || !r.matchesTx(tx, slot, node.hash, node.height) || r.full.registrationParent != node.parent.hash {
 		return nil, AssertError("BTC to ETH F receipt differs from the canonical occurrence")
 	}
 	if err := b.checkDevBTCETHFullApproval(block, node.height); err != nil {
@@ -237,7 +246,7 @@ func (b *BlockChain) dbCanonicalDevBTCETHFull(dbTx database.Tx, node *blockNode,
 
 func (b *BlockChain) dbDisconnectDevBTCETHFull(dbTx database.Tx, node *blockNode,
 	block *btcutil.Block, slot int, h chainhash.Hash) error {
-	r, err := b.dbCanonicalDevBTCETHFull(dbTx, node, block)
+	r, err := b.dbCanonicalDevBTCETHFull(dbTx, node, block, uint32(slot), h)
 	if err != nil {
 		return err
 	}
@@ -256,53 +265,70 @@ func (b *BlockChain) dbDisconnectDevBTCETHFull(dbTx database.Tx, node *blockNode
 	return k.Delete(rkey[:])
 }
 
-func (b *BlockChain) dbDevBTCETHFullHistory(dbTx database.Tx, tip *blockNode) (*devXAPCombinedReceipt, chainhash.Hash, error) {
-	var zero chainhash.Hash
+func (b *BlockChain) checkDevBTCETHFullHistory(dbTx database.Tx, tip *blockNode) error {
 	if tip == nil {
-		return nil, zero, ErrDevXAPCombinedUnavailable
+		return ErrDevXAPCombinedUnavailable
 	}
-	k := dbTx.Metadata().Bucket(devXAPCombinedBucket)
-	if k == nil && tip.height == 0 && tip.hash == *b.chainParams.GenesisHash {
-		return nil, zero, nil // a fresh genesis will be sealed before serving
+	if dbTx.Metadata().Bucket(devXAPCombinedBucket) == nil && tip.height == 0 && tip.hash == *b.chainParams.GenesisHash {
+		return nil // a fresh genesis will be sealed before serving
 	}
-	var err error
-	if k, err = b.requireDevBTCETHFullScope(dbTx); err != nil {
-		return nil, zero, err
+	k, err := b.requireDevBTCETHFullScope(dbTx)
+	if err != nil {
+		return err
 	}
-	want := 1
-	if tip.height >= devBTCETHFullRegHeight {
-		want = 3 // scope, receipt, one bonded source owner
-	}
+	var receipts, owners int
+	key := devXAPCombinedKey(chainhash.Hash{})
+	owner := devBTCNativeMSpendKey(b.devXAPCombined.universe, wire.OutPoint{})
 	c := k.Cursor()
-	count := 0
 	for ok := c.First(); ok; ok = c.Next() {
-		count++
-		if count > want {
-			break
+		switch v := c.Key(); {
+		case bytes.Equal(v, devXAPCombinedScope):
+		case len(v) == len(key) && bytes.Equal(v[:2], key[:2]):
+			h := chainhash.Hash(v[2:])
+			r, _, err := b.dbDevBTCETHFullLocation(dbTx, tip, k, h)
+			if err != nil {
+				return err
+			}
+			if r == nil {
+				return AssertError("missing BTC to ETH F canonical receipt")
+			}
+			receipts++
+		case len(v) == len(owner) && bytes.Equal(v[:len(owner)-devBTCNativeMPrevoutSize], owner[:len(owner)-devBTCNativeMPrevoutSize]) &&
+			len(c.Value()) == chainhash.HashSize:
+			owners++
+		default:
+			return AssertError("invalid BTC to ETH F receipt bucket row")
 		}
 	}
-	if count != want {
-		return nil, zero, AssertError("BTC to ETH F history has missing or orphaned rows")
+	if receipts != owners {
+		return AssertError("BTC to ETH F history has missing or orphaned rows")
 	}
-	if tip.height < devBTCETHFullRegHeight {
-		return nil, zero, nil
+	return nil
+}
+
+func (b *BlockChain) dbDevBTCETHFullLocation(dbTx database.Tx, tip *blockNode,
+	k database.Bucket, h chainhash.Hash) (*devXAPCombinedReceipt, chainhash.Hash, error) {
+	var zero chainhash.Hash
+	r, err := readDevBTCETHFullReceipt(k, h)
+	if err != nil || r == nil {
+		return nil, zero, err
 	}
 	if !bytes.Equal(dbFetchUtxoStateConsistency(dbTx), tip.hash[:]) {
 		return nil, zero, AssertError("BTC to ETH F history is not at its atomic UTXO cut")
 	}
-	birth := tip.Ancestor(devBTCETHFullRegHeight)
-	if birth == nil {
+	birth := tip.Ancestor(r.regHeight)
+	if birth == nil || birth.hash != r.regBlock {
 		return nil, zero, AssertError("BTC to ETH F canonical registration node missing")
 	}
 	block, err := dbFetchBlockByNode(dbTx, birth)
 	if err != nil {
 		return nil, zero, err
 	}
-	r, err := b.dbCanonicalDevBTCETHFull(dbTx, birth, block)
-	if err != nil || tip.height == devBTCETHFullRegHeight {
+	r, err = b.dbCanonicalDevBTCETHFull(dbTx, birth, block, r.regIndex, h)
+	if err != nil || tip.height == r.regHeight {
 		return r, zero, err
 	}
-	next := tip.Ancestor(devBTCETHFullChildHeight)
+	next := tip.Ancestor(r.regHeight + 1)
 	if next == nil || next.parent != birth {
 		return nil, zero, AssertError("missing exact BTC to ETH F canonical successor")
 	}
@@ -310,8 +336,7 @@ func (b *BlockChain) dbDevBTCETHFullHistory(dbTx database.Tx, tip *blockNode) (*
 	if err != nil {
 		return nil, zero, err
 	}
-	if *child.Hash() != next.hash || child.MsgBlock().Header.PrevBlock != birth.hash ||
-		checkDevBTCETHFullBlockPhase(child.MsgBlock(), next.height) != nil {
+	if *child.Hash() != next.hash || child.MsgBlock().Header.PrevBlock != birth.hash {
 		return nil, zero, AssertError("BTC to ETH F successor is not its actual canonical child")
 	}
 	if err := b.checkDevBTCETHFullApproval(child, next.height); err != nil {
@@ -333,30 +358,30 @@ type DevBTCETHFullArchiveRead struct {
 }
 
 type DevBTCETHFullArchiveRecord struct {
-	OriginChain            uint16                      `json:"origin_chain"`
-	OriginHostTxID         string                      `json:"origin_host_txid"`
-	OriginWTxID            string                      `json:"origin_wtxid"`
-	OriginBlockHash        string                      `json:"origin_block_hash"`
-	OriginParentHash       string                      `json:"origin_parent_hash"`
-	OriginHeight           uint32                      `json:"origin_height"`
-	OriginTxIndex          uint32                      `json:"origin_tx_index"`
-	OriginCarrierIndex     uint32                      `json:"origin_carrier_index"`
-	OriginRawTxSHA256       string                      `json:"origin_raw_tx_sha256"`
-	ProofCarrierSHA256     string                      `json:"proof_carrier_sha256"`
-	XAPTxID                string                      `json:"xap_txid"`
-	XAPVout                uint32                      `json:"xap_vout"`
-	DestinationChain       uint16                      `json:"destination_chain"`
+	OriginChain            uint16                         `json:"origin_chain"`
+	OriginHostTxID         string                         `json:"origin_host_txid"`
+	OriginWTxID            string                         `json:"origin_wtxid"`
+	OriginBlockHash        string                         `json:"origin_block_hash"`
+	OriginParentHash       string                         `json:"origin_parent_hash"`
+	OriginHeight           uint32                         `json:"origin_height"`
+	OriginTxIndex          uint32                         `json:"origin_tx_index"`
+	OriginCarrierIndex     uint32                         `json:"origin_carrier_index"`
+	OriginRawTxSHA256      string                         `json:"origin_raw_tx_sha256"`
+	ProofCarrierSHA256     string                         `json:"proof_carrier_sha256"`
+	XAPTxID                string                         `json:"xap_txid"`
+	XAPVout                uint32                         `json:"xap_vout"`
+	DestinationChain       uint16                         `json:"destination_chain"`
 	SourceSpend            DevBTCNativeMRegistrationSpend `json:"source_spend"`
-	SourceReplayEpoch      string                      `json:"source_replay_epoch"`
-	SourceTipHeight        uint32                      `json:"source_tip_height"`
-	SourceTipHash          string                      `json:"source_tip_hash"`
-	RegistrationTxID       string                      `json:"registration_txid"`
-	RegistrationWTxID      string                      `json:"registration_wtxid"`
-	RegistrationBlockHash  string                      `json:"registration_block_hash"`
-	RegistrationParentHash string                     `json:"registration_parent_hash"`
-	RegistrationHeight     int32                       `json:"registration_height"`
-	RegistrationTxIndex    uint32                      `json:"registration_tx_index"`
-	ConfirmationBlockHash  string                      `json:"confirmation_block_hash"`
+	SourceReplayEpoch      string                         `json:"source_replay_epoch"`
+	SourceTipHeight        uint32                         `json:"source_tip_height"`
+	SourceTipHash          string                         `json:"source_tip_hash"`
+	RegistrationTxID       string                         `json:"registration_txid"`
+	RegistrationWTxID      string                         `json:"registration_wtxid"`
+	RegistrationBlockHash  string                         `json:"registration_block_hash"`
+	RegistrationParentHash string                         `json:"registration_parent_hash"`
+	RegistrationHeight     int32                          `json:"registration_height"`
+	RegistrationTxIndex    uint32                         `json:"registration_tx_index"`
+	ConfirmationBlockHash  string                         `json:"confirmation_block_hash"`
 }
 
 // ReadDevBTCETHFullArchive is canonical registration evidence only. A
@@ -384,7 +409,8 @@ func (b *BlockChain) ReadDevBTCETHFullArchive(host chainhash.Hash, universe [32]
 		TipHeight: tip.height, TipHash: tip.hash.String(), Universe: hex.EncodeToString(universe[:]),
 		SourceInstance: m.instance, SourceGenesis: m.bitcoin, SatoshiNetGenesis: m.satoshinet, EthereumGenesis: m.ethereum}
 	err := b.db.View(func(dbTx database.Tx) error {
-		if _, err := b.requireDevBTCETHFullScope(dbTx); err != nil {
+		k, err := b.requireDevBTCETHFullScope(dbTx)
+		if err != nil {
 			return err
 		}
 		best, err := deserializeBestChainState(dbTx.Metadata().Get(chainStateKeyName))
@@ -394,8 +420,8 @@ func (b *BlockChain) ReadDevBTCETHFullArchive(host chainhash.Hash, universe [32]
 		if best.hash != tip.hash || best.height != uint32(tip.height) {
 			return ErrDevXAPCombinedUnavailable
 		}
-		r, child, err := b.dbDevBTCETHFullHistory(dbTx, tip)
-		if err != nil || r == nil || r.originHost != host {
+		r, child, err := b.dbDevBTCETHFullLocation(dbTx, tip, k, host)
+		if err != nil || r == nil {
 			return err
 		}
 		c := r.full
@@ -404,8 +430,8 @@ func (b *BlockChain) ReadDevBTCETHFullArchive(host chainhash.Hash, universe [32]
 			OriginParentHash: c.originParent.String(), OriginHeight: r.originHeight, OriginTxIndex: r.originIndex,
 			OriginCarrierIndex: c.carrier, OriginRawTxSHA256: hex.EncodeToString(c.rawTxSHA[:]),
 			ProofCarrierSHA256: hex.EncodeToString(c.proofCarrierSHA[:]), XAPTxID: r.xap.Hash.String(), XAPVout: r.xap.Index,
-			DestinationChain: sindexer.DevXAPETHChain,
-			SourceSpend: DevBTCNativeMRegistrationSpend{TxID: c.sourceSpend.Hash.String(), Vout: c.sourceSpend.Index},
+			DestinationChain:  sindexer.DevXAPETHChain,
+			SourceSpend:       DevBTCNativeMRegistrationSpend{TxID: c.sourceSpend.Hash.String(), Vout: c.sourceSpend.Index},
 			SourceReplayEpoch: c.sourceEpoch.String(), SourceTipHeight: c.sourceTipHeight, SourceTipHash: c.sourceTip.String(),
 			RegistrationTxID: r.regID.String(), RegistrationWTxID: r.regWitness.String(), RegistrationBlockHash: r.regBlock.String(),
 			RegistrationParentHash: c.registrationParent.String(), RegistrationHeight: r.regHeight, RegistrationTxIndex: r.regIndex}
@@ -420,4 +446,3 @@ func (b *BlockChain) ReadDevBTCETHFullArchive(host chainhash.Hash, universe [32]
 	}
 	return result, nil
 }
-

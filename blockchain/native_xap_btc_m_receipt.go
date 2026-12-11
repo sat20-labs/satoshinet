@@ -11,6 +11,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
 )
 
 var (
@@ -25,6 +26,7 @@ type devBTCNativeMOrigin struct {
 	spends                       []wire.OutPoint // exact/source-qualified ordered bonds
 	cut                          devBTCNativeMSourceCut
 	eth                          *devETHNativeTOrigin // nil for every BTC lane; no ETH witness ID
+	basket                       bool                 // accepted BTC v2 source
 }
 
 type devBTCNativeMSourceCut struct {
@@ -32,10 +34,10 @@ type devBTCNativeMSourceCut struct {
 	height     uint32
 }
 
-func (o devBTCNativeMOrigin) valid() bool {
+func (o devBTCNativeMOrigin) valid(maxRow uint32) bool {
 	var zero chainhash.Hash
 	if o.host == zero || o.witness == zero || o.block == zero || o.parent == zero || o.parent == o.block ||
-		o.point.Hash == zero || o.point.Hash == o.host || o.point.Index > 1 || o.height == 0 ||
+		o.point.Hash == zero || o.point.Hash == o.host || o.point.Index > maxRow || o.height == 0 ||
 		o.slot == 0 || o.slot >= 1<<16-1 || o.carrier >= 1<<18 ||
 		o.cut.epoch == zero || o.cut.tip == zero || o.cut.height < o.height ||
 		(o.cut.height == o.height && o.cut.tip != o.block) ||
@@ -66,18 +68,42 @@ type devBTCNativeMReceipt struct {
 	mode              wire.PrivacyMode
 }
 
+// The receipt identifies the source chain. The authorized output itself
+// selects the existing public, M or F UTXO format.
+func nativeArrivalUTXOMode(mode wire.PrivacyMode, out *wire.TxOut) wire.PrivacyMode {
+	if mode == devBTCBasketMode {
+		if out != nil && out.SAssets != nil {
+			return out.SAssets.Mode
+		}
+		return devBTCNativeTMode
+	}
+	if mode == devETHNativeTMode && out != nil && out.SAssets != nil {
+		return out.SAssets.Mode
+	}
+	return mode
+}
+
 func (r devBTCNativeMReceipt) outpoint() wire.OutPoint { return wire.OutPoint{Hash: r.id, Index: 0} }
 
 func (r devBTCNativeMReceipt) validOrigin() bool {
-	if r.mode == devETHNativeTMode {
-		return r.origin.validETH() && r.origin.eth.upstream.hash == r.parent &&
-			r.height == devETHNativeStockNativeHeight && r.slot == 1
+	if r.origin.basket != (r.mode == devBTCBasketMode) {
+		return false
 	}
-	return r.origin.eth == nil && (r.mode != devBTCNativeTMode || len(r.origin.spends) == 1) && r.origin.valid()
+	if r.mode == devETHNativeTMode {
+		return r.origin.validETH() && r.height > 0 && r.slot != 0 && r.id != r.origin.host &&
+			r.id != r.origin.point.Hash
+	}
+	if r.mode == devBTCNativeTMode {
+		return r.origin.eth == nil && len(r.origin.spends) == 1 && r.origin.valid(envelope.MaxTxOutputs-1)
+	}
+	if r.mode == wire.PrivacyModeSemi {
+		return r.origin.eth == nil && r.origin.valid(envelope.MaxTxOutputs-1)
+	}
+	return r.origin.eth == nil && r.origin.valid(envelope.MaxTxOutputs-1)
 }
 
 func (r devBTCNativeMReceipt) matches(c devBTCNativeMCandidate, p *devXAPCombinedBlock) bool {
-	return r.mode == c.mode && r.validOrigin() && r.origin.host == c.host && r.id == c.id &&
+	return (r.mode == c.mode || r.mode == devBTCBasketMode && c.btcIndexed) && r.validOrigin() && r.origin.host == c.host && r.id == c.id &&
 		r.block == p.hash && r.parent == p.parent && r.height == p.height && r.slot == c.slot
 }
 
@@ -85,6 +111,7 @@ const (
 	devBTCNativeMReceiptVersion = 2 // unpublished bonded-source metadata only
 	devBTCNativeFReceiptVersion = 3 // same fields, distinct F creation-only profile
 	devBTCNativeTReceiptVersion = 4 // same fields, exactly one literal bonded BTC input
+	devBTCBasketReceiptVersion  = 6 // same BTC layout; outputs are derived from the complete R
 	devBTCNativeFProfileTag     = 1 // F scope is tag + hash, not an M scope hash
 	devBTCNativeMReceiptHead    = 1 + 9*chainhash.HashSize + 8*4
 	devBTCNativeMPrevoutSize    = chainhash.HashSize + 4
@@ -105,21 +132,6 @@ func (m *devBTCNativeMContext) dbScope() []byte {
 	}
 }
 
-// The constructor and each native commit pin the full scope value. Only
-// typed UTXO codecs use this format selector; it cannot admit transactions.
-func dbDevBTCNativeFStorage(dbTx database.Tx) bool {
-	if dbTx == nil {
-		return false
-	}
-	bucket := dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket)
-	if bucket == nil {
-		return false
-	}
-	scope := bucket.Get(devBTCNativeMScopeKey)
-	return len(scope) == 1+chainhash.HashSize && scope[0] == devBTCNativeFProfileTag &&
-		([chainhash.HashSize]byte)(scope[1:]) != ([chainhash.HashSize]byte{})
-}
-
 func (m *devBTCNativeMContext) pinsDevBTCNativeRawScope() bool {
 	return m != nil && (m.hasDevBTCNativeMStorage() || m.mode == wire.PrivacyModeFull || isDevNativeTArrival(m.mode))
 }
@@ -129,7 +141,7 @@ func (m *devBTCNativeMContext) devBTCNativeRawScopeName() string {
 		return "native M explicit-slot profile"
 	}
 	if m != nil && m.mode == devETHNativeTMode {
-		return "native ETH T pair"
+		return "native ETH T"
 	}
 	if m != nil && m.mode == devBTCNativeTMode {
 		return "native T"
@@ -219,6 +231,8 @@ func devBTCNativeReceiptVersion(mode wire.PrivacyMode) byte {
 		return devBTCNativeFReceiptVersion
 	case devBTCNativeTMode:
 		return devBTCNativeTReceiptVersion
+	case devBTCBasketMode:
+		return devBTCBasketReceiptVersion
 	case devETHNativeTMode:
 		return devETHNativeTReceiptVersion
 	default:
@@ -263,12 +277,24 @@ func dbReadDevBTCNativeMReceipt(bucket database.Bucket, host chainhash.Hash, mod
 	if mode == devETHNativeTMode {
 		return decodeDevETHNativeTReceipt(raw, host)
 	}
-	version := devBTCNativeReceiptVersion(mode)
-	if version == 0 || len(raw) < devBTCNativeMReceiptHead || raw[0] != version {
+	if len(raw) < devBTCNativeMReceiptHead {
 		return nil, devBTCNativeMCorruption("canonical receipt lacks the pinned bonded-source schema")
 	}
+	// H has a single BTC receipt regardless of the source proof family.
+	switch raw[0] {
+	case devBTCNativeMReceiptVersion:
+		mode = wire.PrivacyModeSemi
+	case devBTCNativeFReceiptVersion:
+		mode = wire.PrivacyModeFull
+	case devBTCNativeTReceiptVersion:
+		mode = devBTCNativeTMode
+	case devBTCBasketReceiptVersion:
+		mode = devBTCBasketMode
+	default:
+		return nil, devBTCNativeMCorruption("unknown bonded-source schema")
+	}
 	raw = raw[1:]
-	r := devBTCNativeMReceipt{origin: devBTCNativeMOrigin{host: host}, mode: mode}
+	r := devBTCNativeMReceipt{origin: devBTCNativeMOrigin{host: host, basket: mode == devBTCBasketMode}, mode: mode}
 	for _, h := range [...]*chainhash.Hash{&r.origin.witness, &r.origin.block, &r.origin.parent, &r.origin.point.Hash,
 		&r.id, &r.block, &r.parent, &r.origin.cut.epoch, &r.origin.cut.tip} {
 		copy(h[:], raw[:chainhash.HashSize])
@@ -366,6 +392,121 @@ func (r devBTCNativeMReceipt) onParentBranch(parent *blockNode) bool {
 	return owner != nil && owner.hash == r.block && owner.parent != nil && owner.parent.hash == r.parent
 }
 
+// dbNativeXAPRegistrationAtParent resolves the actual archived birth of a
+// local registration UTXO. The direct child must belong to the same parent
+// branch. The receipt lookup is not a substitute for live UTXO equality,
+// external source maturity, registry facts or spend authorization.
+func (b *BlockChain) dbNativeXAPRegistrationAtParent(dbTx database.Tx, parent *blockNode,
+	birthHeight int32, id wire.OutPoint) (*devBTCNativeMOperation, *blockNode, *btcutil.Block, error) {
+	if parent == nil || birthHeight <= 0 || birthHeight >= parent.height {
+		return nil, nil, nil, nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
+	}
+	owner, child := parent.Ancestor(birthHeight), parent.Ancestor(birthHeight+1)
+	if owner == nil || child == nil || child.parent != owner {
+		return nil, nil, nil, devBTCNativeMCorruption("native registration birth and child are not on the parent branch")
+	}
+	block, err := dbFetchOwnedDevBTCNativeMBlock(dbTx, &owner.hash)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	block.SetHeight(owner.height)
+	plan, err := b.dbCommittedDevBTCNativeM(dbTx, owner, block, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	match, err := nativeXAPRegistrationFromPlan(parent, owner, plan, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return match, child, block, nil
+}
+
+// Use the same receipt/branch checks when a stricter source profile has
+// already authenticated the archive bytes itself (including witness roots
+// and approval, where required). No second archive read is necessary.
+func nativeXAPRegistrationFromPlan(parent, owner *blockNode, plan *devXAPCombinedBlock,
+	id wire.OutPoint) (*devBTCNativeMOperation, error) {
+	if parent == nil || owner == nil || owner.height <= 0 || owner.height >= parent.height ||
+		parent.Ancestor(owner.height) != owner {
+		return nil, nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
+	}
+	if plan == nil {
+		return nil, devBTCNativeMCorruption("native registration birth has no archived receipt plan")
+	}
+	var match *devBTCNativeMOperation
+	for slot, op := range plan.nativeM {
+		if op == nil || op.receipt.id != id.Hash || uint64(id.Index) >= uint64(len(op.outputs)) {
+			continue
+		}
+		if match != nil || op.receipt.slot != slot || op.outputs[id.Index] == nil ||
+			!op.receipt.onParentBranch(parent) || op.receipt.height != owner.height {
+			return nil, devBTCNativeMCorruption("native registration has inconsistent archived ownership")
+		}
+		match = op
+	}
+	if match == nil {
+		return nil, devBTCNativeMCorruption("native registration has no matching archived output")
+	}
+	return match, nil
+}
+
+// checkNativeXAPRegistrationMembers binds every authorized registration to
+// the literal block before the scratch view, live UTXO cache or receipt
+// store can consume the plan. A plan is not itself source authorization;
+// its caller must still verify admission or reconstruct canonical history.
+func checkNativeXAPRegistrationMembers(block *btcutil.Block, p *devXAPCombinedBlock) error {
+	if !p.hasNativeM() {
+		return nil
+	}
+	if block == nil || block.MsgBlock() == nil || block.Height() != p.height ||
+		*block.Hash() != p.hash || block.MsgBlock().BlockHash() != p.hash ||
+		block.MsgBlock().Header.PrevBlock != p.parent {
+		return AssertError("native registration plan differs from its block")
+	}
+	txs := block.Transactions()
+	seen := make(map[wire.OutPoint]struct{}, len(p.nativeM))
+	for slot, op := range p.nativeM {
+		if slot == 0 || uint64(slot) >= uint64(len(txs)) || op == nil ||
+			p.contains(int(slot)) || len(op.outputs) == 0 && op.receipt.mode != devBTCBasketMode {
+			return AssertError("native registration plan has an invalid member")
+		}
+		tx := txs[slot]
+		if tx == nil || tx.MsgTx() == nil {
+			return wire.ErrInvalidNativeXAPFrame
+		}
+		msg := tx.MsgTx()
+		for _, in := range msg.TxIn {
+			if in == nil {
+				return wire.ErrInvalidNativeXAPFrame
+			}
+		}
+		for _, out := range msg.TxOut {
+			if out == nil {
+				return wire.ErrInvalidNativeXAPFrame
+			}
+		}
+		r := op.receipt
+		outputs, _ := nativeAnchorOutputs(msg, r.mode)
+		if r.slot != slot || r.height != p.height || r.block != p.hash || r.parent != p.parent ||
+			!msg.IsNativeXAP() || !IsAnchorTx(msg) || msg.HasWitness() ||
+			*tx.Hash() != r.id || *tx.WitnessHash() != r.id ||
+			msg.TxHash() != r.id || msg.WitnessHash() != r.id || len(op.outputs) != len(outputs) {
+			return AssertError("native registration differs from its exact block member")
+		}
+		for i, out := range outputs {
+			id := wire.OutPoint{Hash: r.id, Index: uint32(i)}
+			if !equalNativeSpendOutput(op.outputs[i], out) {
+				return AssertError("native registration differs from its exact block member")
+			}
+			if _, duplicate := seen[id]; duplicate {
+				return AssertError("native registration plan duplicates an output")
+			}
+			seen[id] = struct{}{}
+		}
+	}
+	return nil
+}
+
 func (r devBTCNativeMReceipt) checkSpendOwnership(bucket database.Bucket, universe [32]byte) error {
 	for _, prev := range r.origin.spends {
 		key := devNativeArrivalSpendKey(universe, r.mode, prev)
@@ -421,10 +562,7 @@ func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCo
 		if bucket != nil && !bytes.Equal(bucket.Get(devBTCNativeMScopeKey), m.dbScope()) {
 			return devBTCNativeMCorruption("scope mismatch during native M preflight")
 		}
-		if m.mode == devETHNativeTMode && bucket == nil {
-			return devBTCNativeMCorruption("missing sealed Ethereum T history")
-		}
-		if m.mode == devBTCNativeTMode && bucket == nil {
+		if isDevNativeTArrival(m.mode) && bucket == nil && p.hash != (chainhash.Hash{}) {
 			// The same hash may have appeared while source preparation ran
 			// unlocked. Never backfill its scope after that approval exists.
 			have, err := dbTx.HasBlock(&p.hash)
@@ -439,10 +577,15 @@ func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCo
 		if utxos == nil {
 			return devBTCNativeMCorruption("missing UTXO bucket")
 		}
-		seen := make(map[wire.OutPoint]struct{})
+		seen := make(map[[1 + 32 + 2 + 1 + devBTCNativeMPrevoutSize]byte]struct{})
 		for _, op := range p.nativeM {
 			incoming := op.receipt
-			r, err := dbReadDevBTCNativeMReceipt(bucket, incoming.origin.host, m.mode)
+			if incoming.mode == devETHNativeTMode {
+				if err := checkStockCombinedHostUnique(dbTx, parent, incoming.origin.host, true); err != nil {
+					return err
+				}
+			}
+			r, err := dbReadDevBTCNativeMReceipt(bucket, incoming.origin.host, incoming.mode)
 			if err != nil {
 				return err
 			}
@@ -455,23 +598,27 @@ func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCo
 				}
 				// An otherwise valid registration can become eligible after a
 				// rollback, so do not permanently cache block-hash rejection.
-				return fmt.Errorf("%w: Bitcoin host already registered on this parent", errDevBTCNativeMUnavailable)
+				return fmt.Errorf("%w: source host already registered on this parent", errDevBTCNativeMUnavailable)
 			}
 			for _, prev := range incoming.origin.spends {
-				if _, exists := seen[prev]; exists {
-					return fmt.Errorf("%w: duplicate Bitcoin bonded prevout in candidate", errDevBTCNativeMUnavailable)
+				key := devNativeArrivalSpendKey(universe, incoming.mode, prev)
+				if _, exists := seen[key]; exists {
+					return fmt.Errorf("%w: duplicate source input in candidate", errDevBTCNativeMUnavailable)
 				}
-				seen[prev] = struct{}{}
-				if err := checkDevBTCNativeMSpendUnowned(bucket, universe, m.mode, parent, prev); err != nil {
+				seen[key] = struct{}{}
+				if err := checkDevBTCNativeMSpendUnowned(bucket, universe, incoming.mode, parent, prev); err != nil {
 					return err
 				}
 			}
-			prev, err := dbFetchUtxoEntryForNative(dbTx, utxos, incoming.outpoint(), m)
-			if err != nil {
-				return err
-			}
-			if prev != nil {
-				return devBTCNativeMCorruption("registration output already exists")
+			for i := range op.outputs {
+				id := wire.OutPoint{Hash: incoming.id, Index: uint32(i)}
+				prev, err := dbFetchUtxoEntryForNative(dbTx, utxos, id, m)
+				if err != nil {
+					return err
+				}
+				if prev != nil {
+					return devBTCNativeMCorruption("registration output already exists")
+				}
 			}
 		}
 		return nil
@@ -481,6 +628,9 @@ func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCo
 func (b *BlockChain) dbConnectDevBTCNativeM(dbTx database.Tx, block *btcutil.Block, p *devXAPCombinedBlock) error {
 	if !p.hasNativeM() {
 		return nil
+	}
+	if err := checkNativeXAPRegistrationMembers(block, p); err != nil {
+		return err
 	}
 	m := b.devBTCNativeM
 	var bucket database.Bucket
@@ -512,22 +662,34 @@ func (b *BlockChain) dbConnectDevBTCNativeM(dbTx database.Tx, block *btcutil.Blo
 	for i := range block.MsgBlock().Transactions {
 		if op := p.nativeMAt(i); op != nil {
 			r := op.receipt
-			if devBTCNativeReceiptVersion(r.mode) == 0 || r.mode != m.mode {
+			if devBTCNativeReceiptVersion(r.mode) == 0 || !m.supportsArrival(r.mode) {
 				return devBTCNativeMCorruption("refusing mismatched native receipt mode")
 			}
 			if isDevNativeTArrival(r.mode) && !r.validOrigin() {
 				return devBTCNativeMCorruption("invalid native T source receipt")
 			}
+			if r.mode == devETHNativeTMode {
+				stock, err := dbStockCombinedReceipt(dbTx, r.origin.host, true)
+				if err != nil {
+					return err
+				}
+				if stock != nil {
+					return devBTCNativeMCorruption("refusing existing Ethereum stock receipt")
+				}
+			}
 			key := devNativeArrivalReceiptKey(r.origin.host, r.mode)
 			if bucket.Get(key[:]) != nil {
 				return devBTCNativeMCorruption("refusing canonical receipt overwrite")
 			}
-			prev, err := dbFetchUtxoEntryForNative(dbTx, utxos, r.outpoint(), m)
-			if err != nil {
-				return err
-			}
-			if prev != nil {
-				return devBTCNativeMCorruption("refusing canonical registration output overwrite")
+			for i := range op.outputs {
+				id := wire.OutPoint{Hash: r.id, Index: uint32(i)}
+				prev, err := dbFetchUtxoEntryForNative(dbTx, utxos, id, m)
+				if err != nil {
+					return err
+				}
+				if prev != nil {
+					return devBTCNativeMCorruption("refusing canonical registration output overwrite")
+				}
 			}
 			for _, prev := range r.origin.spends {
 				reverse := devNativeArrivalSpendKey(universe, r.mode, prev)
@@ -557,7 +719,7 @@ func (b *BlockChain) dbCommittedDevBTCNativeM(dbTx database.Tx, node *blockNode,
 
 // detachView is only supplied during the sequential, nonmutating detach
 // preflight, before loading inputs for node. Newer disconnected blocks have
-// already restored any spent R:0 to that owned view, but not to the tip DB.
+// already restored all spent R:vout to that owned view, but not to the tip DB.
 func (b *BlockChain) dbCommittedDevNativeAt(dbTx database.Tx, node *blockNode, block *btcutil.Block,
 	checkOutput bool, detachView *UtxoViewpoint) (*devXAPCombinedBlock, error) {
 
@@ -565,17 +727,41 @@ func (b *BlockChain) dbCommittedDevNativeAt(dbTx database.Tx, node *blockNode, b
 		if _, err := b.dbCheckDevETHNativeTLocalCommit(dbTx, node, block); err != nil {
 			return nil, err
 		}
-		return nil, dbCheckDevETHNativeTLocalOutputs(dbTx, block, node == b.bestChain.Tip())
+		return nil, dbCheckDevETHNativeTLocalOutputsAt(dbTx, block, node == b.bestChain.Tip(), detachView)
 	}
 	if hasDevMToTBlock(block.MsgBlock()) {
+		if b.devBTCNativeM.hasIndexedNativeSpendBlock(block.MsgBlock()) {
+			marker, err := dbReadDevMToTRecord(dbTx)
+			if err != nil {
+				return nil, err
+			}
+			if marker == nil || marker.block != *block.Hash() {
+				return nil, b.checkCommittedIndexedNativeBlock(dbTx, node, block, detachView, detachView != nil)
+			}
+		}
 		return nil, b.dbCheckDevMToTCommit(dbTx, node, block, detachView, checkOutput)
 	}
-	if hasDevTD3Block(block.MsgBlock()) {
-		return nil, b.dbCheckDevTD3Commit(dbTx, node, block)
+	if b.devBTCNativeM.hasDevTD3Block(block) {
+		_, err := b.dbCheckedDevTD3RecordAt(dbTx, node, block, detachView)
+		return nil, err
 	}
 	if !hasNativeXAPBlockTxs(block.MsgBlock()) {
 		return nil, nil
 	}
+	m := b.devBTCNativeM
+	if m.hasIndexedNativeSpendBlock(block.MsgBlock()) {
+		if err := b.checkCommittedIndexedNativeBlock(dbTx, node, block, detachView, detachView != nil); err != nil {
+			return nil, err
+		}
+		if !m.indexedETHInbound() || !m.hasIndexedAnchors(block.MsgBlock()) {
+			return nil, nil
+		}
+	}
+	return b.dbCommittedNativeArrivals(dbTx, node, block, checkOutput, detachView)
+}
+
+func (b *BlockChain) dbCommittedNativeArrivals(dbTx database.Tx, node *blockNode, block *btcutil.Block,
+	checkOutput bool, detachView *UtxoViewpoint) (*devXAPCombinedBlock, error) {
 	m := b.devBTCNativeM
 	if m == nil || node.parent == nil || !b.bestChain.Contains(node) || node.height < m.firstHeight ||
 		(m.hasDevBTCNativeMStorage() && node.height != m.firstHeight+1) ||
@@ -606,7 +792,7 @@ func (b *BlockChain) dbCommittedDevNativeAt(dbTx database.Tx, node *blockNode, b
 		}
 	}
 	for _, slot := range slots {
-		r, err := dbReadDevBTCNativeMReceipt(bucket, slot.host, m.mode)
+		r, err := dbReadDevBTCNativeMReceipt(bucket, slot.host, slot.mode)
 		if err != nil {
 			return nil, err
 		}
@@ -614,54 +800,82 @@ func (b *BlockChain) dbCommittedDevNativeAt(dbTx database.Tx, node *blockNode, b
 			return nil, devBTCNativeMCorruption("missing or mismatched canonical receipt")
 		}
 		if r.mode == devETHNativeTMode {
-			upstream, err := b.dbDevETHNativeTParent(dbTx, node.parent)
-			if err != nil || r.origin.eth == nil || r.origin.eth.upstream != upstream ||
-				CalcMerkleRoot(block.Transactions(), false) != block.MsgBlock().Header.MerkleRoot ||
+			if CalcMerkleRoot(block.Transactions(), false) != block.MsgBlock().Header.MerkleRoot ||
 				ValidatePOSWitnessCommitment(block, false) != nil {
-				return nil, devBTCNativeMCorruption("canonical Ethereum T receipt does not match its retained parent or raw FE")
+				return nil, devBTCNativeMCorruption("canonical Ethereum T receipt does not match its raw block")
 			}
 		}
 		if err := r.checkSpendOwnership(bucket, m.target.Universe); err != nil {
 			return nil, err
 		}
 		if checkOutput {
-			// R:0 must be present and identical at the cut being checked.
-			// Actual disconnect checks the DB after its newer undo commits.
-			var want []byte
-			switch r.mode {
-			case wire.PrivacyModeFull:
-				want, err = serializeStoredNativeFForManifest(slot.output, node.height, false, m.fManifest)
-			case devBTCNativeTMode, devETHNativeTMode:
-				want, err = serializeStoredNativeT(slot.output, node.height, false)
-			default:
-				want, err = m.encodeStoredNativeMInDB(dbTx, slot.output, node.height, false)
-			}
-			if err != nil {
-				return nil, devBTCNativeMCorruption("canonical R:0 is absent or mismatched")
-			}
-			if err := checkDevNativeDetachOut(dbTx, utxos, r, want, detachView, m); err != nil {
-				return nil, err
+			// Every R:vout must match after newer undo rows are restored.
+			for i, out := range slot.outputs {
+				var want []byte
+				mode := nativeArrivalUTXOMode(r.mode, out)
+				switch mode {
+				case wire.PrivacyModeFull:
+					want, err = serializeStoredNativeFForManifest(out, node.height, false, m.fManifest)
+				case devBTCNativeTMode, devETHNativeTMode:
+					want, err = serializeStoredNativeT(out, node.height, false)
+				case wire.PrivacyModeSemi:
+					spendSlot, slotErr := m.nativeXAPStorageSlot(dbTx)
+					if slotErr != nil {
+						return nil, slotErr
+					}
+					want, err = encodeStoredNativePrivateForSlot(out, node.height, false, spendSlot)
+				default:
+					return nil, devBTCNativeMCorruption("invalid native registration output tier")
+				}
+				if err != nil {
+					return nil, devBTCNativeMCorruption("canonical native registration output is absent or mismatched")
+				}
+				id := wire.OutPoint{Hash: r.id, Index: uint32(i)}
+				if err := checkDevNativeDetachOut(dbTx, utxos, id, mode, want, detachView, m); err != nil {
+					return nil, err
+				}
 			}
 		}
-		p.nativeM[slot.slot] = &devBTCNativeMOperation{receipt: *r, output: slot.output}
+		p.nativeM[slot.slot] = &devBTCNativeMOperation{receipt: *r, outputs: slot.outputs}
+	}
+	if err := checkNativeXAPRegistrationMembers(block, p); err != nil {
+		return nil, devBTCNativeMCorruption(err.Error())
 	}
 	return p, nil
 }
 
-func checkDevNativeDetachOut(dbTx database.Tx, utxos database.Bucket, r *devBTCNativeMReceipt,
-	want []byte, detachView *UtxoViewpoint, m *devBTCNativeMContext) error {
+// nativeXAPRawUTXOAtCut reads the actual unspent record at an already
+// authenticated detach cut. A known spent or nil entry in the rewound view
+// is authoritative; only an untouched key may fall back to the durable DB.
+// The returned database slice is valid only inside dbTx.
+func nativeXAPRawUTXOAtCut(dbTx database.Tx, utxos database.Bucket,
+	id wire.OutPoint, detachView *UtxoViewpoint, m *devBTCNativeMContext) ([]byte, error) {
+	if detachView != nil {
+		if row, ok := detachView.entries[id]; ok {
+			if row == nil || row.IsSpent() {
+				return nil, nil
+			}
+			return serializeUtxoEntryForNative(dbTx, row, m)
+		}
+	}
+	key := outpointKey(id)
+	raw := utxos.Get(*key)
+	recycleOutpointKey(key)
+	return raw, nil
+}
 
-	id := r.outpoint()
-	if detachView != nil && (r.mode == wire.PrivacyModeSemi || isDevNativeTArrival(r.mode)) {
+func checkDevNativeDetachOut(dbTx database.Tx, utxos database.Bucket, id wire.OutPoint, mode wire.PrivacyMode,
+	want []byte, detachView *UtxoViewpoint, m *devBTCNativeMContext) error {
+	if detachView != nil {
 		if restored, present := detachView.entries[id]; present {
 			// Known nil, spent or wrong typed bytes are authoritative in
 			// the detach view. Never resurrect them from the tip DB.
 			if restored != nil && !restored.IsSpent() &&
-				(r.mode == wire.PrivacyModeSemi && restored.sAssets != nil && !restored.IsNativeXAPTransparent() ||
-					isDevNativeTArrival(r.mode) && restored.sAssets == nil && restored.IsNativeXAPTransparent()) {
+				((mode == wire.PrivacyModeSemi || mode == wire.PrivacyModeFull) && restored.sAssets != nil && restored.sAssets.Mode == mode && !restored.IsNativeXAPTransparent() ||
+					isDevNativeTArrival(mode) && restored.sAssets == nil && restored.IsNativeXAPTransparent()) {
 				var got []byte
 				var err error
-				if r.mode == wire.PrivacyModeSemi && m.hasDevBTCNativeMStorage() {
+				if mode == wire.PrivacyModeFull || mode == wire.PrivacyModeSemi {
 					got, err = serializeUtxoEntryForNative(dbTx, restored, m)
 				} else {
 					got, err = serializeUtxoEntryScoped(dbTx, restored)
@@ -670,14 +884,14 @@ func checkDevNativeDetachOut(dbTx database.Tx, utxos database.Bucket, r *devBTCN
 					return nil
 				}
 			}
-			return devBTCNativeMCorruption("canonical M R:0 is absent or mismatched in the detach view")
+			return devBTCNativeMCorruption("canonical native registration output is absent or mismatched in the detach view")
 		}
 	}
 	key := outpointKey(id)
 	same := bytes.Equal(utxos.Get(*key), want)
 	recycleOutpointKey(key)
 	if !same {
-		return devBTCNativeMCorruption("canonical R:0 is absent or mismatched")
+		return devBTCNativeMCorruption("canonical native registration output is absent or mismatched")
 	}
 	return nil
 }
@@ -686,12 +900,21 @@ func (b *BlockChain) dbDisconnectDevBTCNativeM(dbTx database.Tx, node *blockNode
 	if b.isDevETHNativeTLocalBlock(block) {
 		return devBTCNativeMCorruption("native ETH T local spend requires its paired disconnect")
 	}
-	if hasDevTD3Block(block.MsgBlock()) {
+	if b.devBTCNativeM.hasDevTD3Block(block) {
 		// The commit remains available to the validated journal reader
 		// throughout this update. The caller deletes the marker at the end.
 		return b.dbCheckDevTD3Commit(dbTx, node, block)
 	}
 	if hasDevMToTBlock(block.MsgBlock()) {
+		if b.devBTCNativeM.hasIndexedNativeSpendBlock(block.MsgBlock()) {
+			marker, err := dbReadDevMToTRecord(dbTx)
+			if err != nil {
+				return err
+			}
+			if marker == nil || marker.block != *block.Hash() {
+				return b.checkCommittedIndexedNativeBlock(dbTx, node, block, nil, true)
+			}
+		}
 		if err := b.dbCheckDevMToTCommit(dbTx, node, block, nil, true); err != nil {
 			return err
 		}
@@ -699,7 +922,20 @@ func (b *BlockChain) dbDisconnectDevBTCNativeM(dbTx database.Tx, node *blockNode
 		// source-spend ownership are not released by detaching the spend.
 		return dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket).Delete(devMToTCommitKey)
 	}
-	p, err := b.dbCommittedDevBTCNativeM(dbTx, node, block, true)
+	var p *devXAPCombinedBlock
+	var err error
+	m := b.devBTCNativeM
+	if m.hasIndexedNativeSpendBlock(block.MsgBlock()) {
+		if err := b.checkCommittedIndexedNativeBlock(dbTx, node, block, nil, true); err != nil {
+			return err
+		}
+		if !m.indexedETHInbound() || !m.hasIndexedAnchors(block.MsgBlock()) {
+			return nil
+		}
+		p, err = b.dbCommittedNativeArrivals(dbTx, node, block, true, nil)
+	} else {
+		p, err = b.dbCommittedDevBTCNativeM(dbTx, node, block, true)
+	}
 	if err != nil || p == nil {
 		return err
 	}

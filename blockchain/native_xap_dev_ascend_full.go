@@ -13,12 +13,14 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/amount"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
+	btcwire "github.com/btcsuite/btcd/wire"
 )
 
-const (
-	devASCENDFullURL        = "http://xap-dev-ascend.invalid/btc-ascend/full-source"
-	devASCENDFullSlottedURL = "http://xap-dev-ascend.invalid/btc-ascend/full-source-slotted/v1"
-)
+const devASCENDFullSlottedURL = "http://xap-dev-ascend.invalid/btc-ascend/full-source-slotted/v1"
 
 type devASCENDFullOutput struct {
 	Index      uint32 `json:"index"`
@@ -42,6 +44,7 @@ type devASCENDFullReply struct {
 	RawBlock      []byte                     `json:"raw_block"`
 	WitnessTxID   string                     `json:"witness_txid"`
 	XAPTxID       string                     `json:"xap_txid"`
+	Base          []byte                     `json:"base"`
 	Output        devASCENDFullOutput        `json:"output"`
 	Change        *devASCENDOutput           `json:"change"`
 	BitcoinFeeSat int64                      `json:"bitcoin_fee_sat"`
@@ -58,26 +61,16 @@ type devASCENDFullSourceEvidence struct {
 	spends    []wire.OutPoint // proved subset also matched against literal BTC vins
 }
 
-func (c *devASCENDClient) prepareFull(ctx context.Context, host btchash.Hash) (devASCENDFullSourceEvidence, error) {
-	return c.prepareFullForManifest(ctx, host, nil)
-}
-
 func (c *devASCENDClient) prepareFullForManifest(ctx context.Context, host btchash.Hash,
 	f *devBTCNativeFVerifiedManifest) (devASCENDFullSourceEvidence, error) {
 
 	var zero devASCENDFullSourceEvidence
-	endpoint := devASCENDFullURL
-	if f != nil {
-		if c == nil || c.request.Chain != devASCENDBTC || f.instance != c.request.Instance ||
-			f.btcGenesis != c.request.Genesis || hex.EncodeToString(f.universe[:]) != c.universe {
-			return zero, errDevASCENDUnavailable
-		}
-		// A verified manifest requires the paired source route. An error
-		// or missing route must not retry against the legacy source.
-		endpoint = devASCENDFullSlottedURL
+	if f == nil || c == nil || c.request.Chain != devASCENDBTC || f.instance != c.request.Instance ||
+		f.btcGenesis != c.request.Genesis || hex.EncodeToString(f.universe[:]) != c.universe {
+		return zero, errDevASCENDUnavailable
 	}
 	var reply devASCENDFullReply
-	query, err := c.fetchSource(ctx, host, endpoint, &reply)
+	query, err := c.fetchSource(ctx, host, devASCENDFullSlottedURL, &reply)
 	if err != nil || reply.devASCENDRequest != query || reply.Universe != c.universe || !reply.validProjection() {
 		return zero, errDevASCENDUnavailable
 	}
@@ -86,14 +79,114 @@ func (c *devASCENDClient) prepareFullForManifest(ctx context.Context, host btcha
 	// full XAP creation proof, original authorization and source fees.
 	tx, w, ok := checkDevASCENDOriginal(reply.RawBlock, reply.BlockHash, reply.ParentHash, reply.TxIndex, reply.CarrierIndex, host)
 	if !ok || w.String() != reply.WitnessTxID || ctx.Err() != nil ||
-		(reply.Change != nil && !matchesDevASCENDPhysicalOutput(tx, reply.CarrierIndex, reply.Change)) {
+		!matchesDevASCENDFullBase(tx, &reply, f) {
 		return zero, errDevASCENDUnavailable
 	}
 	spends, ok := matchDevASCENDSemiSourceSpends(tx, chainhash.Hash(host), reply.SourceSpends)
 	if !ok || ctx.Err() != nil {
 		return zero, errDevASCENDUnavailable
 	}
+	// Every proved source spend must match the complete XAP input vector,
+	// not merely an arbitrary subset of the physical Bitcoin inputs.
+	base, err := xwire.ParseBase(reply.Base, devBTCNativeManifestMaxActionBytes, false)
+	if err != nil || len(base.TxIn) != len(spends) {
+		return zero, errDevASCENDUnavailable
+	}
+	remaining := make(map[wire.OutPoint]struct{}, len(spends))
+	for _, id := range spends {
+		remaining[id] = struct{}{}
+	}
+	for _, in := range base.TxIn {
+		id := wire.OutPoint{Hash: chainhash.Hash(in.PreviousOutPoint.Hash), Index: in.PreviousOutPoint.Index}
+		if _, ok := remaining[id]; !ok {
+			return zero, errDevASCENDUnavailable
+		}
+		delete(remaining, id)
+	}
 	return devASCENDFullSourceEvidence{reply: reply, hostID: host, witnessID: w, spends: spends}, nil
+}
+
+// Rebuild the source Base from the literal BTC carrier and payouts, binding
+// the F receiver, original P and the enrolled target ChainSlot. Precisions
+// still come from the held source registry (the Base carries those claims).
+// This is an independent byte/identity check, not independent verification
+// of the registry, canonical ancestry or Groth16 proof.
+func matchesDevASCENDFullBase(host *btcwire.MsgTx, reply *devASCENDFullReply, f *devBTCNativeFVerifiedManifest) bool {
+	if host == nil || reply == nil || f == nil {
+		return false
+	}
+	const limit = devBTCNativeManifestMaxActionBytes
+	ctx := envelope.Context{Universe: f.universe, Chain: devASCENDBTC}
+	base, err := xwire.ParseBase(reply.Base, limit, false)
+	if err != nil || base.Context != ctx || len(base.TxOut) == 0 || len(base.TxOut) > 2 ||
+		uint64(reply.Output.Index) >= uint64(len(base.TxOut)) {
+		return false
+	}
+	precisions := make(map[string]uint8)
+	for _, out := range base.TxOut {
+		for _, a := range out.Assets {
+			if a.Amount.Precision < 0 || a.Amount.Precision > 38 {
+				return false
+			}
+			p := uint8(a.Amount.Precision)
+			if old, ok := precisions[a.Name.Ticker]; ok && old != p {
+				return false
+			}
+			precisions[a.Name.Ticker] = p
+		}
+	}
+	mixed, err := txcore.ReadBTCFullCreation(host, reply.CarrierIndex, ctx, host.TxHash(),
+		map[byte]uint32{f.spendChainSlot: devASCENDSN}, precisions, limit)
+	if err != nil || mixed.TxID().String() != reply.XAPTxID || !bytes.Equal(mixed.Base(), reply.Base) {
+		return false
+	}
+	fee, _, err := amount.ReadU128(base.TxData)
+	if err != nil || fee == nil || fee.String() != reply.XAPFee {
+		return false
+	}
+	routes := mixed.Outputs()
+	if len(routes) != len(base.TxOut) {
+		return false
+	}
+	var changeSeen bool
+	for i, out := range base.TxOut {
+		route := routes[i]
+		if uint32(i) == reply.Output.Index {
+			o := reply.Output
+			if route.Physical || route.ID.Index != o.Index || o.SpendChain != devASCENDSN ||
+				out.SAssets == nil || out.SAssets.Mode != xwire.PrivacyModeFull ||
+				out.SAssets.SpendChain != uint32(f.spendChainSlot) {
+				return false
+			}
+			commitment, err := xwire.ExtractNativeXAPFullLock(out.PkScript)
+			if err != nil || !bytes.Equal(commitment[:], o.Commitment) {
+				return false
+			}
+			ephemeral, ciphertext, tag, err := xwire.UnpackNativeXAPFullRecovery(out.SAssets.Recovery, limit)
+			if err != nil || !bytes.Equal(ephemeral[:], o.Ephemeral) ||
+				!bytes.Equal(ciphertext, o.Ciphertext) || !bytes.Equal(tag[:], o.Tag) {
+				return false
+			}
+			continue
+		}
+		change := reply.Change
+		if changeSeen || change == nil || !route.Physical || change.TxID != route.ID.Hash.String() ||
+			change.Index != route.ID.Index || !bytes.Equal(change.Lock, route.PkScript) ||
+			out.SAssets != nil {
+			return false
+		}
+		desc := txcore.TransparentOutputDescriptor(base, i)
+		if len(desc.PublicAssets) != len(change.Assets) {
+			return false
+		}
+		for j, a := range desc.PublicAssets {
+			if a.Ticker != change.Assets[j].Ticker || a.Amount == nil || a.Amount.String() != change.Assets[j].Amount {
+				return false
+			}
+		}
+		changeSeen = true
+	}
+	return changeSeen == (reply.Change != nil)
 }
 
 func (b *devASCENDFullReply) validProjection() bool {
@@ -101,6 +194,7 @@ func (b *devASCENDFullReply) validProjection() bool {
 		!devASCENDID(b.WitnessTxID) || !devASCENDID(b.XAPTxID) || b.HostTxID == b.XAPTxID ||
 		b.Height == 0 || b.Height > devASCENDMaxHeight || b.TxIndex == 0 || b.TxIndex >= 1<<16-1 || b.CarrierIndex >= 1<<18 ||
 		b.BitcoinFeeSat < 0 || b.BitcoinFeeSat > btcutil.MaxSatoshi || !devASCENDPositiveUnits(b.XAPFee) ||
+		len(b.Base) == 0 || len(b.Base) > devBTCNativeManifestMaxActionBytes ||
 		b.InputMaturity == nil || !b.Fence.coversBTCASCEND(b.Instance, b.Height, b.BlockHash) {
 		return false
 	}
@@ -151,18 +245,7 @@ func (p devBTCFullASCENDPreparation) matchesCandidateSNFull(candidate *wire.MsgT
 	return candidate.Serialize(&serialized) == nil && bytes.Equal(serialized.Bytes(), p.raw)
 }
 
-// prepareDevBTCFullInbound is an explicit read/preparation entry, outside
-// chain, pool and database locks. The caller pins the F source instance in
-// the client; no other route or legacy path may substitute for this one.
-func prepareDevBTCFullInbound(ctx context.Context, client *devASCENDClient,
-	target wire.NativeXAPContext, version int32, candidateBytes []byte, expectedR chainhash.Hash) (devBTCFullASCENDPreparation, error) {
-
-	return prepareDevBTCFullInboundForManifest(ctx, client, target, version, candidateBytes, expectedR, nil)
-}
-
-// The manifest selects the paired source route and local FE projection.
-// Both routes authenticate the original commitment and recovery under the
-// same pinned BTC evidence contract.
+// Reconstruct the candidate using only the verified manifest slot and source.
 func prepareDevBTCFullInboundForManifest(ctx context.Context, client *devASCENDClient,
 	target wire.NativeXAPContext, version int32, candidateBytes []byte, expectedR chainhash.Hash,
 	f *devBTCNativeFVerifiedManifest) (devBTCFullASCENDPreparation, error) {
@@ -207,12 +290,7 @@ func prepareDevBTCFullInboundForManifest(ctx context.Context, client *devASCENDC
 		Commitment: ([32]byte)(o.Commitment), Ephemeral: ([32]byte)(o.Ephemeral),
 		Ciphertext: o.Ciphertext, Tag: ([32]byte)(o.Tag),
 	}
-	var exact *wire.NativeXAPFrame
-	if f != nil {
-		exact, err = wire.EncodeNativeXAPBTCFullLocalBase(target, version, f.spendChainSlot, ascend, selected, MaxBlockBaseSize)
-	} else {
-		exact, err = wire.EncodeNativeXAPBTCFullBase(target, version, ascend, selected, MaxBlockBaseSize)
-	}
+	exact, err := wire.EncodeNativeXAPBTCFullLocalBase(target, version, f.spendChainSlot, ascend, selected, MaxBlockBaseSize)
 	if err != nil || !bytes.Equal(raw, exact.FullBytes()) || ctx.Err() != nil {
 		return zero, errDevASCENDUnavailable
 	}

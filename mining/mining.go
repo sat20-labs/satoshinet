@@ -605,6 +605,7 @@ func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includ
 	blockTxns := make([]*btcutil.Tx, 0, len(sourceTxns))
 	blockTxns = append(blockTxns, coinbaseTx)
 	blockUtxos := blockchain.NewUtxoViewpoint()
+	blockUtxos.SetBestHash(&best.Hash)
 
 	// dependers is used to track transactions which depend on another
 	// transaction in the source pool.  This, in conjunction with the
@@ -636,15 +637,21 @@ mempoolLoop:
 		// A block can't have more than one coinbase or contain
 		// non-finalized transactions.
 		tx := txDesc.Tx
-		if g.chainParams.Net == wire.RegNet && common.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
-			if includeDevXAP && g.chain.DevXAPCombinedEnabled() && g.chainParams.POSV2Active(nextBlockHeight) {
+		_, ethAnchor := common.DevETHXAPAscendHint(tx.MsgTx())
+		_, btcAnchor := common.DevBTCXAPAscendHint(tx.MsgTx())
+		nativeAnchor := ethAnchor || btcAnchor && tx.MsgTx().IsNativeXAP()
+		if g.chainParams.Net == wire.RegNet && (nativeAnchor || common.IsDevBTCETHCombinedMetadata(tx.MsgTx()) || common.IsDevETHBTCCombinedMetadata(tx.MsgTx())) {
+			if includeDevXAP && (nativeAnchor || g.chain.DevXAPCombinedEnabled()) && g.chainParams.POSV2Active(nextBlockHeight) {
 				devXAPRegistrations = append(devXAPRegistrations, tx)
 			}
 			continue // never use legacy Anchor parsing or fee policy
 		}
 		// Reject unprepared XAP registration candidates before invoking
 		// legacy Anchor source lookup, dependency selection or fee policy.
-		if common.HasDevXAPCombinedHint(tx.MsgTx()) || common.HasXAPDescendD3Hint(tx.MsgTx()) {
+		semiExit := txscript.NativeSemiD3(tx.MsgTx())
+		transparentExit := txscript.NativeTransparentD3(tx.MsgTx())
+		if common.HasDevXAPCombinedHint(tx.MsgTx()) ||
+			common.HasXAPDescendD3Hint(tx.MsgTx()) && !transparentExit && !semiExit && !tx.MsgTx().IsNativeXAPFullMove() {
 			continue
 		}
 		if !contractsActive && contractapi.IsContractTx(tx.MsgTx(), contractPrefix) {
@@ -763,6 +770,7 @@ mempoolLoop:
 	blockSigOpCost := coinbaseSigOpCost
 	totalFees := int64(0)
 	totalFeeAssets := wire.TxAssets{}
+	withdrawn := make(map[uint32]bool)
 
 	// Query the version bits state to see if segwit has been activated, if
 	// so then this means that we'll include any transactions with witness
@@ -782,6 +790,10 @@ mempoolLoop:
 		// depending on the sort order) transaction.
 		prioItem := heap.Pop(priorityQueue).(*txPrioItem)
 		tx := prioItem.tx
+		withdrawSource, withdraw := txscript.NativeXAPWithdrawSource(tx.MsgTx())
+		if withdraw && withdrawn[withdrawSource] {
+			continue
+		}
 		if g.policy.ContractResultBuilder != nil && prioItem.contractTx &&
 			prioItem.contractTxType == contractcommon.TxTypeResult {
 
@@ -848,13 +860,22 @@ mempoolLoop:
 
 		// Enforce maximum signature operation cost per block.  Also
 		// check for overflow.
-		sigOpCost, err := blockchain.GetSigOpCost(tx, false,
-			blockUtxos, true, segwitActive)
-		if err != nil {
-			log.Debugf("Skipping tx %s due to error in "+
-				"GetSigOpCost: %v", tx.Hash(), err)
-			logSkippedDeps(tx, deps)
-			continue
+		// Native inputs use their dedicated proof/signature verifier. Do
+		// not interpret their commitment locks or native witnesses as
+		// legacy script programs. Defer their cost until the checked
+		// parent-bound result is installed below, as block validation does.
+		native := tx.MsgTx().IsNativeXAP()
+		var sigOpCost int
+		if !native {
+			var err error
+			sigOpCost, err = blockchain.GetSigOpCost(tx, false,
+				blockUtxos, true, segwitActive)
+			if err != nil {
+				log.Debugf("Skipping tx %s due to error in "+
+					"GetSigOpCost: %v", tx.Hash(), err)
+				logSkippedDeps(tx, deps)
+				continue
+			}
 		}
 		if blockSigOpCost+int64(sigOpCost) < blockSigOpCost ||
 			blockSigOpCost+int64(sigOpCost) > blockchain.MaxBlockSigOpsCost {
@@ -899,6 +920,26 @@ mempoolLoop:
 		if prioItem.protocolFeeCandidate {
 			if err := blockchain.CheckTransactionSanity(tx); err != nil {
 				log.Debugf("Skipping invalid protocol candidate %s: %v", tx.Hash(), err)
+				logSkippedDeps(tx, deps)
+				continue
+			}
+		}
+		if native {
+			install, err := g.chain.PrepareIndexedNativeSpend(tx)
+			if err != nil {
+				log.Debugf("Skipping native candidate %s: %v", tx.Hash(), err)
+				continue
+			}
+			if err := install(blockUtxos, nextBlockHeight); err != nil {
+				log.Debugf("Skipping native candidate %s: %v", tx.Hash(), err)
+				continue
+			}
+			// Match the checked-native branch in checkConnectBlock:
+			// count script bytes, not legacy prevout witness operations.
+			sigOpCost, err = blockchain.GetSigOpCost(tx, true, blockUtxos, true, segwitActive)
+			if err != nil || blockSigOpCost+int64(sigOpCost) < blockSigOpCost ||
+				blockSigOpCost+int64(sigOpCost) > blockchain.MaxBlockSigOpsCost {
+				log.Debugf("Skipping native candidate %s due to signature operation cost", tx.Hash())
 				logSkippedDeps(tx, deps)
 				continue
 			}
@@ -948,7 +989,10 @@ mempoolLoop:
 		// Cached descriptors can order candidates, but never determine
 		// fee sufficiency or a protocol exemption.
 		prioItem.fee = validatedFee
-		if shouldSkipLowFeeTx(prioItem, sortedByFee, blockPlusTxWeight, g.policy) {
+		// The native tariff was just checked against the actual input and
+		// output vectors. Do not apply the legacy sats-only fee floor to a
+		// valid native spend paid in GAS; fee assets remain separate below.
+		if !tx.MsgTx().IsNativeXAP() && shouldSkipLowFeeTx(prioItem, sortedByFee, blockPlusTxWeight, g.policy) {
 			log.Debugf("Skipping tx %s with validated fee %d below the template fee floor", tx.Hash(), validatedFee)
 			logSkippedDeps(tx, deps)
 			continue
@@ -968,12 +1012,21 @@ mempoolLoop:
 		// an entry for it to ensure any transactions which reference
 		// this one have it available as an input and can ensure they
 		// aren't double spending.
-		spendTransaction(blockUtxos, tx, nextBlockHeight)
+		if tx.MsgTx().IsNativeXAP() {
+			if err := blockUtxos.ConnectIndexedNativeTemplateSpend(tx, nextBlockHeight, g.chainParams); err != nil {
+				return nil, err
+			}
+		} else {
+			spendTransaction(blockUtxos, tx, nextBlockHeight)
+		}
 
 		// Add the transaction to the block, increment counters, and
 		// save the fees and signature operation counts to the block
 		// template.
 		blockTxns = append(blockTxns, tx)
+		if withdraw {
+			withdrawn[withdrawSource] = true
+		}
 		if prioItem.anchorFundingUtxo != "" {
 			anchorFundingUtxos[prioItem.anchorFundingUtxo] = tx.Hash()
 		}
@@ -1050,7 +1103,12 @@ mempoolLoop:
 			if !blockchain.IsDevXAPCombinedValidationError(err) {
 				return nil, err
 			}
-			g.dropDevXAPTemplateTx(tx)
+			if blockchain.ShouldDiscardDevXAPCombined(err) {
+				log.Debugf("Discarding XAP registration %s: %v", tx.Hash(), err)
+				g.dropDevXAPTemplateTx(tx)
+			} else {
+				log.Debugf("Deferring XAP registration %s: %v", tx.Hash(), err)
+			}
 			continue
 		}
 		// R is ordinary noncontract metadata. Keep it before the first
@@ -1141,7 +1199,7 @@ mempoolLoop:
 	block := btcutil.NewBlock(&msgBlock)
 	block.SetHeight(nextBlockHeight)
 	if err := g.chain.CheckConnectBlockTemplate(block); err != nil {
-		if selectedDevXAP != nil && blockchain.IsDevXAPCombinedValidationError(err) &&
+		if selectedDevXAP != nil && blockchain.ShouldDiscardDevXAPCombined(err) &&
 			g.chain.BestSnapshot().Hash == best.Hash {
 			g.dropDevXAPTemplateTx(selectedDevXAP)
 		}
@@ -1172,12 +1230,15 @@ func (g *BlkTmplGenerator) dropDevXAPTemplateTx(tx *btcutil.Tx) {
 // DiscardDevXAPTemplateRegistrations drops only development metadata
 // from a refused proposal's local pool. This writes no rejection cache.
 func (g *BlkTmplGenerator) DiscardDevXAPTemplateRegistrations(block *wire.MsgBlock) bool {
-	if !g.chain.DevXAPCombinedEnabled() || block == nil {
+	if block == nil {
 		return false
 	}
 	discarded := false
 	for _, tx := range block.Transactions {
-		if common.IsDevBTCETHCombinedMetadata(tx) {
+		_, ethAnchor := common.DevETHXAPAscendHint(tx)
+		_, btcAnchor := common.DevBTCXAPAscendHint(tx)
+		if ethAnchor || btcAnchor && tx.IsNativeXAP() || g.chain.DevXAPCombinedEnabled() &&
+			(common.IsDevBTCETHCombinedMetadata(tx) || common.IsDevETHBTCCombinedMetadata(tx)) {
 			g.dropDevXAPTemplateTx(btcutil.NewTx(tx))
 			discarded = true
 		}

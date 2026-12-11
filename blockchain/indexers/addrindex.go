@@ -724,8 +724,8 @@ func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
 	for txIdx, tx := range block.Transactions() {
 		mtx := tx.MsgTx()
 		if idx.chainParams.Net == wire.RegNet &&
-			(scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevBTCNativeMAnchorForLegacyIndex(mtx) ||
-				scommon.IsDevBTCNativeFAnchorForLegacyIndex(mtx) || scommon.IsDevBTCNativeTAnchorForLegacyIndex(mtx)) {
+			(scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevETHBTCCombinedMetadata(mtx) || scommon.IsNativeMAnchorForLegacyIndex(mtx) ||
+				scommon.IsNativeFAnchorForLegacyIndex(mtx) || scommon.IsDevBTCNativeTAnchorForLegacyIndex(mtx)) {
 			// These development XAP Anchors have no local spent output.
 			// Neither index a legacy address nor advance the STXO cursor.
 			continue
@@ -906,7 +906,7 @@ func (idx *AddrIndex) indexUnconfirmedAddresses(pkScript []byte, tx *btcutil.Tx)
 // This function is safe for concurrent access.
 func (idx *AddrIndex) AddUnconfirmedTx(tx *btcutil.Tx, utxoView *blockchain.UtxoViewpoint) {
 	if idx.chainParams.Net == wire.RegNet &&
-		(scommon.IsDevBTCNativeMAnchorForLegacyIndex(tx.MsgTx()) || scommon.IsDevBTCNativeFAnchorForLegacyIndex(tx.MsgTx()) ||
+		(scommon.IsNativeMAnchorForLegacyIndex(tx.MsgTx()) || scommon.IsNativeFAnchorForLegacyIndex(tx.MsgTx()) ||
 			scommon.IsDevBTCNativeTAnchorForLegacyIndex(tx.MsgTx())) {
 		return
 	}

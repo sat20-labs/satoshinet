@@ -70,7 +70,7 @@ func (b *BlockChain) readDevBTCNativeTD3Archive(n chainhash.Hash, universe [32]b
 	if tip == nil || tip.height < devTD3Height || m.target.Universe != universe || m.instance != instance || m.btcGenesis != genesis {
 		return nil, errDevBTCNativeMUnavailable
 	}
-	tip, err := b.devMToTLiveParentLocked(tip.height, tip.hash)
+	tip, err := b.nativeXAPLiveParentLocked(tip.height, tip.hash)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +80,7 @@ func (b *BlockChain) readDevBTCNativeTD3Archive(n chainhash.Hash, universe [32]b
 	}
 	var result *DevBTCNativeTD3ArchiveRead
 	err = b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, tip); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, tip); err != nil {
 			return err
 		}
 		r, err := dbReadDevTD3Record(dbTx, n, route)

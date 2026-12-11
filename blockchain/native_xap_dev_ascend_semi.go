@@ -19,6 +19,9 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 const devASCENDSemiURL = "http://xap-dev-ascend.invalid/btc-ascend/semi-source"
@@ -54,7 +57,7 @@ type devASCENDSemiReply struct {
 	CarrierIndex         uint32                     `json:"carrier_index"`
 	RawBlock             []byte                     `json:"raw_block"`
 	WitnessTxID          string                     `json:"witness_txid"`
-	XAPTxID              string                     `json:"xap_txid"`
+	Precisions           map[string]uint8           `json:"precisions"`
 	Output               devASCENDSemiOutput        `json:"output"`
 	Change               *devASCENDOutput           `json:"change"`
 	BitcoinFeeSat        int64                      `json:"bitcoin_fee_sat"`
@@ -69,6 +72,7 @@ type devASCENDSemiSourceEvidence struct {
 	reply     devASCENDSemiReply
 	hostID    btchash.Hash
 	witnessID btchash.Hash
+	hostTx    *btcwire.MsgTx
 	spends    []wire.OutPoint // exact, independently matched against original BTC inputs
 }
 
@@ -88,7 +92,7 @@ func (c *devASCENDClient) prepareSemi(ctx context.Context, host btchash.Hash) (d
 	if !ok || ctx.Err() != nil {
 		return zero, errDevASCENDUnavailable
 	}
-	return devASCENDSemiSourceEvidence{reply: reply, hostID: host, witnessID: w, spends: spends}, nil
+	return devASCENDSemiSourceEvidence{reply: reply, hostID: host, witnessID: w, hostTx: tx, spends: spends}, nil
 }
 
 // The proved source selects the complete bonded subset. Check every claimed
@@ -140,7 +144,7 @@ func devASCENDPositiveUnits(text string) bool {
 
 func (b *devASCENDSemiReply) validProjection() bool {
 	if b.Chain != devASCENDBTC || !devASCENDID(b.BlockHash) || !devASCENDID(b.ParentHash) ||
-		!devASCENDID(b.WitnessTxID) || !devASCENDID(b.XAPTxID) || b.HostTxID == b.XAPTxID ||
+		!devASCENDID(b.WitnessTxID) || b.Precisions == nil ||
 		b.Height == 0 || b.Height > devASCENDMaxHeight || b.TxIndex == 0 ||
 		b.TxIndex >= 1<<16-1 || b.CarrierIndex >= 1<<18 ||
 		b.BitcoinFeeSat < 0 || b.BitcoinFeeSat > btcutil.MaxSatoshi || !devASCENDPositiveUnits(b.XAPFee) ||
@@ -157,8 +161,8 @@ func (b *devASCENDSemiReply) validProjection() bool {
 		}
 	}
 	o := b.Output
-	if o.Index >= 2 || (b.Change == nil && o.Index != 0) || o.SpendChain != devASCENDSN ||
-		o.Group != 0 || o.EntryCount <= 0 || len(o.PaymentCommitment) != sha256.Size ||
+	if o.Index >= envelope.MaxTxOutputs || o.SpendChain != devASCENDSN ||
+		o.Group >= envelope.MaxTxOutputs || o.EntryCount <= 0 || len(o.PaymentCommitment) != sha256.Size ||
 		len(o.EncryptionKey) != 32 || len(o.Commitment) != 32 || len(o.Ephemeral) != 32 ||
 		len(o.Tag) != 32 || len(o.Ciphertext) == 0 || len(o.Ciphertext) > wire.MaxBlockPayload {
 		return false
@@ -168,13 +172,22 @@ func (b *devASCENDSemiReply) validProjection() bool {
 			!btcscript.IsPayToTaproot(change.Lock) || len(change.Assets) == 0 {
 			return false
 		}
+		if len(b.Precisions) != len(change.Assets) {
+			return false
+		}
 		var lastTicker string
 		for _, a := range change.Assets {
+			precision, found := b.Precisions[a.Ticker]
+			if !found || precision > 38 {
+				return false
+			}
 			if !devASCENDTicker(a.Ticker) || a.Ticker <= lastTicker || !devASCENDPositiveUnits(a.Amount) {
 				return false
 			}
 			lastTicker = a.Ticker
 		}
+	} else if len(b.Precisions) != 0 {
+		return false
 	}
 	return true
 }
@@ -201,22 +214,7 @@ func (p devBTCSemiASCENDPreparation) matchesCandidateSNFull(candidate *wire.MsgT
 	return err == nil && frame.TxID() == p.native.Hash && frame.WitnessID() == p.native.Hash
 }
 
-// prepareDevBTCSemiInbound is the dormant native M preparation entry point.
-// It must run outside chain, mempool and database locks. The injected source
-// vouches for the proof and fees at its fenced view, while this side checks
-// literal BTC evidence and rebuilds the complete native candidate. A later
-// gate must additionally pin the target parent and recheck source freshness,
-// maturity, duplicate registration and the durable state transition.
-func prepareDevBTCSemiInbound(ctx context.Context, client *devASCENDClient,
-	target wire.NativeXAPContext, version int32, candidateBytes []byte, expectedR chainhash.Hash) (devBTCSemiASCENDPreparation, error) {
-
-	return prepareDevBTCSemiInboundWithCodec(ctx, client, target, version, candidateBytes, expectedR, devBTCSemiFrameCodec{
-		parse:   wire.ParseNativeXAPBTCInboundMBase,
-		rebuild: wire.NewNativeXAPBTCInboundMBase,
-		encode:  wire.EncodeNativeXAPBTCInboundMBase,
-	})
-}
-
+// Prepare the exact candidate with the codec selected by the verified instance.
 func prepareDevBTCSemiInboundWithCodec(ctx context.Context, client *devASCENDClient,
 	target wire.NativeXAPContext, version int32, candidateBytes []byte, expectedR chainhash.Hash,
 	codec devBTCSemiFrameCodec) (devBTCSemiASCENDPreparation, error) {
@@ -267,6 +265,9 @@ func prepareDevBTCSemiInboundWithCodec(ctx context.Context, client *devASCENDCli
 		return zero, errDevASCENDUnavailable
 	}
 	selected := source.reply.Output
+	if selected.Index >= 2 || source.reply.Change == nil && selected.Index != 0 || selected.Group != 0 {
+		return zero, errDevASCENDUnavailable
+	}
 	if sha256.Sum256(pkScript) != ([sha256.Size]byte)(selected.PaymentCommitment) {
 		return zero, errDevASCENDUnavailable
 	}
@@ -283,10 +284,54 @@ func prepareDevBTCSemiInboundWithCodec(ctx context.Context, client *devASCENDCli
 		return zero, errDevASCENDUnavailable
 	}
 
-	p, err := chainhash.NewHashFromStr(source.reply.XAPTxID)
+	// P is derived from the original witnessed host and the actual
+	// candidate script, not a compact source projection. The registry
+	// precisions remain scoped to the existing isolated source proof.
+	mixed, err := txcore.ReadBTCMixedTransfer(source.hostTx, source.reply.CarrierIndex,
+		envelope.Context{Universe: target.Universe, Chain: devASCENDBTC}, source.hostID, wire.MaxBlockPayload)
 	if err != nil {
 		return zero, errDevASCENDUnavailable
 	}
+	// The authenticated source endpoint identifies the bonded input
+	// set, but all of its members must occur in the literal carrier.
+	inputs := mixed.Inputs()
+	if len(inputs) != len(source.spends) {
+		return zero, errDevASCENDUnavailable
+	}
+	bonded := make(map[wire.OutPoint]struct{}, len(source.spends))
+	for _, in := range source.spends {
+		bonded[in] = struct{}{}
+	}
+	for _, in := range inputs {
+		id := wire.OutPoint{Hash: chainhash.Hash(in.Hash), Index: in.Index}
+		if _, ok := bonded[id]; !ok {
+			return zero, errDevASCENDUnavailable
+		}
+		delete(bonded, id)
+	}
+	base, originalID, err := mixed.ReconstructSemiBase(pkScript, map[byte]uint32{codec.slot: devASCENDSN},
+		source.reply.Precisions, wire.MaxBlockPayload)
+	if err != nil || originalID == (envelope.TxID{}) {
+		return zero, errDevASCENDUnavailable
+	}
+	// Bind the actual receiving output (including recovery and slot) to
+	// the original carrier, not merely to the endpoint's projected fields.
+	originalTx, err := xwire.ParseBase(base, wire.MaxBlockPayload, false)
+	if err != nil || uint64(selected.Index) >= uint64(len(originalTx.TxOut)) {
+		return zero, errDevASCENDUnavailable
+	}
+	// The hosted Base carries the commitment; the actual native output
+	// must reveal its preimage. Compare all other output fields unchanged.
+	originalOut := *originalTx.TxOut[selected.Index]
+	payment := sha256.Sum256(candidate.TxOut[0].PkScript)
+	if !bytes.Equal(originalOut.PkScript, payment[:]) {
+		return zero, errDevASCENDUnavailable
+	}
+	originalOut.PkScript = candidate.TxOut[0].PkScript
+	if !equalNativeSpendOutput(&originalOut, candidate.TxOut[0]) {
+		return zero, errDevASCENDUnavailable
+	}
+	p := chainhash.Hash(originalID)
 	block, err := chainhash.NewHashFromStr(source.reply.BlockHash)
 	if err != nil {
 		return zero, errDevASCENDUnavailable
@@ -294,7 +339,7 @@ func prepareDevBTCSemiInboundWithCodec(ctx context.Context, client *devASCENDCli
 	return devBTCSemiASCENDPreparation{
 		native: wire.OutPoint{Hash: expectedR, Index: 0},
 		original: nativeXAPOriginal{
-			outpoint:   wire.OutPoint{Hash: *p, Index: selected.Index},
+			outpoint:   wire.OutPoint{Hash: p, Index: selected.Index},
 			birth:      wire.NativeXAPContext{Universe: target.Universe, ExecChain: sourceChain},
 			spendChain: target.ExecChain,
 			hostTxID:   chainhash.Hash(source.hostID),
@@ -306,4 +351,71 @@ func prepareDevBTCSemiInboundWithCodec(ctx context.Context, client *devASCENDCli
 		version: version,
 		encode:  codec.encode,
 	}, nil
+}
+
+func prepareDevBTCMixedMAnchor(ctx context.Context, c *devASCENDClient, target wire.NativeXAPContext,
+	version int32, slot devBTCNativeMCandidate) (devBTCSemiASCENDPreparation, error) {
+	var zero devBTCSemiASCENDPreparation
+	localSlot, err := xwire.ResolveChainSlot(slot.btcMSlots, devASCENDSN)
+	if err != nil || c == nil || slot.mode != wire.PrivacyModeSemi {
+		return zero, errDevASCENDUnavailable
+	}
+	tx, frame, err := wire.ParseNativeInboundMBase(slot.raw, target, version, localSlot, wire.MaxBlockPayload)
+	if err != nil || frame.TxID() != slot.id || frame.WitnessID() != slot.id {
+		return zero, errDevASCENDUnavailable
+	}
+	h, ok := sindexer.DevBTCXAPAscendHint(tx)
+	if !ok || h != slot.host {
+		return zero, errDevASCENDUnavailable
+	}
+	loc, err := hex.AppendDecode([]byte{0, byte(envelope.Regtest)}, []byte(h.String()))
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	ascend, err := sindexer.EncodePureXAPAscendScript(loc)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	canonical, err := wire.NewNativeBTCMixedMBase(target, version, ascend, localSlot, tx.TxOut, wire.MaxBlockPayload)
+	if err != nil || !bytes.Equal(canonical.BaseBytes(), slot.raw) {
+		return zero, errDevASCENDUnavailable
+	}
+	source, err := c.prepareSemi(ctx, btchash.Hash(h))
+	if err != nil {
+		return zero, err
+	}
+	xctx := envelope.Context{Universe: target.Universe, Chain: devASCENDBTC}
+	mixed, err := txcore.ReadBTCMixedTransfer(source.hostTx, source.reply.CarrierIndex, xctx, source.hostID, wire.MaxBlockPayload)
+	if err != nil || !mixed.IsSemiMixedExport() || len(mixed.Inputs()) != len(source.spends) {
+		return zero, errDevASCENDUnavailable
+	}
+	for i, input := range mixed.Inputs() {
+		if input.Hash != btchash.Hash(source.spends[i].Hash) || input.Index != source.spends[i].Index {
+			return zero, errDevASCENDUnavailable
+		}
+	}
+	_, p, err := mixed.ReconstructSemiBase(nil, slot.btcMSlots, source.reply.Precisions, wire.MaxBlockPayload)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	original, err := envelope.Decode(mixed.ProofCarrier(), wire.MaxBlockPayload)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	body, err := txcore.DecodeTieredTransfer(original.Data, wire.MaxBlockPayload)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	receipts, err := txcore.CheckBTCAnchorOutputs(body, tx.TxOut, localSlot, wire.MaxBlockPayload)
+	if err != nil || len(receipts) == 0 || receipts[0].Ordinal != source.reply.Output.Index {
+		return zero, errDevASCENDUnavailable
+	}
+	block, err := chainhash.NewHashFromStr(source.reply.BlockHash)
+	if err != nil || ctx.Err() != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	return devBTCSemiASCENDPreparation{native: wire.OutPoint{Hash: slot.id}, source: source,
+		original: nativeXAPOriginal{outpoint: wire.OutPoint{Hash: chainhash.Hash(p), Index: source.reply.Output.Index},
+			birth: wire.NativeXAPContext{Universe: target.Universe, ExecChain: [2]byte{0, 2}}, spendChain: target.ExecChain,
+			hostTxID: chainhash.Hash(source.hostID), height: uint32(source.reply.Height), blockHash: *block}}, nil
 }

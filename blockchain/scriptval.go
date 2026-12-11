@@ -276,6 +276,10 @@ func ValidateTxScriptsAtHeight(tx *btcutil.Tx, utxoView *UtxoViewpoint,
 	flags txscript.ScriptFlags, sigCache *txscript.SigCache, hashCache *txscript.HashCache,
 	params *chaincfg.Params, height int32) error {
 
+	if tx.MsgTx().IsNativeXAP() {
+		if utxoView == nil { return ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error()) }
+		return utxoView.checkNativeXAPCheckedSpend(tx,height,utxoView.nativeSpends[*tx.Hash()])
+	}
 	return validateTxScripts(tx, utxoView, flags, sigCache, hashCache, contractSpendPrefix(params, height))
 }
 
@@ -348,6 +352,15 @@ func checkLegacyScriptInputTypes(tx *wire.MsgTx, view *UtxoViewpoint) error {
 func checkBlockScripts(block *btcutil.Block, utxoView *UtxoViewpoint,
 	scriptFlags txscript.ScriptFlags, sigCache *txscript.SigCache,
 	hashCache *txscript.HashCache, params *chaincfg.Params) error {
+	return checkBlockScriptsWithNativeSpends(block, utxoView, scriptFlags, sigCache, hashCache, params, nil)
+}
+
+// Native spends already authenticated and connected by the transaction loop
+// must not be interpreted as legacy witness programs. The set is local to
+// that loop, not inferred from transaction type or supplied by a peer.
+func checkBlockScriptsWithNativeSpends(block *btcutil.Block, utxoView *UtxoViewpoint,
+	scriptFlags txscript.ScriptFlags, sigCache *txscript.SigCache,
+	hashCache *txscript.HashCache, params *chaincfg.Params, nativeApplied map[*btcutil.Tx]bool) error {
 
 	// First determine if segwit is active according to the scriptFlags. If
 	// it isn't then we don't need to interact with the HashCache.
@@ -361,6 +374,12 @@ func checkBlockScripts(block *btcutil.Block, utxoView *UtxoViewpoint,
 	}
 	txValItems := make([]*txValidateItem, 0, numInputs)
 	for _, tx := range block.Transactions() {
+		if nativeApplied[tx] {
+			if !tx.MsgTx().IsNativeXAP() {
+				return AssertError("non-native transaction in authenticated native spend set")
+			}
+			continue
+		}
 		// CheckTransactionInputs validates the Anchor. Its synthetic input
 		// has no previous output for ordinary witness sighash calculation.
 		if IsAnchorTx(tx.MsgTx()) {

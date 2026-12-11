@@ -84,19 +84,18 @@ func checkDevNativeTBTCOrdinaryBalance(expected wire.NativeXAPContext, registrat
 	if prior == nil || prior.Value != 0 || prior.SAssets != nil || len(prior.Assets) == 0 || len(prior.Assets) != len(previous.Assets) {
 		return wire.ErrInvalidNativeXAPFrame
 	}
-	btcChain := [2]byte{0, expected.ExecChain[1]}
 	refs := make(map[wire.AssetName]nativeXAPDeploymentRef, len(prior.Assets))
 	precisions := make(map[string]uint8, len(prior.Assets))
 	for _, asset := range prior.Assets {
 		r, ok := previous.Assets[asset.Name]
-		if !ok || r.Deployment.Chain != btcChain {
+		if !ok || !validNativeXAPDeploymentChain(r.Deployment.Chain, expected.ExecChain[1]) {
 			return wire.ErrInvalidNativeXAPFrame
 		}
 		hash, err := chainhash.NewHashFromStr(r.Deployment.HostTxID)
 		if err != nil || *hash == (chainhash.Hash{}) || hash.String() != r.Deployment.HostTxID {
 			return wire.ErrInvalidNativeXAPFrame
 		}
-		ref := nativeXAPDeploymentRef{name: asset.Name, precision: r.Precision, hostChain: btcChain, hostTxID: *hash}
+		ref := nativeXAPDeploymentRef{name: asset.Name, precision: r.Precision, hostChain: r.Deployment.Chain, hostTxID: *hash}
 		refs[asset.Name], precisions[asset.Name.Ticker] = ref, ref.precision
 	}
 	project := func(o *wire.TxOut) ([]nativeXAPTransparentBasketEntry, error) {
@@ -127,5 +126,5 @@ func checkDevNativeTBTCOrdinaryBalance(expected wire.NativeXAPContext, registrat
 	return checkNativeXAPTransparentConservation(nativeXAPTransparentBaskets{
 		inputs:  []nativeXAPTransparentInputBasket{{previous: registration, entries: inputs}},
 		outputs: [][]nativeXAPTransparentBasketEntry{outputs},
-	}, btcChain)
+	}, expected.ExecChain[1])
 }

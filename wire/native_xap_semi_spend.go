@@ -13,17 +13,15 @@ const NativeXAPSemiSpendProofSize = 128
 
 const (
 	nativeXAPSemiSpendCountOffset = nativeXAPBaseHeaderSize + nativeXAPContextSize
-	nativeXAPSemiSpendMaxInputs   = 2 // one asset input, optionally one sats-only input
-	nativeXAPSemiSpendDefaultLen = 64
-	nativeXAPSemiSpendAll        = 0x01
-	nativeXAPSemiSpendMinStack   = 1 + 1 + nativeXAPSemiSpendDefaultLen // stack count, item length, signature
+	nativeXAPSemiSpendDefaultLen  = 64
+	nativeXAPSemiSpendAll         = 0x01
+	nativeXAPSemiSpendMinStack    = 1 + 1 + nativeXAPSemiSpendDefaultLen // stack count, item length, signature
 )
 
-// NativeXAPSemiSpendFull owns an isolated M-to-T Full frame and its original
-// input stacks. It is deliberately not a Message or MsgTx: serializing a
-// generic MsgTx could discard the transaction-wide proof. This type records
-// only syntax; the caller must resolve the actual mature native R:0 and
-// authenticate all signatures, the proof, and the transaction's effects.
+// NativeXAPSemiSpendFull owns a native semi-spend Full frame and its original
+// input stacks. This type records only syntax; the caller must resolve the
+// actual mature native inputs and authenticate all signatures, the proof,
+// and the transaction's effects. The common MsgTx retains the proof.
 type NativeXAPSemiSpendFull struct {
 	frame  *NativeXAPFrame
 	stacks []TxWitness
@@ -61,15 +59,15 @@ func ParseNativeXAPSemiSpendFull(raw []byte, expected NativeXAPContext, expected
 	if count == 0 || !expected.regtest() {
 		return nil, ErrInvalidNativeXAPFrame
 	}
-	minWitness := NativeXAPSemiSpendProofSize + count*nativeXAPSemiSpendMinStack
-	maxWitness := minWitness + count
+	minWitness := NativeXAPSemiSpendProofSize + count*nativeXAPSemiSpendMinStack - 32
+	maxWitness := NativeXAPSemiSpendProofSize + count*(nativeXAPSemiSpendMinStack+1)
 	r := bytes.NewReader(raw)
 	var tx *MsgTx
 	frame, err := ReadNativeXAPFrame(r, len(raw), func(version int32, core io.Reader) error {
 		if version != expectedVersion {
 			return ErrInvalidNativeXAPFrame
 		}
-		parsed, err := readNativeXAPBaseCore(core, version, len(raw)-nativeXAPBaseHeaderSize, false)
+		parsed, err := readNativeXAPBaseCoreWithOutputSyntax(core, version, len(raw)-nativeXAPBaseHeaderSize, false, nativeXAPOutputSyntax{stock: true})
 		if err != nil || !isNativeXAPSemiSpendBase(parsed, expected, count) {
 			return ErrInvalidNativeXAPFrame
 		}
@@ -111,16 +109,22 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	witnessLen := NativeXAPSemiSpendProofSize
+	fullTags := 0
 	for _, stack := range stacks {
-		if !isNativeXAPSemiSpendStack(stack) {
+		if isNativeXAPFTag(stack) {
+			fullTags++
+		} else if !isNativeXAPSemiSpendStack(stack) {
 			return nil, ErrInvalidNativeXAPFrame
 		}
 		witnessLen += 1 + 1 + len(stack[0])
 	}
+	if fullTags > 1 {
+		return nil, ErrInvalidNativeXAPFrame
+	}
 	if nativeXAPSemiSpendFramedSize(witnessLen) > maxBytes-len(base) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
-	tx, baseFrame, err := ParseNativeXAPTransparentBase(base, expected, expectedVersion, maxBytes)
+	tx, baseFrame, err := ParseNativeXAPSpendBase(base, expected, expectedVersion, maxBytes)
 	if err != nil || !isNativeXAPSemiSpendBase(tx, expected, count) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
@@ -134,7 +138,7 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 	baseCore := baseFrame.BaseBytes()[nativeXAPBaseHeaderSize:]
 	frame, err := BuildNativeXAPFrame(tx.Version, baseCore, witness, maxBytes,
 		func(version int32, core io.Reader) error {
-			_, err := readNativeXAPBaseCore(core, version, len(baseCore), false)
+			_, err := readNativeXAPBaseCoreWithOutputSyntax(core, version, len(baseCore), false, nativeXAPOutputSyntax{stock: true})
 			return err
 		})
 	if err != nil {
@@ -143,17 +147,19 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 	return newNativeXAPSemiSpendFull(tx, frame), nil
 }
 
-// This profile has at most two actual vins. Their CompactSize count must
-// occupy one byte; reject larger counts before reading/allocating the core.
+// Read the actual canonical CompactSize input count. The common Base
+// codec owns the input vector; the Full budget bounds the witness vector.
+// Supported proof layouts are selected only after authenticating prevouts.
 func nativeXAPSemiSpendInputCount(raw []byte, marker byte, maxBytes int) int {
 	if len(raw) > maxBytes || len(raw) <= nativeXAPSemiSpendCountOffset || raw[4] != TxFlagMarker || raw[5] != marker {
 		return 0
 	}
-	count := int(raw[nativeXAPSemiSpendCountOffset])
-	if count == 0 || count > nativeXAPSemiSpendMaxInputs {
+	count, err := ReadVarInt(bytes.NewReader(raw[nativeXAPSemiSpendCountOffset:]), 0)
+	if err != nil || count == 0 || count > uint64(maxBytes/nativeXAPInputSize) ||
+		count > uint64(maxBytes/nativeXAPSemiSpendMinStack) {
 		return 0
 	}
-	return count
+	return int(count)
 }
 
 func nativeXAPSemiSpendFramedSize(witnessLen int) int {
@@ -164,17 +170,28 @@ func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) b
 	if !tx.IsNativeXAP() || tx.nativeXAP.context != expected || len(tx.TxIn) != count {
 		return false
 	}
-	for i, in := range tx.TxIn {
+	for i, out := range tx.TxOut {
+		if out == nil || out.SAssets != nil && out.SAssets.Mode != PrivacyModeSemi &&
+			!(i == 0 && nativeFundedFOutputs(tx)) {
+			return false
+		}
+	}
+	seen := make(map[OutPoint]struct{}, count)
+	for _, in := range tx.TxIn {
 		if in == nil || in.PreviousOutPoint.Hash == (chainhash.Hash{}) || len(in.SignatureScript) != 0 {
 			return false
 		}
-		for _, prior := range tx.TxIn[:i] {
-			if in.PreviousOutPoint == prior.PreviousOutPoint {
-				return false
-			}
+		if _, duplicate := seen[in.PreviousOutPoint]; duplicate {
+			return false
 		}
+		seen[in.PreviousOutPoint] = struct{}{}
 	}
 	return true
+}
+
+func nativeFundedFOutputs(tx *MsgTx) bool {
+	return len(tx.TxIn) == 2 && len(tx.TxOut) == 2 && tx.TxOut[0] != nil && tx.TxOut[1] != nil &&
+		tx.TxOut[0].SAssets != nil && tx.TxOut[0].SAssets.Mode == PrivacyModeFull && tx.TxOut[1].SAssets == nil
 }
 
 func isNativeXAPSemiSpendStack(stack TxWitness) bool {
@@ -186,19 +203,52 @@ func isNativeXAPSemiSpendStack(stack TxWitness) bool {
 		(len(sig) == nativeXAPSemiSpendDefaultLen+1 && sig[nativeXAPSemiSpendDefaultLen] == nativeXAPSemiSpendAll)
 }
 
+func isNativeXAPFTag(stack TxWitness) bool {
+	return len(stack) == 1 && len(stack[0]) == nativeXAPFullMoveAuthSize
+}
+
+// NativeXAPFTagVin locates the one F-tag stack in this witness format.
+// Consensus independently checks the actual predecessor at that vin.
+func (msg *MsgTx) NativeXAPFTagVin() (int, bool) {
+	if !msg.IsNativeXAPSemiSpend() {
+		return 0, false
+	}
+	idx := -1
+	for i, in := range msg.TxIn {
+		if in != nil && isNativeXAPFTag(in.Witness) {
+			if idx >= 0 {
+				return 0, false
+			}
+			idx = i
+		}
+	}
+	return idx, idx >= 0
+}
+
+func (msg *MsgTx) IsNativeXAPFConversion() bool {
+	_, ok := msg.NativeXAPFTagVin()
+	return ok
+}
+
 func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 	if !tx.IsNativeXAP() || !tx.nativeXAP.context.regtest() || len(proof) != NativeXAPSemiSpendProofSize {
 		return ErrInvalidNativeXAPFrame
 	}
 	count := len(tx.TxIn)
-	if count < 1 || count > nativeXAPSemiSpendMaxInputs ||
+	if count < 1 || count > MaxBlockPayload/nativeXAPSemiSpendMinStack ||
 		!isNativeXAPSemiSpendBase(tx, tx.nativeXAP.context, count) {
 		return ErrInvalidNativeXAPFrame
 	}
+	fullTags := 0
 	for _, in := range tx.TxIn {
-		if !isNativeXAPSemiSpendStack(in.Witness) {
+		if isNativeXAPFTag(in.Witness) {
+			fullTags++
+		} else if !isNativeXAPSemiSpendStack(in.Witness) {
 			return ErrInvalidNativeXAPFrame
 		}
+	}
+	if fullTags > 1 || nativeFundedFOutputs(tx) && fullTags != 1 {
+		return ErrInvalidNativeXAPFrame
 	}
 	return nil
 }

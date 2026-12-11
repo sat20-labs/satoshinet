@@ -22,7 +22,6 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
-	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/mining"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -85,6 +84,9 @@ type Config struct {
 	// PrepareDevXAPCombined is only supplied by an isolated development
 	// node. It must never be called while the mempool mutex is held.
 	PrepareDevXAPCombined func(*btcutil.Tx) (*blockchain.DevXAPCombinedRelay, error)
+
+	// PrepareNativeSpend performs source/proof verification outside mp.mtx.
+	PrepareNativeSpend func(*btcutil.Tx) (func(*blockchain.UtxoViewpoint, int32) error, error)
 
 	// BestHeight defines the function to use to access the block height of
 	// the current best chain.
@@ -200,7 +202,7 @@ type TxPool struct {
 	orphansByPrev   map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
 	outpoints       map[wire.OutPoint]*btcutil.Tx
 	anchorOutpoints map[string]*btcutil.Tx
-	devXAPByHost    map[chainhash.Hash]chainhash.Hash
+	devXAPByHost    map[devXAPPoolKey]chainhash.Hash
 	pennyTotal      float64 // exponentially decaying total for penny spends.
 	lastPennyUnix   int64   // unix time of last ``penny spend''
 
@@ -492,8 +494,8 @@ func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 	txHash := tx.Hash()
 	if mp.cfg.PrepareDevXAPCombined != nil {
 		if desc := mp.pool[*txHash]; desc != nil {
-			if host, ok := scommon.DevBTCXAPAscendHint(desc.Tx.MsgTx()); ok && mp.devXAPByHost[host] == *txHash {
-				delete(mp.devXAPByHost, host)
+			if key, ok := devPoolHost(desc.Tx.MsgTx()); ok && mp.devXAPByHost[key] == *txHash {
+				delete(mp.devXAPByHost, key)
 				delete(mp.pool, *txHash)
 				atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
 				return
@@ -558,13 +560,15 @@ func (mp *TxPool) RemoveTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 func (mp *TxPool) RemoveDoubleSpends(tx *btcutil.Tx) {
 	// Protect concurrent access.
 	mp.mtx.Lock()
-	if mp.cfg.PrepareDevXAPCombined != nil && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
-		host, _ := scommon.DevBTCXAPAscendHint(tx.MsgTx())
-		if pending := mp.pool[mp.devXAPByHost[host]]; pending != nil && *pending.Tx.Hash() != *tx.Hash() {
+	if key, ok := devPoolHost(tx.MsgTx()); mp.cfg.PrepareDevXAPCombined != nil && ok {
+		if pending := mp.pool[mp.devXAPByHost[key]]; pending != nil && *pending.Tx.Hash() != *tx.Hash() {
 			mp.removeTransaction(pending.Tx, false)
 		}
 		mp.mtx.Unlock()
 		return
+	}
+	if conflict := mp.withdrawConflict(tx); conflict != nil {
+		mp.removeTransaction(conflict, true)
 	}
 	for _, txIn := range tx.MsgTx().TxIn {
 		if txRedeemer, ok := mp.outpoints[txIn.PreviousOutPoint]; ok {
@@ -634,6 +638,9 @@ func (mp *TxPool) addTransaction(utxoView *blockchain.UtxoViewpoint, tx *btcutil
 //
 // This function MUST be called with the mempool lock held (for reads).
 func (mp *TxPool) checkPoolDoubleSpend(tx *btcutil.Tx) (bool, error) {
+	if conflict := mp.withdrawConflict(tx); conflict != nil {
+		return false, txRuleError(wire.RejectDuplicate, fmt.Sprintf("XAP source already has a withdrawal in mempool: %v", conflict.Hash()))
+	}
 	var isReplacement bool
 	for _, txIn := range tx.MsgTx().TxIn {
 		conflict, ok := mp.outpoints[txIn.PreviousOutPoint]
@@ -655,6 +662,24 @@ func (mp *TxPool) checkPoolDoubleSpend(tx *btcutil.Tx) (bool, error) {
 	}
 
 	return isReplacement, nil
+}
+
+// The caller holds the pool lock. A competing withdrawal can spend different
+// vins while claiming the same fee interval from the current parent.
+func (mp *TxPool) withdrawConflict(tx *btcutil.Tx) *btcutil.Tx {
+	source, ok := txscript.NativeXAPWithdrawSource(tx.MsgTx())
+	if !ok {
+		return nil
+	}
+	for id, candidate := range mp.pool {
+		if id == *tx.Hash() {
+			continue
+		}
+		if other, ok := txscript.NativeXAPWithdrawSource(candidate.Tx.MsgTx()); ok && other == source {
+			return candidate.Tx
+		}
+	}
+	return nil
 }
 
 // signalsReplacement determines if a transaction is signaling that it can be
@@ -854,6 +879,10 @@ func (mp *TxPool) fetchInputUtxos(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, er
 		}
 
 		if poolTxDesc, exists := mp.pool[prevOut.Hash]; exists {
+			// Native outputs must come from the typed confirmed UTXO view.
+			if poolTxDesc.Tx.MsgTx().IsNativeXAP() {
+				return nil, txRuleError(wire.RejectInvalid, "native predecessor must be confirmed")
+			}
 			// AddTxOut ignores out of range index values, so it is
 			// safe to call without bounds checking here.
 			utxoView.AddTxOut(poolTxDesc.Tx, prevOut.Index,
@@ -982,13 +1011,13 @@ func (mp *TxPool) validateReplacement(tx *btcutil.Tx,
 //
 // This function MUST be called with the mempool lock held (for writes).
 func (mp *TxPool) maybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit,
-	rejectDupOrphans bool) ([]string, *TxDesc, error) {
+	rejectDupOrphans bool, install func(*blockchain.UtxoViewpoint, int32) error) ([]string, *TxDesc, error) {
 
 	txHash := tx.Hash()
 
 	// Check for mempool acceptance.
 	r, err := mp.checkMempoolAcceptance(
-		tx, isNew, rateLimit, rejectDupOrphans,
+		tx, isNew, rateLimit, rejectDupOrphans, install,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1037,9 +1066,11 @@ func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) 
 		_, desc, err := mp.checkOrAcceptDevXAPCombined(tx, true)
 		return nil, desc, err
 	}
+	install, err := mp.prepareNativeAcceptance(tx)
+	if err != nil { return nil, nil, err }
 	// Protect concurrent access.
 	mp.mtx.Lock()
-	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true)
+	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true, install)
 	mp.mtx.Unlock()
 
 	return hashes, txD, err
@@ -1082,7 +1113,7 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 			// Potentially accept an orphan into the tx pool.
 			for _, tx := range orphans {
 				missing, txD, err := mp.maybeAcceptTransaction(
-					tx, true, true, false)
+					tx, true, true, false, nil)
 				if err != nil {
 					// The orphan is now invalid, so there
 					// is no way any other orphans which
@@ -1167,13 +1198,15 @@ func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool
 		}
 		return []*TxDesc{desc}, nil // R cannot have ordinary redeemers or orphans
 	}
+	install, err := mp.prepareNativeAcceptance(tx)
+	if err != nil { return nil, err }
 	// Protect concurrent access.
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()
 
 	// Potentially accept the transaction to the memory pool.
 	missingParents, txD, err := mp.maybeAcceptTransaction(tx, true, rateLimit,
-		true)
+		true, install)
 	if err != nil {
 		return nil, err
 	}
@@ -1382,6 +1415,8 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 		result, _, err := mp.checkOrAcceptDevXAPCombined(tx, false)
 		return result, err
 	}
+	install, err := mp.prepareNativeAcceptance(tx)
+	if err != nil { return nil, err }
 	mp.mtx.RLock()
 	defer mp.mtx.RUnlock()
 
@@ -1389,7 +1424,7 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 	// which has the effect that we always check the fee paid from this tx
 	// is greater than min relay fee. We also reject this tx if it's
 	// already an orphan.
-	result, err := mp.checkMempoolAcceptance(tx, true, true, true)
+	result, err := mp.checkMempoolAcceptance(tx, true, true, true, install)
 	if err != nil {
 		log.Errorf("CheckMempoolAcceptance: %v", err)
 		return nil, err
@@ -1405,7 +1440,7 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 // transaction. It returns an error when the transaction fails to meet the
 // mempool policy, otherwise a `mempoolAcceptResult` is returned.
 func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
-	isNew, rateLimit, rejectDupOrphans bool) (*MempoolAcceptResult, error) {
+	isNew, rateLimit, rejectDupOrphans bool, install func(*blockchain.UtxoViewpoint, int32) error) (*MempoolAcceptResult, error) {
 
 	txHash := tx.Hash()
 
@@ -1436,7 +1471,10 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 	// Perform preliminary sanity checks on the transaction. This makes use
 	// of blockchain which contains the invariant rules for what
 	// transactions are allowed into blocks.
-	err := blockchain.CheckTransactionSanity(tx)
+	var err error
+	if !tx.MsgTx().IsNativeXAP() || install == nil {
+		err = blockchain.CheckTransactionSanity(tx)
+	}
 	if err != nil {
 		if cerr, ok := err.(blockchain.RuleError); ok {
 			return nil, chainRuleError(cerr)
@@ -1586,6 +1624,7 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 
 	// Exit early if this transaction is missing parents.
 	if len(missingParents) > 0 {
+		if tx.MsgTx().IsNativeXAP() { return nil, txRuleError(wire.RejectInvalid, "native spend requires confirmed parent inputs") }
 		log.Debugf("Tx %v is an orphan with missing parents: %v",
 			txHash, missingParents)
 
@@ -1594,8 +1633,20 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 		}, nil
 	}
 
-	if err := checkMempoolBindingMetadata(tx.MsgTx(), utxoView); err != nil {
-		return nil, err
+	if tx.MsgTx().IsNativeXAP() {
+		if install == nil { return nil, txRuleError(wire.RejectInvalid, wire.ErrNativeXAPWireDisabled.Error()) }
+		if !blockchain.IsFinalizedTransaction(tx, nextBlockHeight, medianTimePast) { return nil, txRuleError(wire.RejectNonstandard, "native spend is not finalized") }
+		if err := install(utxoView, nextBlockHeight); err != nil { return nil, err }
+	}
+	// Native XAP conservation and output metadata are authenticated by
+	// the exact checked spend installed above and rebound below by
+	// CheckTransactionInputs. The legacy metadata lookup cannot recognize
+	// an M/F predecessor's hidden basket; requiring public TxAssets on
+	// that predecessor would reject a verified M/F -> T conversion.
+	if !tx.MsgTx().IsNativeXAP() {
+		if err := checkMempoolBindingMetadata(tx.MsgTx(), utxoView); err != nil {
+			return nil, err
+		}
 	}
 
 	// Perform several checks on the transaction inputs using the invariant
@@ -1652,11 +1703,12 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 
 	txSize := GetTxVirtualSize(tx)
 
-	// Don't allow transactions with fees too low to get into a mined
-	// block.
-	// In satsnet, the min relay fee is 0, not to validate relay Fee Met
+	// Native XAP spends have already paid the authenticated network tariff
+	// in CheckTransactionInputs (sats and/or GAS). Applying the legacy
+	// sats-only free-relay priority rule here would reject GAS-only spends
+	// and impose a second fee policy on the native transfer.
 	deanchorCandidate := blockchain.IsDeAnchorTx(tx.MsgTx())
-	if !deanchorCandidate {
+	if !deanchorCandidate && !tx.MsgTx().IsNativeXAP() {
 		err = mp.validateRelayFeeMet(
 			tx, txFee, feeAssets, txSize, utxoView, nextBlockHeight,
 			isNew, rateLimit)
@@ -2013,6 +2065,16 @@ func New(cfg *Config) *TxPool {
 		nextExpireScan:  time.Now().Add(orphanExpireScanInterval),
 		outpoints:       make(map[wire.OutPoint]*btcutil.Tx),
 		anchorOutpoints: make(map[string]*btcutil.Tx),
-		devXAPByHost:    make(map[chainhash.Hash]chainhash.Hash),
+		devXAPByHost:    make(map[devXAPPoolKey]chainhash.Hash),
 	}
+}
+
+// No Indexer query is allowed from the internal orphan walk or while the
+// pool mutex is held. The returned installer rebinds to the locked pool's
+// fresh UTXO view and the current chain parent before admission.
+func (mp *TxPool) prepareNativeAcceptance(tx *btcutil.Tx) (func(*blockchain.UtxoViewpoint,int32) error,error) {
+ if tx==nil || tx.MsgTx()==nil {return nil,txRuleError(wire.RejectInvalid,"missing transaction")}
+ if !tx.MsgTx().IsNativeXAP(){return nil,nil}
+ if mp.cfg.PrepareNativeSpend==nil{return nil,txRuleError(wire.RejectNonstandard,wire.ErrNativeXAPWireDisabled.Error())}
+ return mp.cfg.PrepareNativeSpend(tx)
 }

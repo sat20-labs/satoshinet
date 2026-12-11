@@ -49,7 +49,7 @@ func VerifyNativeXAPTransparentExport(raw []byte, expected wire.NativeXAPBlockRe
 	if slot.TxID != outPoint.Hash || !slot.Tx.IsNativeXAP() || uint64(outPoint.Index) >= uint64(len(slot.Tx.TxOut)) {
 		return zero, fmt.Errorf("native XAP export %s does not match the original transaction slot and vout", outPoint)
 	}
-	candidates, _, err := common.ClassifyNativeXAPDescends(slot.Tx)
+	candidates, _, err := common.ClassifyNativeXAPDescends(slot.Tx, nil)
 	if err != nil {
 		return zero, err
 	}

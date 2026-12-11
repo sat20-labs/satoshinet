@@ -9,7 +9,7 @@ import (
 
 const (
 	nativeXAPBaseHeaderSize = 6 // Version, 00 FE
-	nativeXAPLockTimeSize   = 4
+	nativeXAPLockTimeSize   = xwire.LockTimeSize
 )
 
 // NativeXAPFrameForm selects one existing outer marker, not a signing mode
@@ -49,7 +49,6 @@ type nativeXAPFields struct {
 	context        NativeXAPContext
 	txData         []byte
 	semiSpendProof *[NativeXAPSemiSpendProofSize]byte
-	semiSlot       *byte // retained explicit M output grammar and slot; nil for legacy
 }
 
 func (f *nativeXAPFields) clone() *nativeXAPFields {
@@ -60,10 +59,6 @@ func (f *nativeXAPFields) clone() *nativeXAPFields {
 	if f.semiSpendProof != nil {
 		proof := *f.semiSpendProof
 		out.semiSpendProof = &proof
-	}
-	if f.semiSlot != nil {
-		slot := *f.semiSlot
-		out.semiSlot = &slot
 	}
 	return out
 }
@@ -78,14 +73,25 @@ func (msg *MsgTx) IsNativeXAPSemiSpend() bool {
 	return msg.IsNativeXAP() && msg.nativeXAP.semiSpendProof != nil
 }
 
-// NativeXAPSemiSpendChainSlot reports the retained slot of an explicitly
-// slotted semi-private output. Zero with true is a real slot. It does not
-// authenticate the slot or infer it from the transaction's execution chain.
+// NativeXAPSemiSpendChainSlot reports the explicit slot of the single
+// M Anchor output. Zero with true is a real slot. This is syntax only;
+// callers must still authenticate it against the instance independently.
 func (msg *MsgTx) NativeXAPSemiSpendChainSlot() (byte, bool) {
-	if !msg.IsNativeXAP() || msg.nativeXAP.semiSlot == nil {
+	if !msg.IsNativeXAP() || !isNativeXAPPureAscend(msg.TxIn) ||
+		len(msg.TxOut) == 0 || msg.TxOut[0] == nil {
 		return 0, false
 	}
-	return *msg.nativeXAP.semiSlot, true
+	if len(msg.TxOut) != 1 {
+		family, _ := nativeXAPAscendScriptFamily(msg.TxIn[0].SignatureScript)
+		if !hasNativeETHBTCTail(msg.TxOut, family) {
+			return 0, false
+		}
+	}
+	out := msg.TxOut[0].SAssets
+	if out == nil || out.Mode != PrivacyModeSemi || out.SpendChain > 255 {
+		return 0, false
+	}
+	return byte(out.SpendChain), true
 }
 
 // NativeXAPFields returns a detached context and opaque TxData from a typed
@@ -112,16 +118,7 @@ func (msg *MsgTx) WriteNativeXAPTxData(w io.Writer, maxBytes int) error {
 	if w == nil || !msg.IsNativeXAP() {
 		return ErrInvalidNativeXAPFrame
 	}
-	data := msg.nativeXAP.txData
-	prefixSize := VarIntSerializeSize(uint64(len(data)))
-	if maxBytes < prefixSize || len(data) > maxBytes-prefixSize {
-		return ErrInvalidNativeXAPFrame
-	}
-	var raw bytes.Buffer
-	if err := WriteVarBytes(&raw, 0, data); err != nil {
-		return err
-	}
-	return writeNativeXAPProjection(w, raw.Bytes())
+	return xwire.WriteTxData(w, msg.nativeXAP.txData, maxBytes)
 }
 
 func writeNativeXAPProjection(w io.Writer, raw []byte) error {
@@ -146,6 +143,13 @@ func newNativeXAPTx(expectedVersion int32, context NativeXAPContext, txData []by
 // context. It never accepts Full or legacy wire, and does not admit the tx.
 func ParseNativeXAPTransparentBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
 	return parseNativeXAPTypedFrame(raw, expected, expectedVersion, NativeXAPBaseForm, maxBytes, false)
+}
+
+// ParseNativeXAPSpendBase reads a canonical unsigned mixed native spend.
+// A pure Anchor or witnessed transaction is never accepted as a draft.
+func ParseNativeXAPSpendBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+	return parseNativeXAPTypedFrameWithOutputSyntax(raw, expected, expectedVersion, NativeXAPBaseForm,
+		min(maxBytes, MaxBlockPayload), false, nativeXAPOutputSyntax{stock: true})
 }
 
 func parseNativeXAPTypedFrame(raw []byte, expected NativeXAPContext, expectedVersion int32, form NativeXAPFrameForm, maxBytes int, pureAscend bool) (*MsgTx, *NativeXAPFrame, error) {
@@ -190,7 +194,7 @@ func readNativeXAPTypedFrameWithOutputSyntax(r io.Reader, expected NativeXAPCont
 		return nil, nil, ErrInvalidNativeXAPFrame
 	}
 	if syntax.move != nil && (form != NativeXAPBaseForm || expectedVersion != TxVersion ||
-		pureAscend || syntax.stock || syntax.fullSlot != nil || syntax.semiSlot != nil) {
+		pureAscend || syntax.stock || syntax.tAnchor || syntax.fullSlot != nil || syntax.semiSlot != nil) {
 		return nil, nil, ErrInvalidNativeXAPFrame
 	}
 	var header [nativeXAPBaseHeaderSize]byte
@@ -206,7 +210,7 @@ func readNativeXAPTypedFrameWithOutputSyntax(r io.Reader, expected NativeXAPCont
 	if int32(littleEndian.Uint32(header[:4])) != expectedVersion {
 		return nil, nil, ErrInvalidNativeXAPFrame
 	}
-	tx, frame, err := readNativeXAPFrameAfterHeader(r, header, maxBytes, pureAscend, false, syntax)
+	tx, frame, err := readNativeXAPFrameAfterHeader(r, header, maxBytes, pureAscend, syntax.stock, syntax)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -272,33 +276,36 @@ func readNativeXAPBaseCoreWithOutputSyntax(r io.Reader, version int32, maxBytes 
 	syntax nativeXAPOutputSyntax) (*MsgTx, error) {
 
 	limit := &io.LimitedReader{R: r, N: int64(maxBytes)}
-	prefix, outputs, semiSlot, err := readNativeXAPBaseVectors(limit, pureAscend, syntax)
+	common, err := xwire.ReadTxCore(limit, version, pureAscend)
 	if err != nil {
 		return nil, err
 	}
-	dataSize, err := ReadVarInt(limit, 0)
-	if err != nil || limit.N < nativeXAPLockTimeSize || dataSize > uint64(limit.N-nativeXAPLockTimeSize) ||
-		(pureAscend && dataSize != 0) || (syntax.move != nil && dataSize == 0) {
-		return nil, ErrInvalidNativeXAPFrame
-	}
-	txData := make([]byte, int(dataSize))
-	if _, err := io.ReadFull(limit, txData); err != nil {
+	tag, err := xwire.EncodeChainTag(common.Context.Chain)
+	if err != nil {
 		return nil, err
 	}
-	var lockTime [nativeXAPLockTimeSize]byte
-	if _, err := io.ReadFull(limit, lockTime[:]); err != nil {
-		return nil, err
-	}
-	lock := littleEndian.Uint32(lockTime[:])
-	if (pureAscend || syntax.move != nil) && lock != 0 {
-		return nil, ErrInvalidNativeXAPFrame
+	prefix := NativeXAPBasePrefix{Universe: common.Context.Universe, ExecChain: tag, Inputs: nativeXAPInputs(common.TxIn)}
+	if pureAscend {
+		if err := checkNativeXAPCommonAnchor(prefix, common.TxOut, syntax); err != nil {
+			return nil, err
+		}
+		if len(common.TxData) != 0 || common.LockTime != 0 {
+			return nil, ErrInvalidNativeXAPFrame
+		}
+	} else {
+		if err := checkNativeXAPSpendShape(prefix, common.TxOut, syntax); err != nil {
+			return nil, err
+		}
+		if syntax.move != nil &&
+			(version != TxVersion || len(common.TxData) == 0 || common.LockTime != 0) {
+			return nil, ErrInvalidNativeXAPFrame
+		}
 	}
 	return &MsgTx{
-		Version: version, TxIn: prefix.Inputs, TxOut: outputs, LockTime: lock,
+		Version: common.Version, TxIn: prefix.Inputs, TxOut: common.TxOut, LockTime: common.LockTime,
 		nativeXAP: &nativeXAPFields{
-			context:  NativeXAPContext{Universe: prefix.Universe, ExecChain: prefix.ExecChain},
-			txData:   txData,
-			semiSlot: semiSlot,
+			context: NativeXAPContext{Universe: prefix.Universe, ExecChain: prefix.ExecChain},
+			txData:  common.TxData,
 		},
 	}, nil
 }
@@ -311,6 +318,20 @@ func readNativeXAPBaseCoreWithOutputSyntax(r io.Reader, version int32, maxBytes 
 func NewNativeXAPTransparentSpendBase(context NativeXAPContext, version int32,
 	inputs []*TxIn, outputs []*TxOut, txData []byte, lockTime uint32, maxBytes int) (*NativeXAPFrame, error) {
 
+	return newNativeXAPSpendBase(context, version, inputs, outputs, txData, lockTime, maxBytes, nativeXAPOutputSyntax{})
+}
+
+// NewNativeXAPSpendBase constructs one canonical unsigned MsgTx with any
+// supported T/M/F output combination. It is not an admission or fee check.
+// Private syntax is still gated by the existing development configuration.
+func NewNativeXAPSpendBase(context NativeXAPContext, version int32,
+	inputs []*TxIn, outputs []*TxOut, txData []byte, lockTime uint32, maxBytes int) (*NativeXAPFrame, error) {
+	return newNativeXAPSpendBase(context, version, inputs, outputs, txData, lockTime, maxBytes, nativeXAPOutputSyntax{stock: true})
+}
+
+func newNativeXAPSpendBase(context NativeXAPContext, version int32,
+	inputs []*TxIn, outputs []*TxOut, txData []byte, lockTime uint32, maxBytes int,
+	syntax nativeXAPOutputSyntax) (*NativeXAPFrame, error) {
 	maxBytes = min(maxBytes, MaxBlockPayload)
 	if !context.regtest() || version != TxVersion || len(inputs) == 0 ||
 		len(outputs) == 0 || len(outputs) > nativeXAPMaxOutputs ||
@@ -331,7 +352,7 @@ func NewNativeXAPTransparentSpendBase(context NativeXAPContext, version int32,
 	}
 	tx := newNativeXAPTx(version, context, txData, lockTime)
 	tx.TxIn, tx.TxOut = inputs, outputs
-	return EncodeNativeXAPTransparentBase(tx, context, version, maxBytes)
+	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, version, maxBytes, nil, false, syntax)
 }
 
 // EncodeNativeXAPTransparentBase is the paired unsigned Base encoder. Unlike
@@ -371,56 +392,39 @@ func encodeNativeXAPTypedFrameWithOutputSyntax(tx *MsgTx, expectedVersion int32,
 	if pureAscend && (tx.LockTime != 0 || len(data) != 0 || len(witness) != 0 || tx.IsNativeXAPSemiSpend()) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
-	if syntax.move != nil && (expectedVersion != TxVersion || pureAscend || syntax.stock || syntax.fullSlot != nil ||
+	if syntax.move != nil && (expectedVersion != TxVersion || pureAscend || syntax.stock || syntax.tAnchor || syntax.fullSlot != nil ||
 		syntax.semiSlot != nil || tx.LockTime != 0 || len(data) == 0 || len(witness) != 0 || tx.IsNativeXAPSemiSpend()) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
-	retained := tx.nativeXAP.semiSlot
-	if syntax.stock {
-		syntax.semiSlot = retained
-	}
-	// Never silently rewrite an old output as slotted, or a slotted
-	// output as old. A changed slot requires a new transaction, not a
-	// reinterpretation of this transaction's physical output.
-	if (syntax.semiSlot == nil) != (retained == nil) ||
-		(retained != nil && (!nativeXAPSlottedMEnabled || !pureAscend || syntax.fullSlot != nil ||
-			*syntax.semiSlot != *retained)) {
-		return nil, ErrInvalidNativeXAPFrame
-	}
-	overhead := nativeXAPBaseHeaderSize + nativeXAPLockTimeSize + VarIntSerializeSize(uint64(len(data)))
-	if maxBytes < overhead || len(data) > maxBytes-overhead {
-		return nil, ErrInvalidNativeXAPFrame
-	}
-	remaining := maxBytes - overhead - len(data)
-	if len(witness) != 0 {
-		witnessPrefix := VarIntSerializeSize(uint64(len(witness)))
-		if witnessPrefix > remaining || len(witness) > remaining-witnessPrefix {
-			return nil, ErrInvalidNativeXAPFrame
-		}
-		remaining -= witnessPrefix + len(witness)
-	}
 	context := tx.nativeXAP.context
 	prefix := NativeXAPBasePrefix{Universe: context.Universe, ExecChain: context.ExecChain, Inputs: tx.TxIn}
-	var core bytes.Buffer
-	if err := writeNativeXAPBaseVectors(&core, prefix, tx.TxOut, remaining, pureAscend, syntax); err != nil {
+	if pureAscend && syntax.stock && len(tx.TxOut) == 1 && isNativeXAPETHInboundTOutput(tx.TxOut[0]) {
+		syntax.tAnchor = true
+	}
+	if pureAscend {
+		if err := checkNativeXAPCommonAnchor(prefix, tx.TxOut, syntax); err != nil {
+			return nil, err
+		}
+	} else if err := checkNativeXAPSpendShape(prefix, tx.TxOut, syntax); err != nil {
 		return nil, err
 	}
-	if err := WriteVarBytes(&core, 0, data); err != nil {
+	tag, err := xwire.DecodeChainTag(context.ExecChain)
+	if err != nil {
 		return nil, err
 	}
-	var lockTime [nativeXAPLockTimeSize]byte
-	littleEndian.PutUint32(lockTime[:], tx.LockTime)
-	core.Write(lockTime[:])
-	return BuildNativeXAPFrame(tx.Version, core.Bytes(), witness, maxBytes, func(version int32, r io.Reader) error {
-		_, err := readNativeXAPBaseCoreWithOutputSyntax(r, version, core.Len(), pureAscend, syntax)
-		return err
-	})
+	common := xwire.MsgTx{
+		Version: tx.Version, Context: xwire.Context{Universe: context.Universe, Chain: tag},
+		TxIn: sharedNativeXAPInputs(tx.TxIn), TxOut: tx.TxOut, TxData: data, LockTime: tx.LockTime,
+	}
+	frame, err := common.BuildFrame(witness, maxBytes, pureAscend)
+	return (*NativeXAPFrame)(frame), err
 }
 
 // parseNativeXAPPureAscendBase pins one external source family on top
 // of the shared pure Anchor grammar. Neither parse path authenticates H.
-func parseNativeXAPPureAscendBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int, family byte) (*MsgTx, *NativeXAPFrame, error) {
-	tx, frame, err := parseNativeXAPTypedFrame(raw, expected, expectedVersion, NativeXAPBaseForm, min(maxBytes, MaxBlockPayload), true)
+func parseNativeXAPPureAscendBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int, family byte, transparent bool) (*MsgTx, *NativeXAPFrame, error) {
+	tx, frame, err := parseNativeXAPTypedFrameWithOutputSyntax(raw, expected, expectedVersion, NativeXAPBaseForm,
+		min(maxBytes, MaxBlockPayload), true, nativeXAPOutputSyntax{tAnchor: transparent})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -430,12 +434,13 @@ func parseNativeXAPPureAscendBase(raw []byte, expected NativeXAPContext, expecte
 	return tx, frame, nil
 }
 
-func encodeNativeXAPPureAscendBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32, maxBytes int, family byte) (*NativeXAPFrame, error) {
+func encodeNativeXAPPureAscendBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32, maxBytes int, family byte, transparent bool) (*NativeXAPFrame, error) {
 	if !tx.IsNativeXAP() || tx.nativeXAP.context != expected || !expected.regtest() ||
 		!isNativeXAPPureAscend(tx.TxIn) || !isNativeXAPAscendScriptFor(tx.TxIn[0].SignatureScript, family) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
-	return encodeNativeXAPTypedFrame(tx, expectedVersion, min(maxBytes, MaxBlockPayload), nil, true)
+	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, expectedVersion, min(maxBytes, MaxBlockPayload), nil, true,
+		nativeXAPOutputSyntax{tAnchor: transparent})
 }
 
 // nativeXAPBlockProjection supplies canonical bytes to the typed MsgTx
@@ -449,19 +454,12 @@ func (msg *MsgTx) nativeXAPBlockProjection(enc MessageEncoding) (*NativeXAPFrame
 	if (enc == BaseEncoding || enc == WitnessEncoding) && isNativeXAPPureAscend(msg.TxIn) {
 		return encodeNativeXAPTypedFrameWithOutputSyntax(msg, msg.Version, MaxBlockPayload, nil, true, nativeXAPOutputSyntax{stock: true})
 	}
+	syntax := nativeXAPOutputSyntax{stock: true}
 	switch enc {
 	case BaseEncoding:
-		return encodeNativeXAPTransparentBase(msg, msg.Version, MaxBlockPayload)
+		return encodeNativeXAPTypedFrameWithOutputSyntax(msg, msg.Version, MaxBlockPayload, nil, false, syntax)
 	case WitnessEncoding:
-		if msg.IsNativeXAPSemiSpend() {
-			witness, err := encodeNativeXAPSemiSpendWitness(msg, msg.nativeXAP.semiSpendProof[:],
-				MaxBlockPayload-nativeXAPBaseHeaderSize-1)
-			if err != nil {
-				return nil, err
-			}
-			return encodeNativeXAPTypedFrame(msg, msg.Version, MaxBlockPayload, witness, false)
-		}
-		return EncodeNativeXAPTransparentFull(msg, msg.nativeXAP.context, msg.Version, MaxBlockPayload)
+		return EncodeNativeXAPSpendFull(msg, msg.nativeXAP.context, msg.Version, MaxBlockPayload)
 	default:
 		return nil, ErrNativeXAPWireDisabled
 	}

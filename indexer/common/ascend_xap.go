@@ -123,38 +123,72 @@ func IsDevBTCETHCombinedMetadata(tx *wire.MsgTx) bool {
 	return err == nil && d3.Kind == DescendD3XAP && d3.Destination == DevXAPETHChain
 }
 
-// IsDevBTCNativeMAnchorForLegacyIndex recognizes the admitted native shape
+// IsDevETHBTCCombinedMetadata recognizes the zero-balance ETH→BTC receipt.
+// The destination UTXO is authenticated from the original ETH transaction.
+func IsDevETHBTCCombinedMetadata(tx *wire.MsgTx) bool {
+	_, ok := DevETHBTCCombinedHost(tx)
+	return ok
+}
+
+// IsDevETHBTCCombined recognizes either a stock metadata-only R or an ETH
+// native Anchor whose local outputs precede the empty BTC marker.
+func IsDevETHBTCCombined(tx *wire.MsgTx) bool {
+	if !tx.IsNativeXAP() {
+		return IsDevETHBTCCombinedMetadata(tx)
+	}
+	if len(tx.TxOut) < 2 || !wire.IsEmptyBTCXAPD3(tx.TxOut[len(tx.TxOut)-1]) {
+		return false
+	}
+	return IsDevETHNativeTAnchorForLegacyIndex(tx) || IsNativeMAnchorForLegacyIndex(tx) || IsNativeFAnchorForLegacyIndex(tx)
+}
+
+// DevETHBTCCombinedHost reads the ETH locator from exact stock metadata.
+func DevETHBTCCombinedHost(tx *wire.MsgTx) (chainhash.Hash, bool) {
+	var host chainhash.Hash
+	if tx == nil || tx.IsNativeXAP() || len(tx.TxOut) != 1 || CheckAnchorTxEncoding(tx) != nil ||
+		len(tx.TxIn[0].Witness) != 0 {
+		return host, false
+	}
+	if !wire.IsEmptyBTCXAPD3(tx.TxOut[0]) {
+		return host, false
+	}
+	return readETHAscendHost(tx.TxIn[0].SignatureScript)
+}
+
+// IsNativeMAnchorForLegacyIndex recognizes the admitted native shape
 // for passive RegNet readers. It is not source or activation authority and
 // must not be used to admit a transaction or infer protocol from a script.
-func IsDevBTCNativeMAnchorForLegacyIndex(tx *wire.MsgTx) bool {
-	if !tx.IsNativeXAP() || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 || tx.TxOut[0] == nil || tx.TxOut[0].SAssets == nil {
+func IsNativeMAnchorForLegacyIndex(tx *wire.MsgTx) bool {
+	if !tx.IsNativeXAP() || len(tx.TxIn) != 1 || len(tx.TxOut) == 0 || tx.TxOut[0] == nil || tx.TxOut[0].SAssets == nil {
+		return false
+	}
+	if tx.Version != wire.TxVersion || tx.TxIn[0] == nil || len(tx.TxIn[0].Witness) != 0 ||
+		tx.TxOut[0].SAssets.Mode != wire.PrivacyModeSemi {
 		return false
 	}
 	host, found := DevBTCXAPAscendHint(tx)
+	if found && len(tx.TxOut) > 1 {
+		return host != (chainhash.Hash{}) && isBTCMixedPrivateAnchor(tx)
+	}
+	if !found {
+		host, found = DevETHXAPAscendHint(tx)
+	}
 	if !found || host == (chainhash.Hash{}) {
 		return false
 	}
-	if _, explicit := tx.NativeXAPSemiSpendChainSlot(); explicit {
-		if tx.Version != wire.TxVersion || len(tx.TxIn[0].Witness) != 0 ||
-			tx.TxOut[0].SAssets.Mode != wire.PrivacyModeSemi {
-			return false
-		}
-		// The stock serializer checks the exact FE input and the retained
-		// output syntax. Like the passive F projection, this does not
-		// decide which slot belongs to the configured instance.
-		r := tx.TxHash()
-		return r != (chainhash.Hash{}) && r == tx.WitnessHash()
+	if _, explicit := tx.NativeXAPSemiSpendChainSlot(); !explicit {
+		return false
 	}
-	ctx, _, _ := tx.NativeXAPFields()
-	_, err := wire.EncodeNativeXAPBTCInboundMBase(tx, ctx, tx.Version, wire.MaxBlockPayload)
-	return err == nil
+	// Passive projection of an already accepted block, not slot authority.
+	r := tx.TxHash()
+	return r != (chainhash.Hash{}) && r == tx.WitnessHash()
 }
 
-// IsDevBTCNativeFAnchorForLegacyIndex recognizes both stock witnessless F
-// syntaxes only for passive projection of already accepted RegNet blocks.
+// IsNativeFAnchorForLegacyIndex recognizes the canonical explicit-slot witnessless F
+// syntax only for passive projection of already accepted RegNet blocks.
 // It does not authenticate the source, enroll a ChainSlot, or admit R.
-func IsDevBTCNativeFAnchorForLegacyIndex(tx *wire.MsgTx) bool {
-	if !tx.IsNativeXAP() || tx.Version != wire.TxVersion || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 {
+func IsNativeFAnchorForLegacyIndex(tx *wire.MsgTx) bool {
+	if !tx.IsNativeXAP() || tx.Version != wire.TxVersion || len(tx.TxIn) != 1 || len(tx.TxOut) == 0 {
 		return false
 	}
 	in, out := tx.TxIn[0], tx.TxOut[0]
@@ -169,8 +203,12 @@ func IsDevBTCNativeFAnchorForLegacyIndex(tx *wire.MsgTx) bool {
 	if ctx.Universe == ([32]byte{}) || ctx.ExecChain != snRegtest {
 		return false
 	}
-	host, found := DevBTCXAPAscendHint(tx)
-	if !found || host == (chainhash.Hash{}) {
+	_, btc := DevBTCXAPAscendHint(tx)
+	_, eth := DevETHXAPAscendHint(tx)
+	if btc && len(tx.TxOut) > 1 {
+		return isBTCMixedPrivateAnchor(tx)
+	}
+	if !btc && !eth || len(tx.TxOut) != 1 && (!eth || len(tx.TxOut) != 2 || !wire.IsEmptyBTCXAPD3(tx.TxOut[1])) {
 		return false
 	}
 	// Both IDs use the checked stock serializer, which requires exact pure
@@ -179,12 +217,32 @@ func IsDevBTCNativeFAnchorForLegacyIndex(tx *wire.MsgTx) bool {
 	return r != (chainhash.Hash{}) && r == tx.WitnessHash()
 }
 
+func isBTCMixedPrivateAnchor(tx *wire.MsgTx) bool {
+	ctx, _, ok := tx.NativeXAPFields()
+	assets := tx.TxOut[0].SAssets
+	if !ok || assets.SpendChain > 255 {
+		return false
+	}
+	slot := byte(assets.SpendChain)
+	ascend := tx.TxIn[0].SignatureScript
+	var frame *wire.NativeXAPFrame
+	var err error
+	switch assets.Mode {
+	case wire.PrivacyModeSemi:
+		frame, err = wire.NewNativeBTCMixedMBase(ctx, tx.Version, ascend, slot, tx.TxOut, wire.MaxBlockPayload)
+	case wire.PrivacyModeFull:
+		frame, err = wire.NewNativeBTCMixedFBase(ctx, tx.Version, ascend, slot, tx.TxOut, wire.MaxBlockPayload)
+	default:
+		return false
+	}
+	return err == nil && frame.TxID() != (chainhash.Hash{}) && frame.TxID() == tx.TxHash() && frame.WitnessID() == tx.WitnessHash()
+}
+
 // IsDevBTCNativeTAnchorForLegacyIndex selects only exact witnessless BTC T
 // syntax for passive RegNet readers. The script and public basket alone are
 // not enough, and this check neither authenticates the source nor admits R.
 func IsDevBTCNativeTAnchorForLegacyIndex(tx *wire.MsgTx) bool {
-	if !tx.IsNativeXAP() || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 || tx.TxOut[0] == nil ||
-		tx.TxOut[0].SAssets != nil {
+	if !tx.IsNativeXAP() {
 		return false
 	}
 	host, found := DevBTCXAPAscendHint(tx)
@@ -208,7 +266,12 @@ func DevETHXAPAscendHint(tx *wire.MsgTx) (chainhash.Hash, bool) {
 		tx.TxIn[0].PreviousOutPoint != (wire.OutPoint{Index: wire.AnchorTxOutIndex}) {
 		return host, false
 	}
-	locator, err := ParsePureXAPAscendScript(tx.TxIn[0].SignatureScript)
+	return readETHAscendHost(tx.TxIn[0].SignatureScript)
+}
+
+func readETHAscendHost(script []byte) (chainhash.Hash, bool) {
+	var host chainhash.Hash
+	locator, err := ParsePureXAPAscendScript(script)
 	if err != nil || len(locator) != 2+chainhash.HashSize || locator[0] != 2 || locator[1] != 2 {
 		return host, false
 	}
@@ -221,8 +284,7 @@ func DevETHXAPAscendHint(tx *wire.MsgTx) (chainhash.Hash, bool) {
 // Only for passive projection of already canonical RegNet transactions.
 // The virtual input is neither a legacy STP lock nor an ordinary prevout.
 func IsDevETHNativeTAnchorForLegacyIndex(tx *wire.MsgTx) bool {
-	if _, found := DevETHXAPAscendHint(tx); !found || len(tx.TxOut) != 1 ||
-		tx.TxOut[0] == nil || len(tx.TxOut[0].Assets) != 2 {
+	if _, found := DevETHXAPAscendHint(tx); !found {
 		return false
 	}
 	ctx, _, _ := tx.NativeXAPFields()

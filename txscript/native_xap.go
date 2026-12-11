@@ -8,6 +8,7 @@ import (
 	"github.com/sat20-labs/satoshinet/btcec/schnorr"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // CheckNativeXAPPrevouts checks the shape of the complete effective input
@@ -18,6 +19,13 @@ import (
 // It stores no transaction, prevout, or cache entry. Do not mutate the
 // checked transaction or prevout map while preparing or using a fresh midstate.
 func CheckNativeXAPPrevouts(tx *wire.MsgTx, expected wire.NativeXAPContext, previous map[wire.OutPoint]*wire.TxOut) error {
+	return checkNativeXAPPrevouts(tx, expected, previous, nil, 0, false)
+}
+
+func checkNativeXAPPrevouts(tx *wire.MsgTx, expected wire.NativeXAPContext, previous map[wire.OutPoint]*wire.TxOut, slot *byte, maxBytes int, convertF bool) error {
+	if tx == nil {
+		return wire.ErrInvalidNativeXAPFrame
+	}
 	ctx, _, ok := tx.NativeXAPFields()
 	if !ok {
 		return wire.ErrNotNativeXAPFrame
@@ -39,8 +47,27 @@ func CheckNativeXAPPrevouts(tx *wire.MsgTx, expected wire.NativeXAPContext, prev
 		if out == nil {
 			return fmt.Errorf("native XAP input %d lacks an authenticated prevout", i)
 		}
-		if out.SAssets != nil || out.Value < 0 || len(out.PkScript) == 0 || len(out.PkScript) > MaxScriptSize {
+		if out.Value < 0 || len(out.PkScript) == 0 || len(out.PkScript) > MaxScriptSize {
 			return fmt.Errorf("native XAP input %d has an unsupported physical prevout", i)
+		}
+		if out.SAssets != nil {
+			if convertF {
+				if slot == nil {
+					return wire.ErrInvalidNativeXAPFrame
+				}
+				if _, err := wire.EncodeNativeXAPFullLocalOutput(out, *slot, maxBytes); err != nil {
+					return err
+				}
+				continue
+			}
+			if slot == nil || out.SAssets.Mode != wire.PrivacyModeSemi || len(out.Assets) != 0 ||
+				out.SAssets.SpendChain != uint32(*slot) || !IsPayToTaproot(out.PkScript) {
+				return fmt.Errorf("native XAP input %d has an unsupported private prevout", i)
+			}
+			var encoded bytes.Buffer
+			if err := xwire.WriteTxOutput(&encoded, out, maxBytes); err != nil {
+				return err
+			}
 		}
 		for _, a := range out.Assets {
 			if err := a.Amount.Validate(); err != nil {
@@ -190,6 +217,158 @@ func CheckNativeXAPTransparentKeyPathSignatures(full []byte, expected wire.Nativ
 	}
 	if err := verifyNativeXAPTaprootInputs(parts); err != nil {
 		return scriptError(ErrTaprootSigInvalid, err.Error())
+	}
+	return nil
+}
+
+// CheckNativeSemiSignatures authenticates the actual ordered P2TR witnesses
+// of a native semi-private Full. The
+// caller supplies the independently authenticated parent prevouts, including
+// registry facts for T entries and the real local ChainSlot for M entries.
+// This verifies ownership only; the same Full still requires the applicable
+// proof, fee, maturity and conservation checks before state application.
+func CheckNativeSemiSignatures(raw []byte, expected wire.NativeXAPContext,
+	expectedVersion int32, baseID, witnessID chainhash.Hash,
+	previous map[wire.OutPoint]NativeXAPPrevout, maxBytes int, spendSlot byte) error {
+
+	maxBytes = min(maxBytes, wire.MaxBlockPayload)
+	if maxBytes <= 0 || expectedVersion < 1 || baseID == (chainhash.Hash{}) || witnessID == (chainhash.Hash{}) {
+		return wire.ErrInvalidNativeXAPFrame
+	}
+	full, err := wire.ParseNativeXAPSemiSpendFull(raw, expected, expectedVersion, maxBytes)
+	if err != nil {
+		return err
+	}
+	if full.TxID() != baseID || full.WitnessID() != witnessID {
+		return wire.ErrInvalidNativeXAPFrame
+	}
+	tx, base, err := wire.ParseNativeXAPSpendBase(full.BaseBytes(), expected, expectedVersion, maxBytes)
+	if err != nil {
+		return err
+	}
+	stacks := full.InputWitnesses()
+	if base.TxID() != baseID || len(stacks) != len(tx.TxIn) {
+		return wire.ErrInvalidNativeXAPFrame
+	}
+	if err := checkNativeSemiSpendShape(tx, previous, spendSlot); err != nil {
+		return err
+	}
+	for i, in := range tx.TxIn {
+		in.Witness = stacks[i]
+	}
+	parts, err := prepareNativeXAPTaprootIngredientsWithSemi(tx, expectedVersion, expected, previous, maxBytes, &spendSlot)
+	if err != nil {
+		return err
+	}
+	return verifyNativeXAPTaprootInputs(parts)
+}
+
+// SignNativeXAPSemiInput signs one actual native M/T input of an explicitly
+// approved Base. It uses the same complete authenticated prevout projection
+// as the normal node verifier, without a fixture registration or input ordinal.
+// The caller owns the selected account key and assembles all witnesses and
+// the applicable proof; signing alone does not authorize a state transition.
+func SignNativeXAPSemiInput(base []byte, expected wire.NativeXAPContext,
+	expectedVersion int32, approvedID chainhash.Hash, previous map[wire.OutPoint]NativeXAPPrevout,
+	vin int, hashType SigHashType, key *btcec.PrivateKey, maxBytes int, spendSlot byte) ([]byte, error) {
+
+	if hashType != SigHashDefault && hashType != SigHashAll {
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	_, parts, err := prepareNativeXAPSemiSigning(base, expected, expectedVersion, approvedID, previous, maxBytes, spendSlot)
+	if err != nil {
+		return nil, err
+	}
+	return signNativeXAPTaprootInput(parts, vin, hashType, key, nil)
+}
+
+// SignNativeXAPSemiBase signs every input using the selected account's
+// payment key and attaches the supplied transaction-wide proof. The proof
+// remains subject to independent node verification, as do fees and maturity.
+func SignNativeXAPSemiBase(base []byte, expected wire.NativeXAPContext,
+	expectedVersion int32, approvedID chainhash.Hash, previous map[wire.OutPoint]NativeXAPPrevout,
+	hashType SigHashType, key *btcec.PrivateKey, proof []byte, maxBytes int, spendSlot byte) (*wire.NativeXAPSemiSpendFull, error) {
+
+	if (hashType != SigHashDefault && hashType != SigHashAll) || len(proof) != wire.NativeXAPSemiSpendProofSize {
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	tx, parts, err := prepareNativeXAPSemiSigning(base, expected, expectedVersion, approvedID, previous, maxBytes, spendSlot)
+	if err != nil {
+		return nil, err
+	}
+	stacks := make([]wire.TxWitness, len(tx.TxIn))
+	for i := range tx.TxIn {
+		sig, err := signNativeXAPTaprootInput(parts, i, hashType, key, nil)
+		if err != nil {
+			return nil, err
+		}
+		stacks[i] = wire.TxWitness{sig}
+	}
+	full, err := wire.EncodeNativeXAPSemiSpendFull(base, stacks, proof, expected, expectedVersion, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if full.TxID() != approvedID || full.WitnessID() == approvedID || !bytes.Equal(full.BaseBytes(), base) {
+		return nil, wire.ErrInvalidNativeXAPFrame
+	}
+	if err := CheckNativeSemiSignatures(full.FullBytes(), expected,
+		expectedVersion, approvedID, full.WitnessID(), previous, maxBytes, spendSlot); err != nil {
+		return nil, err
+	}
+	return full, nil
+}
+
+func prepareNativeXAPSemiSigning(base []byte, expected wire.NativeXAPContext,
+	expectedVersion int32, approvedID chainhash.Hash, previous map[wire.OutPoint]NativeXAPPrevout,
+	maxBytes int, spendSlot byte) (*wire.MsgTx, *nativeXAPTaprootIngredients, error) {
+
+	maxBytes = min(maxBytes, wire.MaxBlockPayload)
+	if approvedID == (chainhash.Hash{}) || maxBytes <= 0 || len(base) > maxBytes {
+		return nil, nil, wire.ErrInvalidNativeXAPFrame
+	}
+	tx, frame, err := wire.ParseNativeXAPSpendBase(base, expected, expectedVersion, maxBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if frame.TxID() != approvedID || !bytes.Equal(frame.BaseBytes(), base) {
+		return nil, nil, wire.ErrInvalidNativeXAPFrame
+	}
+	if err := checkNativeSemiSpendShape(tx, previous, spendSlot); err != nil {
+		return nil, nil, err
+	}
+	parts, err := prepareNativeXAPTaprootIngredientsWithSemi(tx, expectedVersion, expected, previous, maxBytes, &spendSlot)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tx, parts, nil
+}
+
+// Native M signatures apply to spending an M prevout or creating an M
+// payment on this chain. The proof separately enforces conservation.
+func checkNativeSemiSpendShape(tx *wire.MsgTx, previous map[wire.OutPoint]NativeXAPPrevout, spendSlot byte) error {
+	hasM := false
+	for _, in := range tx.TxIn {
+		if in == nil {
+			return wire.ErrInvalidNativeXAPFrame
+		}
+		out := previous[in.PreviousOutPoint].Output
+		if out == nil {
+			return wire.ErrInvalidNativeXAPFrame
+		}
+		hasM = hasM || out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeSemi
+	}
+	if hasM {
+		return nil
+	}
+	for _, out := range tx.TxOut {
+		if out == nil || !IsPayToTaproot(out.PkScript) {
+			return wire.ErrInvalidNativeXAPFrame
+		}
+		hasM = hasM || out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeSemi &&
+			out.SAssets.SpendChain == uint32(spendSlot)
+	}
+	if !hasM {
+		return wire.ErrInvalidNativeXAPFrame
 	}
 	return nil
 }

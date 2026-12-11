@@ -16,6 +16,9 @@ import (
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // devBTCNativeTASCENDPreparation binds one exact native T candidate to the
@@ -47,18 +50,6 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 	if err != nil || frame.TxID() != expectedR || frame.WitnessID() != expectedR {
 		return zero, errDevASCENDUnavailable
 	}
-	lock := candidate.TxOut[0].PkScript
-	if !txscript.IsPayToTaproot(lock) {
-		return zero, errDevASCENDUnavailable
-	}
-	_, program, err := txscript.ExtractWitnessProgramInfo(lock)
-	if err != nil {
-		return zero, errDevASCENDUnavailable
-	}
-	if _, err := schnorr.ParsePubKey(program); err != nil {
-		return zero, errDevASCENDUnavailable
-	}
-
 	host, ok := sindexer.DevBTCXAPAscendHint(candidate)
 	if !ok || host == (chainhash.Hash{}) {
 		return zero, errDevASCENDUnavailable
@@ -76,42 +67,123 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 	}
 
 	reply := &source.reply
-	if len(reply.Outputs) == 0 || len(reply.Outputs) > 2 {
+	if len(reply.Outputs) == 0 {
 		return zero, errDevASCENDUnavailable
 	}
-	var selected *devASCENDOutput
-	for i := range reply.Outputs {
-		out := &reply.Outputs[i]
-		switch {
-		case out.SpendChain == devASCENDBTC && out.Physical:
-			// Optional BTC change was matched to the actual original vout.
-		case out.SpendChain == devASCENDSN && !out.Physical && selected == nil &&
-			out.TxID == reply.XAPTxID && out.Index == uint32(i):
-			selected = out
-		default:
-			return zero, errDevASCENDUnavailable // no dropped foreign or extra SN leg
-		}
-	}
-	if selected == nil {
-		return zero, errDevASCENDUnavailable
-	}
-
 	deployments := make(map[string]devASCENDDeployment, len(reply.Deployments))
 	for _, d := range reply.Deployments {
 		deployments[d.Ticker] = d
 	}
-	basket := make(wire.TxAssets, len(selected.Assets))
-	for i, a := range selected.Assets {
-		d, found := deployments[a.Ticker]
-		units, ok := new(big.Int).SetString(a.Amount, 10)
-		if !found || !ok {
+	var outputs []*wire.TxOut
+	var first uint32
+	var ethMarkers []*wire.TxOut
+	for i := range reply.Outputs {
+		out := &reply.Outputs[i]
+		switch {
+		case out.SpendChain == devASCENDBTC && out.Physical:
+			continue
+		case out.SpendChain == devASCENDETH && !out.Physical &&
+			out.TxID == reply.XAPTxID && out.Index == uint32(i):
+			script, err := xwire.EncodeXAPDescendD3Script(out.SpendChain, out.Lock)
+			if err != nil {
+				return zero, errDevASCENDUnavailable
+			}
+			ethMarkers = append(ethMarkers, wire.NewTxOut(0, nil, script))
+			continue
+		case out.SpendChain == devASCENDSN && !out.Physical &&
+			out.TxID == reply.XAPTxID && out.Index == uint32(i):
+			// Use the original order, without BTC physical outputs.
+		default:
+			return zero, errDevASCENDUnavailable // no dropped foreign or extra SN leg
+		}
+		_, program, err := txscript.ExtractWitnessProgramInfo(out.Lock)
+		if err != nil || !txscript.IsPayToTaproot(out.Lock) {
 			return zero, errDevASCENDUnavailable
 		}
-		basket[i] = wire.AssetInfo{
-			Name:   wire.AssetName{Protocol: "xap", Type: indexer.ASSET_TYPE_FT, Ticker: d.Ticker},
-			Amount: indexer.Decimal{Precision: int(d.Precision), Value: units},
+		if _, err := schnorr.ParsePubKey(program); err != nil {
+			return zero, errDevASCENDUnavailable
+		}
+		if len(outputs) == 0 {
+			first = out.Index
+		}
+		basket := make(wire.TxAssets, len(out.Assets))
+		for j, a := range out.Assets {
+			d, found := deployments[a.Ticker]
+			units, ok := new(big.Int).SetString(a.Amount, 10)
+			if !found || !ok {
+				return zero, errDevASCENDUnavailable
+			}
+			basket[j] = wire.AssetInfo{
+				Name:   wire.AssetName{Protocol: "xap", Type: indexer.ASSET_TYPE_FT, Ticker: d.Ticker},
+				Amount: indexer.Decimal{Precision: int(d.Precision), Value: units},
+			}
+		}
+		outputs = append(outputs, wire.NewTxOut(0, basket, out.Lock))
+	}
+	if len(outputs) == 0 {
+		return zero, errDevASCENDUnavailable
+	}
+	outputs = append(outputs, ethMarkers...)
+	// Rebuild P from the committed source carrier, not the provider's
+	// projected virtual ID. The development provider still authenticates
+	// historical deployment precision, maturity and input ownership.
+	original, witness, ok := checkDevASCENDOriginal(reply.RawBlock, reply.BlockHash, reply.ParentHash,
+		reply.TxIndex, reply.CarrierIndex, source.hostID)
+	if !ok || witness != source.witnessID {
+		return zero, errDevASCENDUnavailable
+	}
+	originCtx := envelope.Context{Universe: target.Universe, Chain: devASCENDBTC}
+	mixed, err := txcore.ReadBTCMixedTransfer(original, reply.CarrierIndex, originCtx, source.hostID, MaxBlockBaseSize)
+	if err != nil {
+		return zero, errDevASCENDUnavailable
+	}
+	if err := mixed.CheckMixedTAsset(); err != nil {
+		return zero, rejectDevXAPCombined("Bitcoin mixed registration requires one transferred asset")
+	}
+	inputs := mixed.Inputs()
+	if len(inputs) != 1 || inputs[0].Hash != prev.Hash || inputs[0].Index != prev.Index {
+		return zero, errDevASCENDUnavailable
+	}
+	precisions := make(map[string]uint8, len(deployments))
+	for ticker, deployment := range deployments {
+		precisions[ticker] = deployment.Precision
+	}
+	base, sourceID, routes, err := mixed.ReconstructTransparentBase(precisions, MaxBlockBaseSize)
+	if err != nil || sourceID.String() != reply.XAPTxID || len(routes) != len(reply.Outputs) {
+		return zero, errDevASCENDUnavailable
+	}
+	sourceTx, err := xwire.ParseBase(base, MaxBlockBaseSize, false)
+	if err != nil || len(sourceTx.TxOut) != len(routes) {
+		return zero, errDevASCENDUnavailable
+	}
+	for i, route := range routes {
+		projected, actual := reply.Outputs[i], sourceTx.TxOut[i]
+		if route.Physical != projected.Physical || route.ID.Hash.String() != projected.TxID ||
+			route.ID.Index != projected.Index || actual.SAssets != nil || len(actual.Assets) != len(projected.Assets) {
+			return zero, errDevASCENDUnavailable
+		}
+		script := projected.Lock
+		if !route.Physical {
+			script, err = xwire.EncodeXAPDescendD3Script(projected.SpendChain, script)
+			if err != nil || actual.Value != 0 {
+				return zero, errDevASCENDUnavailable
+			}
+		}
+		if !bytes.Equal(actual.PkScript, script) {
+			return zero, errDevASCENDUnavailable
+		}
+		for j, a := range projected.Assets {
+			d, found := deployments[a.Ticker]
+			units, ok := new(big.Int).SetString(a.Amount, 10)
+			got := actual.Assets[j]
+			if !found || !ok || got.Name.Protocol != "xap" || got.Name.Type != indexer.ASSET_TYPE_FT ||
+				got.Name.Ticker != a.Ticker || got.Amount.Precision != int(d.Precision) ||
+				got.Amount.Value == nil || got.Amount.Value.Cmp(units) != 0 || got.BindingSat != 0 {
+				return zero, errDevASCENDUnavailable
+			}
 		}
 	}
+
 	sourceChain := [2]byte{0, devASCENDBTC}
 	locator := [2 + btchash.HashSize]byte{sourceChain[0], sourceChain[1]}
 	if n, err := hex.Decode(locator[2:], []byte(source.hostID.String())); err != nil || n != btchash.HashSize {
@@ -123,9 +195,12 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 	}
 	// Value and every BindingSat are zero. The rebuilt frame owns the actual
 	// signed script, coefficient and precision; none come from the candidate.
-	exactTx, exact, err := wire.NewNativeXAPBTCInboundTBase(target, version, ascend, selected.Lock, basket, MaxBlockBaseSize)
-	if err != nil || !bytes.Equal(raw, exact.FullBytes()) || ctx.Err() != nil {
+	exactTx, exact, err := wire.NewNativeXAPInboundTBase(target, version, ascend, outputs, MaxBlockBaseSize)
+	if err != nil || ctx.Err() != nil {
 		return zero, errDevASCENDUnavailable
+	}
+	if !bytes.Equal(raw, exact.FullBytes()) {
+		return zero, rejectDevXAPCombined("Bitcoin source does not authorize the native Anchor outputs")
 	}
 	p, err := chainhash.NewHashFromStr(reply.XAPTxID)
 	if err != nil {
@@ -138,7 +213,7 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 	return devBTCNativeTASCENDPreparation{
 		native: wire.OutPoint{Hash: expectedR, Index: 0},
 		original: nativeXAPOriginal{
-			outpoint:   wire.OutPoint{Hash: *p, Index: selected.Index},
+			outpoint:   wire.OutPoint{Hash: *p, Index: first},
 			birth:      wire.NativeXAPContext{Universe: target.Universe, ExecChain: sourceChain},
 			spendChain: target.ExecChain,
 			hostTxID:   chainhash.Hash(source.hostID),

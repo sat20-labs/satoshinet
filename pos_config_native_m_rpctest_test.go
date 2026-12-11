@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 
 	chainidentity "github.com/sat20-labs/indexer/common"
+	"github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -96,15 +99,43 @@ func TestNativeMDevelopmentStartupUsesManifestSlot(t *testing.T) {
 			t.Fatalf("slot zero lost: slot=%d present=%v", decoded, present)
 		}
 	}
-	_, legacy, err := wire.NewNativeXAPBTCInboundMBase(context, profile.TxVersion, ascend, pay, output, wire.MaxBlockPayload)
+	draft, frame, err := wire.NewNativeXAPBTCInboundMSlottedBase(context, profile.TxVersion, ascend, pay, output, 0, wire.MaxBlockPayload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := profile.ParseRPCTestNativeMAnchor(legacy.FullBytes(), wire.MaxBlockPayload); err == nil {
+	// Construct a malformed prerelease frame solely for rejection tests.
+	// Remove the explicit slot and adjust the enclosing CompactSize.
+	raw := frame.FullBytes()
+	body := bytes.Index(raw, append([]byte{2, 0, 34}, pay...))
+	if body < 3 || raw[body-3] != 0xfd {
+		t.Fatal("unexpected test fixture layout")
+	}
+	legacy := append(bytes.Clone(raw[:body+1]), raw[body+2:]...)
+	binary.LittleEndian.PutUint16(legacy[body-2:body], binary.LittleEndian.Uint16(raw[body-2:body])-1)
+	if _, _, err := profile.ParseRPCTestNativeMAnchor(legacy, wire.MaxBlockPayload); err == nil {
 		t.Fatal("default profile treated old FE as new")
 	}
+	// Direct controller calls also fail closed without the manifest, even
+	// when the startup configuration parser is not involved.
+	unbound := blockchain.DevBTCNativeMConfig{
+		ArrivalMode: blockchain.DevBTCNativeArrivalM,
+		Universe: profile.Universe, TxVersion: profile.TxVersion,
+		FirstHeight: profile.FirstHeight, Instance: profile.Instance,
+		BitcoinGenesis: profile.BitcoinGenesis,
+	}
+	if _, _, err := unbound.ParseRPCTestNativeMAnchor(legacy, wire.MaxBlockPayload); err == nil {
+		t.Fatal("unbound controller accepted the old M frame")
+	}
+	if _, err := unbound.EncodeRPCTestNativeMAnchor(draft, wire.MaxBlockPayload); err == nil {
+		t.Fatal("unbound controller encoded a valid slotted M frame")
+	}
+	full := unbound
+	full.ArrivalMode = blockchain.DevBTCNativeArrivalF
+	if _, _, err := full.ParseRPCTestNativeFAnchor(legacy, wire.MaxBlockPayload); err == nil {
+		t.Fatal("unbound F controller accepted a frame")
+	}
 	var historical wire.MsgTx
-	if err := historical.DeserializeBytes(legacy.FullBytes()); err != nil || historical.TxHash() != legacy.TxID() {
-		t.Fatalf("ordinary historical decoder must still recover the old FE identity: %v", err)
+	if err := historical.DeserializeBytes(legacy); err == nil {
+		t.Fatal("stock decoder accepted prerelease implicit-slot M FE")
 	}
 }

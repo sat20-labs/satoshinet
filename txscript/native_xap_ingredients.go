@@ -7,21 +7,23 @@ import (
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-// NativeXAPDeployment is an asset's accepted Bitcoin deployment identity,
+// NativeXAPDeployment is an asset's accepted deployment identity,
 // not the ID of the native transaction being spent or a virtual XAP ID.
 // This is a source fact, not a new wire field or its preimage encoding.
 type NativeXAPDeployment struct {
 	Chain    [2]byte // XAP family, network
-	HostTxID string  // canonical Bitcoin display hash from the accepted registry
+	HostTxID string  // canonical host display hash from the accepted registry
 }
 
 // The registry's display hash is reversed from its native raw hash bytes.
 // This parser rejects truncated/padded/noncanonical representations before
 // using the same Hash[:] convention as a normal wire.OutPoint.
-func (d NativeXAPDeployment) rawHostHash(chain [2]byte) (chainhash.Hash, error) {
-	if d.Chain != chain || len(d.HostTxID) != chainhash.MaxHashStringSize {
+func (d NativeXAPDeployment) rawHostHash(network byte) (chainhash.Hash, error) {
+	_, chainErr := xwire.DecodeChainTag(d.Chain)
+	if chainErr != nil || d.Chain[1] != network || len(d.HostTxID) != chainhash.MaxHashStringSize {
 		return chainhash.Hash{}, wire.ErrInvalidNativeXAPFrame
 	}
 	h, err := chainhash.NewHashFromStr(d.HostTxID)
@@ -39,7 +41,7 @@ type NativeXAPRegisteredAsset struct {
 // NativeXAPPrevout joins the actual spendable output to the registry facts
 // from its accepted source. The caller authenticates both in the same view;
 // neither can be filled from the wallet's requested transaction or ticker
-// alone. Bitcoin deployment IDs are required for all XAP asset entries.
+// alone. An authenticated deployment identity is required for every XAP asset entry.
 type NativeXAPPrevout struct {
 	Output *wire.TxOut
 	Assets map[wire.AssetName]NativeXAPRegisteredAsset
@@ -61,7 +63,7 @@ type nativeXAPTaprootInput struct {
 
 // A detached, transaction-local projection for review. This deliberately
 // cannot be supplied as legacy TxSigHashes by callers. The amount midstate
-// commits to each original asset and its authenticated Bitcoin deployment.
+// commits to each original asset and its authenticated deployment.
 // Context and framed TxData remain separate until the common TapSighash
 // writer. None of this is a cache entry or a witness authorization.
 type nativeXAPTaprootIngredients struct {
@@ -86,15 +88,44 @@ type nativeXAPTaprootIngredients struct {
 // the caller authenticates the full transaction and its wire budget first.
 func prepareNativeXAPTaprootIngredients(tx *wire.MsgTx, expectedVersion int32, expected wire.NativeXAPContext,
 	previous map[wire.OutPoint]NativeXAPPrevout, maxBytes int) (*nativeXAPTaprootIngredients, error) {
-	if !tx.IsNativeXAP() || tx.Version != expectedVersion || maxBytes <= 0 {
+	return prepareNativeXAPTaprootIngredientsWithSemi(tx, expectedVersion, expected, previous, maxBytes, nil)
+}
+
+// A nonnil slot authorizes only the M predecessor encoding in this signature
+// projection. It does not authorize its spend: callers must independently
+// verify the private proof, maturity and actual parent. F never uses P2TR
+// as its asset-owner authorization.
+func prepareNativeXAPTaprootIngredientsWithSemi(tx *wire.MsgTx, expectedVersion int32, expected wire.NativeXAPContext,
+	previous map[wire.OutPoint]NativeXAPPrevout, maxBytes int, semiSlot *byte) (*nativeXAPTaprootIngredients, error) {
+	return prepareNativeTaproot(tx, expectedVersion, expected, previous, maxBytes, semiSlot, false, false)
+}
+
+func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.NativeXAPContext,
+	previous map[wire.OutPoint]NativeXAPPrevout, maxBytes int, semiSlot *byte, createF, convertF bool) (*nativeXAPTaprootIngredients, error) {
+	if tx == nil || !tx.IsNativeXAP() || tx.Version != expectedVersion || maxBytes <= 0 {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	prevouts := make(map[wire.OutPoint]*wire.TxOut, len(previous))
 	for id, entry := range previous {
 		prevouts[id] = entry.Output
 	}
-	if err := CheckNativeXAPPrevouts(tx, expected, prevouts); err != nil {
+	if err := checkNativeXAPPrevouts(tx, expected, prevouts, semiSlot, maxBytes, convertF); err != nil {
 		return nil, err
+	}
+	// A semi-private signature can commit M outputs. The separate M proof
+	// verifier establishes their authorization and conservation.
+	assetBearing := false
+	for _, out := range tx.TxOut {
+		if out == nil {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
+		if s := out.SAssets; s != nil && !(semiSlot != nil && s.Mode == wire.PrivacyModeSemi || createF && s.Mode == wire.PrivacyModeFull) {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
+		assetBearing = assetBearing || out.SAssets != nil || len(out.Assets) != 0
+	}
+	if !assetBearing {
+		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	var context, data bytes.Buffer
 	if err := tx.WriteNativeXAPContext(&context); err != nil {
@@ -111,9 +142,13 @@ func prepareNativeXAPTaprootIngredients(tx *wire.MsgTx, expectedVersion int32, e
 	inputs := make([]nativeXAPTaprootInput, len(tx.TxIn))
 	byName := make(map[wire.AssetName]NativeXAPRegisteredAsset)
 	byDeployment := make(map[NativeXAPDeployment]wire.AssetName)
-	btcChain := [2]byte{0, expected.ExecChain[1]} // Bitcoin family in the same network
 	for i, in := range tx.TxIn {
 		p := previous[in.PreviousOutPoint]
+		if convertF && p.Output.SAssets != nil {
+			inputs[i] = nativeXAPTaprootInput{prevout: in.PreviousOutPoint, pkScript: bytes.Clone(p.Output.PkScript), value: p.Output.Value}
+			prevouts[in.PreviousOutPoint] = &wire.TxOut{PkScript: inputs[i].pkScript}
+			continue
+		}
 		if !IsPayToTaproot(p.Output.PkScript) || len(p.Assets) != len(p.Output.Assets) {
 			return nil, fmt.Errorf("native XAP input %d lacks a supported registered P2TR prevout", i)
 		}
@@ -128,9 +163,9 @@ func prepareNativeXAPTaprootIngredients(tx *wire.MsgTx, expectedVersion int32, e
 			input.assets = make([]nativeXAPTaprootAsset, len(p.Output.Assets))
 			for j, a := range p.Output.Assets {
 				r, ok := p.Assets[a.Name]
-				h, err := r.Deployment.rawHostHash(btcChain)
+				h, err := r.Deployment.rawHostHash(expected.ExecChain[1])
 				if !ok || err != nil || a.BindingSat != 0 {
-					return nil, fmt.Errorf("native XAP input %d lacks an exact Bitcoin deployment for %s", i, a.Name.Ticker)
+					return nil, fmt.Errorf("native XAP input %d lacks an exact deployment for %s", i, a.Name.Ticker)
 				}
 				if old, found := byName[a.Name]; found && old != r {
 					return nil, fmt.Errorf("native XAP input %d has a conflicting asset registration", i)
@@ -159,7 +194,7 @@ func prepareNativeXAPTaprootIngredients(tx *wire.MsgTx, expectedVersion int32, e
 }
 
 // The native amount midstate reuses the original amount and TxAssets fields.
-// Each original asset is followed by its fixed-width BTC chain tag and raw
+// Each original asset is followed by its fixed-width deployment chain tag and raw
 // H, in the actual ordered basket. Nothing is added for a sats-only prevout.
 func hashNativeXAPInputAmounts(inputs []nativeXAPTaprootInput) chainhash.Hash {
 	var raw bytes.Buffer

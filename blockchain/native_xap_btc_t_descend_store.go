@@ -125,9 +125,12 @@ func dbReadDevTD3Record(dbTx database.Tx, n chainhash.Hash, route devTD3Route) (
 	return &r, nil
 }
 
-func hasDevTD3Block(block *wire.MsgBlock) bool {
-	for _, tx := range block.Transactions {
-		if tx.IsNativeXAP() && !tx.IsNativeXAPSemiSpend() && !IsAnchorTx(tx) {
+func (m *devBTCNativeMContext) hasDevTD3Block(block *btcutil.Block) bool {
+	if block == nil || m.indexedETHInbound() || m == nil && block.Height() != devTD3Height {
+		return false
+	}
+	for _, tx := range block.MsgBlock().Transactions {
+		if tx.IsNativeXAP() && !tx.IsNativeXAPSemiSpend() && !tx.IsNativeXAPFullMove() && !IsAnchorTx(tx) && scommon.HasXAPDescendD3Hint(tx) {
 			return true
 		}
 	}
@@ -182,7 +185,7 @@ func readDevTD3RouteShape(tx *wire.MsgTx) (devTD3Route, error) {
 		!txscript.IsUnspendable(out.PkScript) {
 		return 0, wire.ErrInvalidNativeXAPFrame
 	}
-	exports, _, err := scommon.ClassifyNativeXAPDescends(tx)
+	exports, _, err := scommon.ClassifyNativeXAPDescends(tx, nil)
 	if err != nil || len(exports) != 1 || exports[0].Vout != 0 || exports[0].Mode != 0 {
 		return 0, wire.ErrInvalidNativeXAPFrame
 	}
@@ -250,18 +253,17 @@ func (b *BlockChain) dbDevTD3Origin(dbTx database.Tx, parent *blockNode,
 		return nil, err
 	}
 	op := plan.nativeMAt(int(r.slot))
-	if op == nil || op.output == nil || op.receipt.id != r.id || op.receipt.origin.host != host {
+	if op == nil || len(op.outputs) != 1 || op.outputs[0] == nil || op.receipt.id != r.id || op.receipt.origin.host != host {
 		return nil, devBTCNativeMCorruption("native T D3 origin does not match its R")
 	}
 	return op, nil
 }
 
 func encodeDevTD3Undo(stxo SpentTxOut) ([]byte, error) {
-	if !stxo.NativeT || stxo.SAssets != nil || stxo.Height != devTD3Height-2 {
+	if !stxo.NativeT || stxo.SAssets != nil || stxo.Height != devTD3Height-2 || stxo.IsCoinBase || stxo.Amount != 0 {
 		return nil, devBTCNativeMCorruption("native T D3 requires its exact typed R:0 undo")
 	}
-	return serializeStoredNativeT(&wire.TxOut{Value: stxo.Amount, Assets: stxo.Assets,
-		PkScript: stxo.PkScript}, stxo.Height, stxo.IsCoinBase)
+	return serializeNativeTSpendJournal([]SpentTxOut{stxo})
 }
 
 // Decode the exact singleton modern journal only under the matching T
@@ -282,11 +284,14 @@ func dbReadDevTD3Undo(dbTx database.Tx, block *btcutil.Block, raw []byte, modern
 	if r == nil || !r.matchesBlock(block, member) || r.undoHash != chainhash.HashH(raw) {
 		return nil, devBTCNativeMCorruption("native T D3 journal and commit differ")
 	}
-	out, h, err := decodeStoredNativeT(raw)
-	if err != nil || h != devTD3Height-2 {
+	rows, err := deserializeNativeTSpendJournal(raw, []*wire.MsgTx{member.MsgTx()})
+	if err != nil || len(rows) != 1 {
 		return nil, devBTCNativeMCorruption("native T D3 journal lost its flagged R birth")
 	}
-	return []SpentTxOut{{NativeT: true, Amount: out.Value, Assets: out.Assets, PkScript: out.PkScript, Height: h}}, nil
+	if _, err := encodeDevTD3Undo(rows[0]); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 type devTD3Commit struct {
@@ -304,9 +309,6 @@ func (c *devTD3Commit) put(dbTx database.Tx) error {
 		return devBTCNativeMCorruption("native T D3 commit scope or undo changed")
 	}
 	if err := bucket.Put(devTD3Key(c.record.spend, c.route), c.record.bytes()); err != nil {
-		return err
-	}
-	if err := dbPutUtxoView(dbTx, c.view); err != nil {
 		return err
 	}
 	journal := dbTx.Metadata().Bucket(spendJournalBucketName)
@@ -327,6 +329,11 @@ func (b *BlockChain) dbCheckDevTD3Commit(dbTx database.Tx, node *blockNode, bloc
 // dbCheckedDevTD3Record keeps the existing commit check as the only restart
 // authority. The record is returned only after every existing check succeeds.
 func (b *BlockChain) dbCheckedDevTD3Record(dbTx database.Tx, node *blockNode, block *btcutil.Block) (*devTD3Record, error) {
+	return b.dbCheckedDevTD3RecordAt(dbTx, node, block, nil)
+}
+
+func (b *BlockChain) dbCheckedDevTD3RecordAt(dbTx database.Tx, node *blockNode, block *btcutil.Block,
+	detachView *UtxoViewpoint) (*devTD3Record, error) {
 	if node == nil || node.parent == nil || node.height != devTD3Height || !b.bestChain.Contains(node) ||
 		*block.Hash() != node.hash || block.MsgBlock().Header.PrevBlock != node.parent.hash {
 		return nil, devBTCNativeMCorruption("native T D3 block is not its canonical occurrence")
@@ -364,7 +371,7 @@ func (b *BlockChain) dbCheckedDevTD3Record(dbTx database.Tx, node *blockNode, bl
 		return nil, devBTCNativeMCorruption("canonical native T D3 undo lacks its exact R")
 	}
 	got, a := encodeDevTD3Undo(stxos[0])
-	want, c := serializeStoredNativeT(op.output, op.receipt.height, false)
+	want, c := serializeStoredNativeT(op.outputs[0], op.receipt.height, false)
 	if a != nil || c != nil || !bytes.Equal(got, want) {
 		return nil, devBTCNativeMCorruption("canonical native T D3 typed undo differs from R:0")
 	}
@@ -372,11 +379,15 @@ func (b *BlockChain) dbCheckedDevTD3Record(dbTx database.Tx, node *blockNode, bl
 	if utxos == nil {
 		return nil, devBTCNativeMCorruption("missing native T D3 UTXO bucket")
 	}
+	if detachView != nil && *detachView.BestHash() != node.hash {
+		return nil, devBTCNativeMCorruption("native T D3 detach view is not at the spend")
+	}
 	for _, id := range [2]wire.OutPoint{op.receipt.outpoint(), {Hash: r.spend}} {
-		key := outpointKey(id)
-		present := utxos.Get(*key) != nil
-		recycleOutpointKey(key)
-		if present {
+		raw, err := nativeXAPRawUTXOAtCut(dbTx, utxos, id, detachView, m)
+		if err != nil {
+			return nil, err
+		}
+		if raw != nil {
 			return nil, devBTCNativeMCorruption("native T D3 R was not debited or export has a local UTXO")
 		}
 	}

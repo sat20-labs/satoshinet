@@ -119,7 +119,8 @@ func (g *BlkTmplGenerator) buildRPCTestBTCPlain(profile blockchain.DevBTCNativeM
 	index *snindexer.IndexerMgr, parent chainhash.Hash, tier string) (*wire.MsgBlock, error) {
 	best := g.chain.BestSnapshot()
 	if best == nil || best.Hash != parent ||
-		(best.Height != profile.FirstHeight-1 && best.Height != profile.FirstHeight+1) ||
+		(best.Height != profile.FirstHeight-1 && best.Height != profile.FirstHeight+1 &&
+			!(best.Height == profile.FirstHeight+3 && (tier == "T" || tier == "F") && g.chain.IndexedNativeSpendEnabled() && profile.EthereumGenesis == "")) ||
 		!g.chain.POSReady() || !index.InternalTipReady(int(best.Height), &parent) {
 		return nil, fmt.Errorf("native BTC %s plain proposal requires its exact ready stock parent", tier)
 	}

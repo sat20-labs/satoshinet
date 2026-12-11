@@ -246,7 +246,7 @@ func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode, proposal *btcu
 	var block *btcutil.Block
 	if err := b.db.View(func(tx database.Tx) error {
 		var err error
-		if xap.hasNativeM() {
+		if xap.hasNativeEffects() {
 			block, err = dbFetchOwnedDevBTCNativeMBlock(tx, &node.hash)
 			if err == nil {
 				block.SetHeight(node.height)
@@ -261,12 +261,13 @@ func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode, proposal *btcu
 	// A same-header node may have been persisted while the native source
 	// was checked unlocked. Bind that exact archival approval to this
 	// caller's proposal before validating or committing its effects.
-	if xap.hasNativeM() {
+	if xap.hasNativeEffects() {
 		if err := b.checkDevBTCNativeMStoredProposal(block, proposal, allowUnsigned); err != nil {
 			return nil, err
 		}
 	}
-	if err := b.checkConnectBlockTemplateLocked(block, xap); err != nil {
+	view, err := b.checkConnectBlockTemplateViewLocked(block, xap)
+	if err != nil {
 		b.releaseContractPostState(block.Hash())
 		return nil, err
 	}
@@ -275,7 +276,10 @@ func (b *BlockChain) recoverStoredPOSBlockLocked(node *blockNode, proposal *btcu
 		b.releaseContractPostState(block.Hash())
 		return nil, err
 	}
-	main, err := b.connectBestChain(node, block, BFNone, xap)
+	if !xap.hasNativeEffects() {
+		view = nil
+	}
+	main, err := b.connectBestChain(node, block, BFNone, xap, view)
 	if err != nil {
 		b.releaseContractPostState(block.Hash())
 		return nil, err

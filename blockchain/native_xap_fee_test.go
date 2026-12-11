@@ -3,6 +3,7 @@
 package blockchain
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
@@ -115,31 +116,114 @@ func TestNativeXAPTransparentNetworkFee(t *testing.T) {
 	}
 }
 
+
+func TestNativeXAPTransparentAllSatsWithChange(t *testing.T) {
+	ctx := wire.NativeXAPContext{Universe: [32]byte{1}, ExecChain: [2]byte{1, 2}}
+	gas := nativeXAPDeploymentRef{name: wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"},
+		precision: 2, hostChain: [2]byte{0, 2}, hostTxID: chainhash.Hash{1}}
+	business := nativeXAPDeploymentRef{name: wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "token"},
+		precision: 2, hostChain: [2]byte{0, 2}, hostTxID: chainhash.Hash{4}}
+	assetID := wire.OutPoint{Hash: chainhash.Hash{2}}
+	satID := wire.OutPoint{Hash: chainhash.Hash{3}, Index: 1}
+	script := append([]byte{0x51, 0x20}, make([]byte, 32)...)
+	assets := func(g, b int64) wire.TxAssets {
+		return wire.TxAssets{
+			{Name: gas.name, Amount: common.Decimal{Precision: 2, Value: big.NewInt(g)}},
+			{Name: business.name, Amount: common.Decimal{Precision: 2, Value: big.NewInt(b)}},
+		}
+	}
+	entries := func(g, b int64) []nativeXAPTransparentBasketEntry {
+		return []nativeXAPTransparentBasketEntry{
+			{deployment: gas, amount: big.NewInt(g)}, {deployment: business, amount: big.NewInt(b)},
+		}
+	}
+	prepared := &nativeXAPPreparedInputs{
+		ordered: []nativeXAPPreparedInput{
+			{id: assetID, previous: wire.NewTxOut(0, assets(5000, 125), script),
+				original: &nativeXAPOriginal{outpoint: assetID, birth: ctx, spendChain: ctx.ExecChain, hostTxID: assetID.Hash},
+				deployments: []nativeXAPDeploymentRef{gas, business}},
+			{id: satID, previous: wire.NewTxOut(100, nil, script)},
+		},
+		byID: map[wire.OutPoint]int{assetID: 0, satID: 1},
+	}
+	for _, tc := range []struct {
+		name string
+		sats, gas, business int64
+		ok bool
+	}{
+		{"exact", 30, 5000, 125, true},
+		{"short", 29, 5000, 125, false},
+		{"overpay", 31, 5000, 125, true},
+		{"gas-loss", 30, 4999, 125, false},
+		{"business-loss", 30, 5000, 124, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, err := wire.NewNativeXAPTransparentSpendBase(ctx, wire.TxVersion,
+				[]*wire.TxIn{wire.NewTxIn(&assetID, nil, nil), wire.NewTxIn(&satID, nil, nil)},
+				[]*wire.TxOut{wire.NewTxOut(0, assets(tc.gas, tc.business), script), wire.NewTxOut(100-tc.sats, nil, script)},
+				[]byte{0, 0, 0}, 0, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, _, err := wire.ParseNativeXAPTransparentBase(frame.BaseBytes(), ctx, wire.TxVersion, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baskets := nativeXAPTransparentBaskets{
+				inputs: []nativeXAPTransparentInputBasket{
+					{previous: assetID, entries: entries(5000, 125)}, {previous: satID},
+				},
+				outputs: [][]nativeXAPTransparentBasketEntry{entries(tc.gas, tc.business), nil},
+			}
+			sats, delta, err := checkNativeXAPTransparentNetworkFee(tx, prepared, baskets, nil, 37)
+			if (err == nil) != tc.ok {
+				t.Fatalf("want success %v, got %v", tc.ok, err)
+			}
+			if tc.ok && (sats != tc.sats || delta.Sign() != 0) {
+				t.Fatalf("wrong actual fees: sats=%d GAS=%v", sats, delta)
+			}
+		})
+	}
+}
+
 func TestNativeXAPTransparentConservationByDeployment(t *testing.T) {
 	chain := [2]byte{0, 2}
 	a := nativeXAPDeploymentRef{hostChain: chain, hostTxID: chainhash.Hash{1}}
+	// Native deployments must all be on BTC, but distinct deployment
+	// transactions remain distinct assets regardless of spend domain.
 	b := nativeXAPDeploymentRef{hostChain: chain, hostTxID: chainhash.Hash{2}}
+	c := nativeXAPDeploymentRef{hostChain: chain, hostTxID: chainhash.Hash{3}}
 	entry := func(d nativeXAPDeploymentRef, n int64) nativeXAPTransparentBasketEntry {
 		return nativeXAPTransparentBasketEntry{deployment: d, amount: big.NewInt(n)}
 	}
 	baskets := nativeXAPTransparentBaskets{
 		inputs: []nativeXAPTransparentInputBasket{
 			{entries: []nativeXAPTransparentBasketEntry{entry(a, 11), entry(b, 7)}},
-			{entries: []nativeXAPTransparentBasketEntry{entry(a, 9)}},
+			{entries: []nativeXAPTransparentBasketEntry{entry(a, 9), entry(c, 3)}},
 		},
 		outputs: [][]nativeXAPTransparentBasketEntry{
-			{entry(a, 5), entry(b, 7)}, {entry(a, 15)},
+			{entry(a, 5), entry(b, 7)}, {entry(a, 15), entry(c, 3)},
 		},
 	}
-	if err := checkNativeXAPTransparentConservation(baskets, chain); err != nil {
+	if err := checkNativeXAPTransparentConservation(baskets, chain[1]); err != nil {
 		t.Fatal(err)
 	}
+	for _, invalidChain := range [][2]byte{{0, 1}, {1, 2}, {2, 2}, {3, 2}} {
+		bad := nativeXAPDeploymentRef{hostChain: invalidChain, hostTxID: c.hostTxID}
+		baskets.inputs[1].entries[1].deployment = bad
+		baskets.outputs[1][1].deployment = bad
+		if err := checkNativeXAPTransparentConservation(baskets, chain[1]); err == nil {
+			t.Fatal("accepted a native deployment outside the instance Bitcoin network")
+		}
+	}
+	baskets.inputs[1].entries[1].deployment = c
+	baskets.outputs[1][1].deployment = c
 	baskets.outputs[1][0].amount.SetInt64(14)
-	if err := checkNativeXAPTransparentConservation(baskets, chain); err == nil {
+	if err := checkNativeXAPTransparentConservation(baskets, chain[1]); err == nil {
 		t.Fatal("free DeAnchor accepted an asset deficit")
 	}
 	baskets.outputs[0][1].amount.SetInt64(8)
-	if err := checkNativeXAPTransparentConservation(baskets, chain); err == nil {
+	if err := checkNativeXAPTransparentConservation(baskets, chain[1]); err == nil {
 		t.Fatal("one deployment subsidized another")
 	}
 }
@@ -186,13 +270,13 @@ func TestNativeXAPTransparentParentCustody(t *testing.T) {
 		t.Run(tc, func(t *testing.T) {
 			view := NewUtxoViewpoint()
 			view.SetBestHash(&parent.hash)
-			view.addTxOut(id, cloneNativeXAPTransparentPrevious(out), false, birth.height)
+			view.addTxOut(id, cloneNativeXAPPrevious(out), false, birth.height)
 			local := view.LookupEntry(id)
 			local.markNativeXAPTransparent()
 			record := &nativeXAPAcceptedPrevious{
 				original: nativeXAPOriginal{outpoint: id, birth: ctx, spendChain: ctx.ExecChain,
 					hostTxID: id.Hash, height: uint32(birth.height), blockHash: birth.hash},
-				output:      *cloneNativeXAPTransparentPrevious(out),
+				output:      *cloneNativeXAPPrevious(out),
 				deployments: []nativeXAPDeploymentRef{gas},
 			}
 			reader := &testNativeTParent{parent: parent, universe: ctx.Universe, record: record, deployment: gas}
@@ -249,7 +333,7 @@ func TestNativeXAPTransparentParentCustody(t *testing.T) {
 			}
 			frame, err := wire.NewNativeXAPTransparentSpendBase(ctx, wire.TxVersion,
 				[]*wire.TxIn{wire.NewTxIn(&id, nil, nil)},
-				[]*wire.TxOut{cloneNativeXAPTransparentPrevious(out)}, []byte{0, 0, 0}, 0, 10000)
+				[]*wire.TxOut{cloneNativeXAPPrevious(out)}, []byte{0, 0, 0}, 0, 10000)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -260,6 +344,21 @@ func TestNativeXAPTransparentParentCustody(t *testing.T) {
 			if _, err := projectNativeXAPTransparentBaskets(parent, ctx, tx, got, accepted); err != nil {
 				t.Fatal(err)
 			}
+			sibling := &blockNode{height: parent.height, hash: chainhash.Hash{99}, parent: birth}
+			other := &testNativeTParent{parent: sibling, universe: ctx.Universe, record: record, deployment: gas}
+			if _, err := projectNativeXAPTransparentBaskets(sibling, ctx, tx, got, other); err == nil {
+				t.Fatal("basket projection reused prepared inputs from a different branch")
+			}
+			record.spent = true
+			if _, err := projectNativeXAPTransparentBaskets(parent, ctx, tx, got, accepted); err == nil {
+				t.Fatal("basket projection reused a consumed predecessor at the same parent")
+			}
+			record.spent = false
+			record.output.Value++
+			if _, err := projectNativeXAPTransparentBaskets(parent, ctx, tx, got, accepted); err == nil {
+				t.Fatal("basket projection reused a changed predecessor at the same parent")
+			}
+			record.output.Value--
 			reader.deployment.hostTxID[0] ^= 0xff
 			if _, err := projectNativeXAPTransparentBaskets(parent, ctx, tx, got, accepted); err == nil {
 				t.Fatal("basket projection reused a prepared deployment after registry identity changed")
@@ -322,5 +421,74 @@ func TestNativeXAPTransparentCoinbaseMaturity(t *testing.T) {
 		if height == 8 && err != nil || height == 9 && err == nil {
 			t.Fatalf("coinbase at %d, candidate 11, maturity 3: %v", height, err)
 		}
+	}
+}
+
+func TestNativeXAPFullMoveNetworkFee(t *testing.T) {
+	ctx := wire.NativeXAPContext{Universe: [32]byte{1}, ExecChain: [2]byte{1, 2}}
+	gas := nativeXAPDeploymentRef{
+		name: wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"},
+		precision: 2, hostChain: [2]byte{0, 2}, hostTxID: chainhash.Hash{1},
+	}
+	const height = uint64(123)
+	const slot = uint8(1)
+	rates, err := amount.FeeRatesAt(258, height)
+	if err != nil { t.Fatal(err) }
+	q := rates.NewFee()
+	if err := q.Add(amount.FeeFullyHidden, true); err != nil { t.Fatal(err) }
+	if err := q.Add(amount.FeeFullyHidden, false); err != nil { t.Fatal(err) }
+	want, err := q.Quote(gas.precision, 0, new(big.Int))
+	if err != nil { t.Fatal(err) }
+	data, err := amount.AppendU128(nil, want)
+	if err != nil { t.Fatal(err) }
+	data = append(data, 0, 0)
+	prior, err := wire.NewNativeXAPFullLocalOutput([32]byte{3}, slot, bytes.Repeat([]byte{4}, 6*32))
+	if err != nil { t.Fatal(err) }
+	next, err := wire.NewNativeXAPFullLocalOutput([32]byte{5}, slot, bytes.Repeat([]byte{6}, 6*32))
+	if err != nil { t.Fatal(err) }
+	in := wire.OutPoint{Hash: chainhash.Hash{7}, Index: 1}
+	base, err := wire.NewDevNativeXAPFullMoveBase(ctx, in, slot, next, data, wire.MaxBlockPayload)
+	if err != nil { t.Fatal(err) }
+	full, err := wire.BuildDevNativeXAPFullMove(base.BaseBytes(), ctx, in, slot,
+		wire.DevNativeXAPFullMoveWitness{AuthTag: [32]byte{9}, Proof: [128]byte{10}}, wire.MaxBlockPayload)
+	if err != nil { t.Fatal(err) }
+	var tx wire.MsgTx
+	if err := tx.DeserializeBytes(full.FullBytes()); err != nil { t.Fatal(err) }
+	debit := new(big.Int).Set(want)
+	assets, err := checkNativeXAPFullMoveNetworkFee(&tx, []*wire.TxOut{prior}, height, gas, debit)
+	if err != nil || len(assets) != 1 || assets[0].Name != gas.name ||
+		assets[0].Amount.Precision != int(gas.precision) || assets[0].Amount.Value.Cmp(want) != 0 {
+		t.Fatalf("fee projection: %v %v", assets, err)
+	}
+	debit.SetInt64(0)
+	if assets[0].Amount.Value.Cmp(want) != 0 { t.Fatal("fee aliases proof debit") }
+	badGas := gas
+	badGas.hostTxID = chainhash.Hash{}
+	wrongChain := gas
+	wrongChain.hostChain = [2]byte{1, 2}
+	wrongPrecision := gas
+	wrongPrecision.precision = 1
+	badPrior := *prior
+	badPrior.Value = 1
+	for _, tc := range []struct {
+		name string
+		prior []*wire.TxOut
+		gas nativeXAPDeploymentRef
+		debit *big.Int
+	}{
+		{"missing prior", nil, gas, want},
+		{"wrong prior tier", []*wire.TxOut{{}}, gas, want},
+		{"unaccounted sats", []*wire.TxOut{&badPrior}, gas, want},
+		{"missing deployment", []*wire.TxOut{prior}, badGas, want},
+		{"wrong deployment chain", []*wire.TxOut{prior}, wrongChain, want},
+		{"wrong precision", []*wire.TxOut{prior}, wrongPrecision, want},
+		{"missing debit", []*wire.TxOut{prior}, gas, nil},
+		{"different proof debit", []*wire.TxOut{prior}, gas, new(big.Int).Sub(want, big.NewInt(1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := checkNativeXAPFullMoveNetworkFee(&tx, tc.prior, height, tc.gas, tc.debit); err == nil {
+				t.Fatal("unexpected fee acceptance")
+			}
+		})
 	}
 }

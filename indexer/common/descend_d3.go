@@ -7,6 +7,7 @@ import (
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/txscript"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // D3 is a logical name; its payload starts with 0x58, 0x01, not ASCII D3.
@@ -48,7 +49,6 @@ type DescendD3Settlement struct {
 }
 
 func EncodeDescendD3(p DescendD3Payload) ([]byte, error) {
-	const headerLen = 5
 	// This validates only the known ChainTag family encoding. It does not
 	// restrict the network code or authorize any configured destination.
 	if p.Destination>>8 > 2 {
@@ -61,16 +61,18 @@ func EncodeDescendD3(p DescendD3Payload) ([]byte, error) {
 			return nil, ErrInvalidDescendD3
 		}
 	case DescendD3XAP:
-		if p.STP != nil || len(p.PayScript) > MAX_PAYLOAD_LEN-headerLen {
+		if p.STP != nil {
 			return nil, ErrInvalidDescendD3
 		}
+		raw, err := xwire.EncodeXAPDescendD3(uint32(p.Destination), p.PayScript)
+		if err != nil {
+			return nil, ErrInvalidDescendD3
+		}
+		return raw, nil
 	default:
 		return nil, ErrInvalidDescendD3
 	}
 	raw := []byte{descendD3Prefix, descendD3Version, byte(p.Destination >> 8), byte(p.Destination), byte(p.Kind)}
-	if p.Kind == DescendD3XAP {
-		return append(raw, p.PayScript...), nil
-	}
 
 	// Copy chainhash in its internal byte order, just as D2 does.
 	raw = append(raw, p.STP.Operation)
@@ -127,7 +129,11 @@ func ParseDescendD3(raw []byte) (DescendD3Payload, error) {
 		}
 		p.STP = s
 	case DescendD3XAP:
-		p.PayScript = bytes.Clone(body)
+		destination, body, err := xwire.ParseXAPDescendD3(raw)
+		if err != nil || destination != uint32(p.Destination) {
+			return DescendD3Payload{}, ErrInvalidDescendD3
+		}
+		p.PayScript = body
 	default:
 		return DescendD3Payload{}, ErrInvalidDescendD3
 	}
@@ -141,6 +147,16 @@ func ParseDescendD3(raw []byte) (DescendD3Payload, error) {
 // DescendD3Script uses the existing DESCENDING carrier; it does not wire a
 // parser into ordinary SatoshiNet handling or grant an STP fee exception.
 func DescendD3Script(p DescendD3Payload) ([]byte, error) {
+	if p.Kind == DescendD3XAP {
+		if p.STP != nil {
+			return nil, ErrInvalidDescendD3
+		}
+		script, err := xwire.EncodeXAPDescendD3Script(uint32(p.Destination), p.PayScript)
+		if err != nil {
+			return nil, ErrInvalidDescendD3
+		}
+		return script, nil
+	}
 	raw, err := EncodeDescendD3(p)
 	if err != nil {
 		return nil, err
@@ -162,6 +178,15 @@ func ParseDescendD3Script(script []byte) (DescendD3Payload, error) {
 	raw := t.Data()
 	if !t.Done() || t.Err() != nil {
 		return DescendD3Payload{}, ErrInvalidDescendD3
+	}
+	// Recognize the XAP branch before the unchanged STP parser. A
+	// malformed XAP wrapper is an error, never a fallback to STP.
+	if len(raw) >= 5 && raw[0] == descendD3Prefix && raw[4] == byte(DescendD3XAP) {
+		destination, body, err := xwire.ParseXAPDescendD3Script(script)
+		if err != nil {
+			return DescendD3Payload{}, ErrInvalidDescendD3
+		}
+		return DescendD3Payload{Destination: uint16(destination), Kind: DescendD3XAP, PayScript: body}, nil
 	}
 	outer, err := NullDataScript(CONTENT_TYPE_DESCENDING, raw)
 	if err != nil || !bytes.Equal(outer, script) {

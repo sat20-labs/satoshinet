@@ -355,15 +355,13 @@ func (b *BlockChain) applyDevTD3Block(ctx context.Context, P, R, B chainhash.Has
 	// or the actual independently checked native P2TR witness.
 	terms, heldErr := b.readDevTD3Terms(work, p, ff, route)
 	if heldErr == nil {
-		assets := make(map[wire.AssetName]txscript.NativeXAPRegisteredAsset, len(terms.deployments))
-		for _, d := range terms.deployments {
-			assets[d.name] = txscript.NativeXAPRegisteredAsset{
-				Deployment: txscript.NativeXAPDeployment{Chain: d.hostChain, HostTxID: d.hostTxID.String()}, Precision: d.precision,
-			}
+		var prior txscript.NativeXAPPrevout
+		prior, heldErr = nativeXAPSignaturePrevout(p.previous, terms.deployments)
+		if heldErr == nil {
+			prev := map[wire.OutPoint]txscript.NativeXAPPrevout{p.registration: prior}
+			heldErr = txscript.CheckNativeXAPTransparentKeyPathSignatures(ff, terms.ctx, b.devBTCNativeM.version,
+				p.full.TxID(), p.full.WitnessID(), prev, devMToTFullLimit)
 		}
-		prev := map[wire.OutPoint]txscript.NativeXAPPrevout{p.registration: {Output: p.previous, Assets: assets}}
-		heldErr = txscript.CheckNativeXAPTransparentKeyPathSignatures(ff, terms.ctx, b.devBTCNativeM.version,
-			p.full.TxID(), p.full.WitnessID(), prev, devMToTFullLimit)
 	}
 	if _, err := b.repinDevMToTBlock(work, block, owned, devTD3Height-1, P, B, best, proposal); err != nil {
 		return nil, err
@@ -379,7 +377,7 @@ func (b *BlockChain) commitDevTD3Block(ctx context.Context, block *btcutil.Block
 	sign func([]byte) ([]byte, error), route devTD3Route) (*btcutil.Block, error) {
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
-	parent, err := b.devMToTLiveParentLocked(p.parentHeight, p.parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(p.parentHeight, p.parentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +464,7 @@ func (b *BlockChain) checkDevTD3Scratch(node *blockNode, block *btcutil.Block, m
 	view := NewUtxoViewpoint()
 	view.SetBestHash(&node.parent.hash)
 	if err := b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, node.parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, node.parent); err != nil {
 			return err
 		}
 		if dbHasDevTD3Record(dbTx) {
@@ -482,60 +480,53 @@ func (b *BlockChain) checkDevTD3Scratch(node *blockNode, block *btcutil.Block, m
 			o.height != p.originHeight || o.slot != p.originSlot || o.carrier != p.originCarrier || o.point != p.original || o.spends[0] != p.bonded {
 			return errDevBTCNativeMUnavailable
 		}
-		utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-		if utxos == nil {
-			return devBTCNativeMCorruption("missing native T D3 parent UTXO bucket")
-		}
-		read := func(id wire.OutPoint) (*UtxoEntry, error) {
-			if row, found := b.utxoCache.cachedEntries.get(id); found {
-				return row, nil
-			}
-			return dbFetchUtxoEntry(dbTx, utxos, id)
-		}
-		row, err := read(p.registration)
+		reader, err := b.nativeXAPParentUTXOs(dbTx, nil)
 		if err != nil {
 			return err
 		}
-		if row == nil || row.IsSpent() || !row.IsNativeXAPTransparent() {
+		rows, err := reader.loadInputs(view, member.MsgTx(), node.height)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 || member.MsgTx().TxIn[0].PreviousOutPoint != p.registration || !rows[0].NativeT {
 			return ruleError(ErrMissingTxOut, "native T D3 R:0 is not unspent on the current parent")
 		}
-		live, a := encodeDevTD3Undo(row.spentOutput())
+		live, a := encodeDevTD3Undo(rows[0])
 		want, c := serializeStoredNativeT(p.previous, p.birthHeight, false)
 		if a != nil || c != nil || !bytes.Equal(live, want) {
 			return devBTCNativeMCorruption("native T D3 live R changed after ownership preflight")
 		}
-		view.entries[p.registration] = row.Clone()
-		coinbase := block.Transactions()[0]
-		for i, out := range coinbase.MsgTx().TxOut {
-			if txscript.IsUnspendable(out.PkScript) {
-				continue
-			}
-			row, err := read(wire.OutPoint{Hash: *coinbase.Hash(), Index: uint32(i)})
-			if err != nil {
+		for _, tx := range block.Transactions() {
+			if err := reader.checkOutputs(tx); err != nil {
 				return err
 			}
-			if row != nil && !row.IsSpent() {
-				return ruleError(ErrOverwriteTx, "native T D3 coinbase would overwrite an unspent output")
-			}
-		}
-		row, err = read(wire.OutPoint{Hash: *member.Hash()})
-		if err != nil {
-			return err
-		}
-		if row != nil && !row.IsSpent() {
-			return ruleError(ErrOverwriteTx, "native T D3 cannot have a local output")
 		}
 		return nil
 	}); err != nil {
 		return nil, nil, err
 	}
 	// This is the real local R, not the BTC P:n provenance from its v4 birth.
-	from := &nativeXAPOriginal{outpoint: p.registration, birth: terms.ctx, spendChain: terms.ctx.ExecChain,
-		hostTxID: p.registration.Hash, height: uint32(p.birthHeight), blockHash: p.birthHash}
-	prior := &nativeXAPPreparedInputs{byID: map[wire.OutPoint]int{p.registration: 0},
-		ordered: []nativeXAPPreparedInput{{id: p.registration, previous: p.previous, original: from,
-			deployments: terms.deployments}}}
+	if !isNativeXAPParentSnapshot(node.parent, terms) {
+		return nil, nil, nativeXAPParentNotReady(node.parent, errDevBTCNativeMUnavailable)
+	}
+	var accepted *nativeXAPParentSnapshot
+	err := b.db.View(func(dbTx database.Tx) error {
+		var err error
+		accepted, err = b.nativeXAPParentSnapshotFromView(dbTx, node.parent, terms.ctx, view, member.MsgTx().TxIn, []nativeXAPAcceptedPrevious{{
+			original: nativeXAPOriginal{outpoint: p.registration, birth: terms.ctx, spendChain: terms.ctx.ExecChain,
+				hostTxID: p.registration.Hash, height: uint32(p.birthHeight), blockHash: p.birthHash},
+			output: *p.previous, deployments: terms.deployments,
+		}}, terms.deployments, nil)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	tx := member.MsgTx()
+	prior, err := prepareNativeXAPTransparentInputs(node.parent, view, terms.ctx, tx.TxIn, accepted, b.chainParams)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Scratch validates the complete BTC basket independently of the
 	// stricter Gas-only gates on admission, commit and archive access.
 	actual, err := readDevTD3RouteShape(tx)
@@ -551,11 +542,11 @@ func (b *BlockChain) checkDevTD3Scratch(node *blockNode, block *btcutil.Block, m
 	}
 	// ETH has only its exact signed PayScript, checked by the named route.
 	// Both routes still check the full prior/outgoing basket and precision.
-	baskets, err := projectNativeXAPTransparentBaskets(node.parent, terms.ctx, tx, prior, terms)
+	baskets, err := projectNativeXAPTransparentBaskets(node.parent, terms.ctx, tx, prior, accepted)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := checkNativeXAPTransparentConservation(baskets, [2]byte{0, terms.ctx.ExecChain[1]}); err != nil {
+	if err := checkNativeXAPTransparentConservation(baskets, terms.ctx.ExecChain[1]); err != nil {
 		return nil, nil, err
 	}
 	_, data, _ := tx.NativeXAPFields()
@@ -568,26 +559,15 @@ func (b *BlockChain) checkDevTD3Scratch(node *blockNode, block *btcutil.Block, m
 	if sats, err := nativeXAPSatDelta(tx, prior); err != nil || sats != 0 {
 		return nil, nil, ruleError(ErrBadFees, "native T D3 has no SatoshiNet fee")
 	}
-	if err := checkCoinbaseFees(block.MsgBlock().Transactions[0], CalcBlockSubsidy(node.height, b.chainParams), nil); err != nil {
-		return nil, nil, err
-	}
-	if (CountSigOps(block.Transactions()[0])+CountSigOps(member))*WitnessScaleFactor > MaxBlockSigOpsCost {
-		return nil, nil, ruleError(ErrTooManySigOps, "native T D3 block exceeds the sigop limit")
-	}
-	lock, err := b.calcSequenceLock(node, member, view, false)
+	checked, err := view.prepareVerifiedNativeXAPSpend(block.Transactions()[1], p.full.FullBytes(), node.height, nil, prior, 0, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !SequenceLockActive(lock, node.height, CalcPastMedianTime(node.parent)) {
-		return nil, nil, ruleError(ErrUnfinalizedTx, "native T D3 sequence is not final")
+	stxos, err := b.connectVerifiedNativeXAPBlock(node, block, view, []*nativeXAPCheckedSpend{checked})
+	if err != nil {
+		return nil, nil, err
 	}
-	if b.chainParams.ContractsActive(node.height) {
-		if err := b.validateContractBlockFor(block, view, false); err != nil {
-			return nil, nil, err
-		}
-	}
-	stxos, err := view.connectDevTD3(block, member, route)
-	return view, stxos, err
+	return view, stxos, nil
 }
 
 func (b *BlockChain) readDevTD3Block(ctx context.Context, P, R, B chainhash.Hash, raw []byte, proposal bool,
@@ -610,7 +590,7 @@ func (b *BlockChain) readDevTD3Block(ctx context.Context, P, R, B chainhash.Hash
 	}
 	var stored *btcutil.Block
 	if err := b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, b.bestChain.Tip()); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, b.bestChain.Tip()); err != nil {
 			return err
 		}
 		var err error

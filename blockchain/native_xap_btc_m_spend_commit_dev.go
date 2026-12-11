@@ -11,7 +11,6 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
 	scommon "github.com/sat20-labs/satoshinet/indexer/common"
-	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 )
 
@@ -49,7 +48,21 @@ func (b *BlockChain) QuoteDevNativeMToTSats(ctx context.Context, parentHeight in
 	if registered != (wire.OutPoint{Hash: registration}) || registered != member.TxIn[0].PreviousOutPoint {
 		return 0, wire.ErrInvalidNativeXAPFrame
 	}
-	return devMToTSatFee(&member, previous[member.TxIn[1].PreviousOutPoint].Value)
+	ordered := make([]*wire.TxOut, len(member.TxIn))
+	for i, in := range member.TxIn {
+		ordered[i] = previous[in.PreviousOutPoint]
+		if ordered[i] == nil {
+			return 0, errDevBTCNativeMUnavailable
+		}
+	}
+	fee, err := devMToTSatFee(&member, ordered[1].Value)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkNativeXAPSatsNetworkFee(&member, ordered, uint64(parentHeight)+1, fee); err != nil {
+		return 0, err
+	}
+	return fee, nil
 }
 
 // ApproveDevNativeMToTBlock is the isolated fixture's only unsigned path.
@@ -92,11 +105,10 @@ func (b *BlockChain) applyDevMToTBlock(ctx context.Context, parentHeight int32,
 		registration == (chainhash.Hash{}) || len(raw) == 0 || len(raw) > wire.MaxBlockPayload {
 		return nil, errDevBTCNativeMUnavailable
 	}
-	// Explicit-slot M has a predecessor checker, not an enabled h35
-	// runtime. Keep this gate at the actual commit entry as well as
-	// the paired controller until the rest of that profile is wired.
-	if b.devBTCNativeM.hasDevBTCNativeMStorage() {
-		return nil, errDevBTCNativeMDisabled
+	// Require the verified current codec before doing any source work.
+	// The receipt, proof and durable undo all use that same slot binding.
+	if _, err := b.devBTCNativeM.nativeMStorageCodec(); err != nil {
+		return nil, err
 	}
 	proposal := sign != nil
 	owned := bytes.Clone(raw)
@@ -119,7 +131,7 @@ func (b *BlockChain) applyDevMToTBlock(ctx context.Context, parentHeight int32,
 	if err := cutoff.Err(); err != nil {
 		return nil, err
 	}
-	parent, err := b.devMToTLiveParentLocked(parentHeight, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(parentHeight, parentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +170,7 @@ func (b *BlockChain) applyDevMToTBlock(ctx context.Context, parentHeight int32,
 	} else if node.parent != parent || node.height != block.Height() || b.index.NodeStatus(node).KnownInvalid() || proposal {
 		return nil, errDevBTCNativeMUnavailable
 	}
-	view, stxos, err := b.checkDevMToTScratch(node, block, member, host, registration)
+	view, stxos, err := b.checkDevMToTScratch(node, block, member, prepared.raw[prepared.loc.TxStart:prepared.loc.TxStart+prepared.loc.TxLen], host, registration)
 	if err != nil {
 		b.releaseContractPostState(block.Hash())
 		return nil, err
@@ -225,12 +237,12 @@ func (b *BlockChain) applyDevMToTBlock(ctx context.Context, parentHeight int32,
 // checkDevMToTScratch runs only after same-FF proof and key-path ownership.
 // No network, generic legacy override, or cache mutation is performed here.
 func (b *BlockChain) checkDevMToTScratch(node *blockNode, block *btcutil.Block, member *btcutil.Tx,
-	host, registration chainhash.Hash) (*UtxoViewpoint, []SpentTxOut, error) {
+	verifiedFull []byte, host, registration chainhash.Hash) (*UtxoViewpoint, []SpentTxOut, error) {
 	view := NewUtxoViewpoint()
 	view.SetBestHash(&node.parent.hash)
 	var origin *devBTCNativeMOperation
 	if err := b.db.View(func(dbTx database.Tx) error {
-		if err := checkDevMToTDurableParent(dbTx, node.parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, node.parent); err != nil {
 			return err
 		}
 		var err error
@@ -244,41 +256,22 @@ func (b *BlockChain) checkDevMToTScratch(node *blockNode, block *btcutil.Block, 
 			}
 			return devBTCNativeMCorruption("native M to T commit already exists at its parent")
 		}
-		utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-		if utxos == nil {
-			return devBTCNativeMCorruption("missing native M to T parent UTXO bucket")
+		reader, err := b.nativeXAPParentUTXOs(dbTx, b.devBTCNativeM)
+		if err != nil {
+			return err
 		}
-		read := func(id wire.OutPoint) (*UtxoEntry, error) {
-			if row, found := b.utxoCache.cachedEntries.get(id); found {
-				return row, nil // a known tombstone is authoritative
-			}
-			return dbFetchUtxoEntryForNative(dbTx, utxos, id, b.devBTCNativeM)
+		rows, err := reader.loadInputs(view, member.MsgTx(), node.height)
+		if err != nil {
+			return err
 		}
-		for _, in := range member.MsgTx().TxIn {
-			id := in.PreviousOutPoint
-			row, err := read(id)
-			if err != nil {
-				return err
+		for _, row := range rows {
+			if row.NativeT {
+				return ruleError(ErrBadTxInput, "native M to T cannot consume a transparent native asset")
 			}
-			if row == nil || row.IsSpent() || row.IsNativeXAPTransparent() {
-				return ruleError(ErrMissingTxOut, "native M to T previous output is not available")
-			}
-			owned := row.Clone()
-			owned.pkScript = bytes.Clone(owned.pkScript)
-			view.entries[id] = owned
 		}
 		for _, tx := range block.Transactions() {
-			for i, out := range tx.MsgTx().TxOut {
-				if txscript.IsUnspendable(out.PkScript) {
-					continue
-				}
-				row, err := read(wire.OutPoint{Hash: *tx.Hash(), Index: uint32(i)})
-				if err != nil {
-					return err
-				}
-				if row != nil && !row.IsSpent() {
-					return ruleError(ErrOverwriteTx, "native M to T block would overwrite an unspent output")
-				}
+			if err := reader.checkOutputs(tx); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -289,6 +282,26 @@ func (b *BlockChain) checkDevMToTScratch(node *blockNode, block *btcutil.Block, 
 	undo := []SpentTxOut{view.LookupEntry(tx.TxIn[0].PreviousOutPoint).spentOutput(),
 		view.LookupEntry(tx.TxIn[1].PreviousOutPoint).spentOutput()}
 	if err := checkDevMToTUndo(b.devBTCNativeM, origin, tx, undo, b.chainParams.CoinbaseMaturity); err != nil {
+		return nil, nil, err
+	}
+	m := b.devBTCNativeM
+	slots := nativeSpendLocalSlots(tx, m.mStorage.spendChainSlot)
+	id := origin.receipt.outpoint()
+	var accepted *nativeXAPParentSnapshot
+	err := b.db.View(func(dbTx database.Tx) error {
+		var err error
+		accepted, err = b.nativeXAPParentSnapshotFromView(dbTx, node.parent, m.target, view, tx.TxIn, []nativeXAPAcceptedPrevious{{
+			original: nativeXAPOriginal{outpoint: id, birth: m.target, spendChain: m.target.ExecChain,
+				hostTxID: id.Hash, height: uint32(origin.receipt.height), blockHash: origin.receipt.block},
+			output: *origin.outputs[id.Index],
+		}}, nil, slots)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	prepared, err := prepareNativeXAPInputs(node.parent, view, m.target, tx.TxIn, accepted, b.chainParams, slots)
+	if err != nil {
 		return nil, nil, err
 	}
 	fee, err := devMToTSatFee(tx, undo[1].Amount)
@@ -310,23 +323,15 @@ func (b *BlockChain) checkDevMToTScratch(node *blockNode, block *btcutil.Block, 
 	if payout != reward {
 		return nil, nil, ruleError(ErrBadCoinbaseValue, "controlled native M to T reward must include the actual fee")
 	}
-	if (CountSigOps(block.Transactions()[0])+CountSigOps(member))*WitnessScaleFactor > MaxBlockSigOpsCost {
-		return nil, nil, ruleError(ErrTooManySigOps, "native M to T block exceeds the sigop limit")
-	}
-	lock, err := b.calcSequenceLock(node, member, view, false)
+	checked, err := view.prepareVerifiedNativeXAPSpend(block.Transactions()[1], verifiedFull, node.height, slots, prepared, fee, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !SequenceLockActive(lock, node.height, CalcPastMedianTime(node.parent)) {
-		return nil, nil, ruleError(ErrUnfinalizedTx, "native M to T transaction sequence is not final")
+	stxos, err := b.connectVerifiedNativeXAPBlock(node, block, view, []*nativeXAPCheckedSpend{checked})
+	if err != nil {
+		return nil, nil, err
 	}
-	if b.chainParams.ContractsActive(node.height) {
-		if err := b.validateContractBlockFor(block, view, false); err != nil {
-			return nil, nil, err
-		}
-	}
-	stxos, err := view.connectDevMToT(block, member)
-	return view, stxos, err
+	return view, stxos, nil
 }
 
 func (b *BlockChain) readDevMToTBlock(ctx context.Context, parent, host, registration, hash chainhash.Hash,
@@ -358,7 +363,7 @@ func (b *BlockChain) readDevMToTBlock(ctx context.Context, parent, host, registr
 		if r == nil || r.host != host || r.registration != registration || r.block != hash {
 			return errDevBTCNativeMUnavailable
 		}
-		if err := checkDevMToTDurableParent(dbTx, b.bestChain.Tip()); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, b.bestChain.Tip()); err != nil {
 			return err
 		}
 		stored, err = dbFetchOwnedDevBTCNativeMBlock(dbTx, &hash)

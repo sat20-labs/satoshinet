@@ -58,14 +58,14 @@ type devBTCETHFullProjection struct {
 }
 
 type devBTCETHFullSourceReply struct {
-	Version       uint32                        `json:"version"`
-	RequestSHA256 string                        `json:"request_sha256"`
-	Parent        devASCENDPoint                `json:"parent"`
-	Original      devBTCETHFullOriginal         `json:"original"`
+	Version       uint32                         `json:"version"`
+	RequestSHA256 string                         `json:"request_sha256"`
+	Parent        devASCENDPoint                 `json:"parent"`
+	Original      devBTCETHFullOriginal          `json:"original"`
 	SourceSpend   DevBTCNativeMRegistrationSpend `json:"source_spend"`
-	Output        devBTCETHFullProjection       `json:"output"`
-	InputMaturity []devASCENDPoint              `json:"input_maturity"`
-	Fence         devASCENDFence                `json:"fence"`
+	Output        devBTCETHFullProjection        `json:"output"`
+	InputMaturity []devASCENDPoint               `json:"input_maturity"`
+	Fence         devASCENDFence                 `json:"fence"`
 }
 
 // Enrollment never dials the source or runs crypto proof code. The positive
@@ -80,7 +80,7 @@ func openDevBTCETHFullCombinedSource(cfg DevXAPCombinedRegistrationConfig) (devX
 	var mu sync.Mutex
 	var client *devASCENDClient
 	return func(ctx context.Context, slots []devXAPCombinedCandidate) error {
-		if ctx == nil || ctx.Err() != nil || len(slots) != 1 {
+		if ctx == nil || ctx.Err() != nil || len(slots) == 0 {
 			return ErrDevXAPCombinedUnavailable
 		}
 		mu.Lock()
@@ -92,7 +92,12 @@ func openDevBTCETHFullCombinedSource(cfg DevXAPCombinedRegistrationConfig) (devX
 		if c == nil {
 			return ErrDevXAPCombinedUnavailable
 		}
-		return prepareDevBTCETHFullOriginal(ctx, c, &slots[0], snGenesis, ethGenesis)
+		for i := range slots {
+			if err := prepareDevBTCETHFullOriginal(ctx, c, &slots[i], snGenesis, ethGenesis); err != nil {
+				return err
+			}
+		}
+		return nil
 	}, nil
 }
 
@@ -149,7 +154,8 @@ func (r devBTCETHFullSourceReply) boundTo(q devBTCETHFullSourceRequest) bool {
 		return false
 	}
 	sn := f.Chains[1].Live
-	if sn.Height < int64(q.Parent.Height) || sn.Height == int64(q.Parent.Height) && sn.Hash != q.Parent.BlockHash {
+	if sn.Height < int64(q.Parent.Height) && q.Parent.Height >= devBTCNativeStockPOSV2Height ||
+		sn.Height == int64(q.Parent.Height) && sn.Hash != q.Parent.BlockHash {
 		return false
 	}
 	for i, p := range r.InputMaturity {
@@ -167,7 +173,8 @@ func prepareDevBTCETHFullOriginal(ctx context.Context, c *devASCENDClient, slot 
 	h, ok := DevBTCETHFullStockMember(slot.tx)
 	if !ok || c.request.Chain != devASCENDBTC || r.originHost != h || r.regID == (chainhash.Hash{}) ||
 		r.regWitness != r.regID || slot.tx.TxHash() != r.regID || r.full == nil ||
-		r.full.registrationParent == (chainhash.Hash{}) || r.regHeight != devBTCETHFullRegHeight || r.regIndex != 1 {
+		r.full.registrationParent == (chainhash.Hash{}) ||
+		r.regHeight < devBTCNativeStockPOSV2Height || r.regHeight >= 1<<31-1 {
 		return ErrDevXAPCombinedUnavailable
 	}
 	var nonce [32]byte
@@ -177,7 +184,7 @@ func prepareDevBTCETHFullOriginal(ctx context.Context, c *devASCENDClient, slot 
 	q := devBTCETHFullSourceRequest{Version: 1, Nonce: hex.EncodeToString(nonce[:]), Instance: c.request.Instance,
 		Universe: c.universe, BTCGenesis: c.request.Genesis, SNGenesis: snGenesis, ETHGenesis: ethGenesis,
 		HostTxID: h.String(), RegistrationID: r.regID.String(),
-		Parent: devASCENDPoint{Chain: devASCENDSN, Height: devBTCETHFullParentHeight, BlockHash: r.full.registrationParent.String()}}
+		Parent: devASCENDPoint{Chain: devASCENDSN, Height: uint64(r.regHeight - 1), BlockHash: r.full.registrationParent.String()}}
 	reply, err := c.readDevBTCETHFullSource(ctx, q)
 	if err != nil || !reply.boundTo(q) {
 		return ErrDevXAPCombinedUnavailable
@@ -220,9 +227,8 @@ func prepareDevBTCETHFullOriginal(ctx context.Context, c *devASCENDClient, slot 
 	r.full.sourceSpend = wire.OutPoint{Hash: chainhash.Hash(tx.TxIn[0].PreviousOutPoint.Hash), Index: reply.SourceSpend.Vout}
 	btc := reply.Fence.Chains[0].Live
 	r.full.sourceEpoch, r.full.sourceTip, r.full.sourceTipHeight = read(reply.Fence.ReplayEpoch), read(btc.Hash), uint32(btc.Height)
-	if !r.validBTCETHFull() {
+	if !r.validBTCETHFullOrigin() {
 		return ErrDevXAPCombinedUnavailable
 	}
 	return nil
 }
-

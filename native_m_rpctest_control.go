@@ -32,34 +32,38 @@ import (
 )
 
 const (
-	nativeMControlEnv                   = "SATOSHINET_RPCTEST_XAP_NATIVE_M_FD"
-	nativeFControlEnv                   = "SATOSHINET_RPCTEST_XAP_NATIVE_F_FD"
-	nativeTControlEnv                   = "SATOSHINET_RPCTEST_XAP_NATIVE_T_FD"
-	nativeMControlApprove          byte = 1
-	nativeMControlReceive          byte = 2
-	nativeMControlPlainPropose     byte = 3
-	nativeMControlPlainApprove     byte = 4
-	nativeMControlSpendApprove     byte = 5
-	nativeMControlSpendReceive     byte = 6
-	nativeTControlDescendApprove   byte = 7
-	nativeTControlDescendReceive   byte = 8
+	nativeMControlEnv                    = "SATOSHINET_RPCTEST_XAP_NATIVE_M_FD"
+	nativeFControlEnv                    = "SATOSHINET_RPCTEST_XAP_NATIVE_F_FD"
+	nativeTControlEnv                    = "SATOSHINET_RPCTEST_XAP_NATIVE_T_FD"
+	nativeMControlApprove           byte = 1
+	nativeMControlReceive           byte = 2
+	nativeMControlPlainPropose      byte = 3
+	nativeMControlPlainApprove      byte = 4
+	nativeMControlSpendApprove      byte = 5
+	nativeMControlSpendReceive      byte = 6
+	nativeTControlDescendApprove    byte = 7
+	nativeTControlDescendReceive    byte = 8
 	nativeTControlETHDescendApprove byte = 9
 	nativeTControlETHDescendReceive byte = 10
 	nativeETHTLocalApprove          byte = 11
 	nativeETHTLocalReceive          byte = 12
-	nativeMControlHeader                = 4 + 1 + 3*chainhash.HashSize + 4
-	nativeMControlReply                 = 4 + 1 + 4 + 2*chainhash.HashSize
-	nativeMControlPlainLimit            = 4096 // bounded coinbase-only proposal, not a consensus limit
-	nativeMControlSignedPlainLimit      = 2 + scommon.MaxPOSApprovalSignatureSize + nativeMControlPlainLimit
-	nativeMControlIOTimeout             = 5 * time.Second
+	nativeFControlSpendCheck        byte = 13
+	nativeTControlMinePool          byte = 14
+	nativeTControlPoolPropose       byte = 15
+	nativeTControlPoolApprove       byte = 16
+	nativeMControlHeader                 = 4 + 1 + 3*chainhash.HashSize + 4
+	nativeMControlReply                  = 4 + 1 + 4 + 2*chainhash.HashSize
+	nativeMControlPlainLimit             = 4096 // bounded coinbase-only proposal, not a consensus limit
+	nativeMControlSignedPlainLimit       = 2 + scommon.MaxPOSApprovalSignatureSize + nativeMControlPlainLimit
+	nativeMControlIOTimeout              = 5 * time.Second
 )
 
 // nativeMRPCTestControl owns one inherited connection. Possession of its
 // opposite socketpair end, not an asserted peer identity, is the control
 // capability. There is no listener, RPC method, or production config.
 type nativeMRPCTestControl struct {
-	conn    *net.UnixConn
-	profile blockchain.DevBTCNativeMConfig
+	conn       *net.UnixConn
+	profile    blockchain.DevBTCNativeMConfig
 	btcETHFull *blockchain.DevXAPCombinedRegistrationConfig // separate stock metadata lane, no native arrival
 
 	walletReady chan struct{}
@@ -83,8 +87,8 @@ func loadNativeMRPCTestControl(profile *blockchain.DevBTCNativeMConfig, cfg *con
 	if err != nil {
 		return nil, err
 	}
-	if ethPair != (profile != nil && profile.ArrivalMode == blockchain.DevETHNativeArrivalT) {
-		return nil, fmt.Errorf("native ETH T control requires the exact named paired enrollment")
+	if ethPair {
+		return nil, nil
 	}
 	_, transparent, err := selectRPCTestNativeT()
 	if err != nil {
@@ -123,14 +127,11 @@ func loadNativeMRPCTestControl(profile *blockchain.DevBTCNativeMConfig, cfg *con
 			return nil, err // never adopt FD 3 for an invalid T profile
 		}
 	}
-	if ethPair {
-		env, name, tier = nativeETHNativeTControlEnv, "native-eth-t-pair-control", "ETH T"
-		if err := checkNativeMControlConfig(profile, cfg, tier); err != nil {
-			return nil, err
-		}
-	}
 	if btcETHFull {
 		env, name, tier = nativeBTCETHFullFD, "btc-eth-f-combined-control", "BTC to ETH F"
+		if _, requested := os.LookupEnv(env); !requested {
+			return nil, nil
+		}
 		if err := checkNativeFixtureControlConfig(combinedF != nil, cfg, tier, true); err != nil {
 			return nil, err
 		}
@@ -147,7 +148,7 @@ func loadNativeMRPCTestControl(profile *blockchain.DevBTCNativeMConfig, cfg *con
 		return nil, fmt.Errorf("native %s control descriptor is unavailable", tier)
 	}
 	defer file.Close() // FileConn owns a duplicate, or there is no adopted connection.
-	if !full && !transparent && !ethPair && !btcETHFull && !slottedM {
+	if !full && !transparent && !btcETHFull && !slottedM {
 		if err := checkNativeMControlConfig(profile, cfg, tier); err != nil {
 			return nil, err
 		}
@@ -315,12 +316,13 @@ type nativeMRequest struct {
 
 // XMR1 (M) or XFR1 (F) || op || parent || R || block || lenBE32 || bytes. Hash fields use
 // chainhash's internal byte order. Ops 2/4 name a block, op 3 has no body.
-// Only the plain h32 operations can leave R zero. M-only ops 5/6 prefix
+// Plain h32 and the isolated T/F rollback replacement at h36 leave R zero. M-only ops 5/6 prefix
 // the body with H, then the exact FF (5) or exact approved block (6).
 // The T-only BTC pair 7/8 and ETH pair 9/10 each send the exact FF or
 // approved block with no H prefix. The D3 h36 plain pair references N, not R.
 // The named XER1-only ops 11/12 name N and carry the exact local T Full or
 // final h37 block. Their R:0 is the signed vin 0, not separate frame data.
+// F-only op 13 checks H || Full against P34 without advancing the tip.
 func (c *nativeMRPCTestControl) read() (nativeMRequest, error) {
 	var req nativeMRequest
 	var header [nativeMControlHeader]byte
@@ -415,6 +417,29 @@ func (c *nativeMRPCTestControl) read() (nativeMRequest, error) {
 		} else if req.block == (chainhash.Hash{}) {
 			return req, fmt.Errorf("native T ETH D3 delivery must name its approved block")
 		}
+	case nativeTControlMinePool:
+		if !(c.transparent() || c.profile.ArrivalMode == blockchain.DevBTCNativeArrivalM || c.full()) || length != 0 || req.block != (chainhash.Hash{}) {
+			return req, fmt.Errorf("native pool mining requires its configured fixture")
+		}
+		needsR = true
+	case nativeTControlPoolPropose, nativeTControlPoolApprove:
+		if !(c.transparent() || c.profile.ArrivalMode == blockchain.DevBTCNativeArrivalM && c.profile.SemiVerifiers != nil || c.full() && c.profile.FullMoveVerifier != nil) || c.profile.IndexerEndpoint == "" {
+			return req, fmt.Errorf("native T pool proposal requires the configured indexed fixture")
+		}
+		needsR = true
+		if req.op == nativeTControlPoolPropose {
+			if length != 0 || req.block != (chainhash.Hash{}) {
+				return req, fmt.Errorf("unexpected Core proposal body")
+			}
+		} else if length <= 2 || req.block == (chainhash.Hash{}) {
+			return req, fmt.Errorf("missing signed Core proposal")
+		}
+	case nativeFControlSpendCheck:
+		if !c.full() || length <= chainhash.HashSize || req.block != (chainhash.Hash{}) {
+			return req, fmt.Errorf("native F spend preflight is unavailable")
+		}
+		needsR = true
+		limit = chainhash.HashSize + (32 << 10)
 	case nativeETHTLocalApprove, nativeETHTLocalReceive:
 		if c.profile.ArrivalMode != blockchain.DevETHNativeArrivalT || length == 0 {
 			return req, fmt.Errorf("paired ETH T local spend request is unavailable")
@@ -461,10 +486,14 @@ func (c *nativeMRPCTestControl) reply(req nativeMRequest, result nativeMResult, 
 	msg := header[:nativeMControlReply]
 	_, ack, proposal := c.magics()
 	copy(msg[:4], ack)
-	if req.op == nativeMControlPlainPropose {
+	if req.op == nativeMControlPlainPropose || req.op == nativeTControlPoolPropose {
 		msg = header[:]
 		copy(msg[:4], proposal)
-		if err == nil && (len(result.proposal) == 0 || len(result.proposal) > nativeMControlSignedPlainLimit) {
+		limit := nativeMControlSignedPlainLimit
+		if req.op == nativeTControlPoolPropose {
+			limit = wire.MaxBlockPayload
+		}
+		if err == nil && (len(result.proposal) == 0 || len(result.proposal) > limit) {
 			err = fmt.Errorf("invalid plain Core reply")
 		}
 	}
@@ -474,7 +503,7 @@ func (c *nativeMRPCTestControl) reply(req nativeMRequest, result nativeMResult, 
 		binary.BigEndian.PutUint32(msg[5:9], uint32(result.height))
 		copy(msg[9:41], result.block[:])
 		copy(msg[41:nativeMControlReply], req.r[:])
-		if req.op == nativeMControlPlainPropose {
+		if req.op == nativeMControlPlainPropose || req.op == nativeTControlPoolPropose {
 			binary.BigEndian.PutUint32(msg[nativeMControlReply:], uint32(len(result.proposal)))
 			msg = append(msg, result.proposal...)
 		}
@@ -517,7 +546,7 @@ func (c *nativeMRPCTestControl) serve(s *server) error {
 		}
 		result, opErr := c.apply(s, req)
 		if opErr != nil {
-			srvrLog.Debugf("Native M fixture request unavailable: %v", opErr)
+			srvrLog.Warnf("Native XAP fixture operation %d rejected: %v", req.op, opErr)
 		}
 		if err := c.reply(req, result, opErr); err != nil {
 			return err
@@ -576,14 +605,68 @@ func (c *nativeMRPCTestControl) apply(s *server, req nativeMRequest) (nativeMRes
 		return c.applyPlain(s, req, best, seq, local, bootstrap, slot, role)
 	}
 	if req.op == nativeMControlSpendApprove || req.op == nativeMControlSpendReceive {
-		if c.profile.RPCTestNativeMHasExplicitSlot() {
-			return nativeMResult{}, fmt.Errorf("native M explicit-slot fixture currently enables registration and confirmation only")
-		}
+		// The verified explicit-slot profile is checked above; the
+		// conversion also requires the exact owned proof source and parent.
 		return c.applyMToT(s, req, best, seq, local, bootstrap, slot, role)
 	}
 	if req.op == nativeTControlDescendApprove || req.op == nativeTControlDescendReceive ||
 		req.op == nativeTControlETHDescendApprove || req.op == nativeTControlETHDescendReceive {
 		return c.applyTD3(s, req, best, seq, local, bootstrap, slot, role)
+	}
+	if req.op == nativeTControlMinePool {
+		privateArrival := (c.profile.ArrivalMode == blockchain.DevBTCNativeArrivalM || c.full()) &&
+			height == c.profile.FirstHeight+1
+		if (!privateArrival && !s.chain.IndexedNativeSpendEnabled()) || local != bootstrap || slot.PubKey != local || role.NodeType != common.NODE_TYPE_BOOTSTRAP {
+			return nativeMResult{}, fmt.Errorf("pool mining requires the actual scheduled Bootstrap")
+		}
+		msg, err := s.posMiner.OnTimeGenerateBlock()
+		if err != nil {
+			return nativeMResult{}, fmt.Errorf("pool template generation: %w", err)
+		}
+		if msg.Header.PrevBlock != req.parent || len(msg.Transactions) != 2 || msg.Transactions[1].TxHash() != req.r {
+			return nativeMResult{}, fmt.Errorf("ordinary template did not select the expected pool transaction")
+		}
+		block, err := s.chain.ApprovePOSBlock(msg, bootstrap, stp.SignMsg)
+		if err != nil {
+			return nativeMResult{}, fmt.Errorf("pool approval: %w", err)
+		}
+		if !s.chain.MainChainHasBlock(block.Hash()) {
+			return nativeMResult{}, fmt.Errorf("pool block is not canonical")
+		}
+		return nativeMResult{height: height, block: *block.Hash()}, nil
+	}
+	if req.op == nativeTControlPoolPropose || req.op == nativeTControlPoolApprove {
+		return c.applyNativeTPoolCore(s, req, best, local, bootstrap, slot, role)
+	}
+	if req.op == nativeFControlSpendCheck {
+		if !c.full() || best.Height != c.profile.FirstHeight+2 || slot.PubKey != bootstrap ||
+			len(req.raw) <= chainhash.HashSize ||
+			!(local == bootstrap && role.NodeType == common.NODE_TYPE_BOOTSTRAP && role.Father == nil ||
+				local == common.GetCoreNodePubKey() && role.NodeType == common.NODE_TYPE_CORE &&
+					role.Father != nil && role.Father.PubKey == bootstrap) {
+			return nativeMResult{}, fmt.Errorf("native F spend preflight requires the exact enrolled parent and wallet")
+		}
+		lane, ok := any(s.chain).(interface {
+			CheckDevNativeFSpendProof(context.Context, int32, chainhash.Hash, chainhash.Hash, chainhash.Hash, []byte) error
+		})
+		if !ok {
+			return nativeMResult{}, fmt.Errorf("native F spend preflight is unavailable on this build")
+		}
+		var host chainhash.Hash
+		copy(host[:], req.raw[:chainhash.HashSize])
+		if host == (chainhash.Hash{}) {
+			return nativeMResult{}, fmt.Errorf("native F spend requires H")
+		}
+		if err := lane.CheckDevNativeFSpendProof(context.Background(), best.Height, req.parent, host, req.r, req.raw[chainhash.HashSize:]); err != nil {
+			return nativeMResult{}, err
+		}
+		if s.chain.BestSnapshot() != best || !s.assetIndexer.InternalTipReady(int(best.Height), &req.parent) ||
+			s.assetIndexer.GetSeqMgr() != seq || s.ConnectedCount() != 0 || s.posMiner.IsMining() {
+			return nativeMResult{}, fmt.Errorf("native F spend preflight parent changed")
+		}
+		// The acknowledgement is explicitly the unchanged parent, not an
+		// admission receipt or an approved block.
+		return nativeMResult{height: best.Height, block: best.Hash}, nil
 	}
 	scoped := c.scopedRegistration()
 	if scoped && height != c.profile.FirstHeight+1 {
@@ -869,7 +952,8 @@ func (c *nativeMRPCTestControl) readPlainTD3Parent(s *server, B, N chainhash.Has
 }
 
 // The real Core proposes; the Bootstrap validates that exact proposal on
-// its own parent. Only T can add a plain h36 on its exact canonical D3.
+// its own parent. T can add a plain h36 on its exact canonical D3;
+// indexed T/F can also replace a detached h36 with a coinbase-only block.
 // Stock submitblock can later deliver the approved plain block.
 func (c *nativeMRPCTestControl) applyPlain(s *server, req nativeMRequest, best *blockchain.BestState,
 	seq *scommon.MiningSequenceMgr, local, bootstrap string, slot, role *scommon.MiningInfo) (nativeMResult, error) {
@@ -905,6 +989,11 @@ func (c *nativeMRPCTestControl) applyPlain(s *server, req nativeMRequest, best *
 			return nativeMResult{}, err
 		}
 	case c.profile.FirstHeight + 4:
+		if req.r == (chainhash.Hash{}) && (c.full() || c.transparent()) && s.chain.IndexedNativeSpendEnabled() && c.profile.EthereumGenesis == "" {
+			// A real conflicting child after operator rollback, not a synthetic
+			// shortened head. The plain template and stock approval still apply.
+			break
+		}
 		var err error
 		export, err = c.readPlainTD3Parent(s, req.parent, req.r, "")
 		if err != nil {
@@ -1011,6 +1100,108 @@ func (c *nativeMRPCTestControl) applyPlain(s *server, req nativeMRequest, best *
 	}
 	if s.ConnectedCount() != 0 || s.posMiner.IsMining() || s.chain.BestSnapshot() != tip {
 		return nativeMResult{}, fmt.Errorf("plain approved block is no longer the isolated canonical tip")
+	}
+	return nativeMResult{height: height, block: tip.Hash}, nil
+}
+
+// Exercise the ordinary miner on the actual Core slot. This is only an
+// owned test transport; both nodes still run the stock PoS validation.
+func (c *nativeMRPCTestControl) applyNativeTPoolCore(s *server, req nativeMRequest, best *blockchain.BestState,
+	local, bootstrap string, slot, role *scommon.MiningInfo) (nativeMResult, error) {
+	height := best.Height + 1
+	if !s.chain.IndexedNativeSpendEnabled() || slot.PubKey != common.GetCoreNodePubKey() ||
+		slot.NodeType != common.NODE_TYPE_CORE || slot.Father == nil || slot.Father.PubKey != bootstrap {
+		return nativeMResult{}, fmt.Errorf("pool proposal requires actual scheduled Core")
+	}
+	pinned := func() bool {
+		return s.chain.BestSnapshot() == best && s.assetIndexer.InternalTipReady(int(best.Height), &req.parent) &&
+			s.ConnectedCount() == 0 && !s.posMiner.IsMining()
+	}
+	match := func(msg *wire.MsgBlock) bool {
+		return msg != nil && msg.Header.PrevBlock == req.parent && len(msg.Transactions) == 2 &&
+			msg.Transactions[1].IsNativeXAP() && msg.Transactions[1].TxHash() == req.r
+	}
+	if req.op == nativeTControlPoolPropose {
+		if local != slot.PubKey || role != slot || !pinned() {
+			return nativeMResult{}, fmt.Errorf("wrong Core pool producer")
+		}
+		msg, err := s.posMiner.OnTimeGenerateBlock()
+		if err != nil {
+			return nativeMResult{}, err
+		}
+		if !match(msg) {
+			return nativeMResult{}, fmt.Errorf("Core ordinary template omitted expected pool transaction")
+		}
+		var raw bytes.Buffer
+		if err := msg.Serialize(&raw); err != nil {
+			return nativeMResult{}, err
+		}
+		sig, err := stp.SignMsg(raw.Bytes())
+		if err != nil || len(sig) == 0 || len(sig) > scommon.MaxPOSApprovalSignatureSize || !pinned() {
+			return nativeMResult{}, fmt.Errorf("Core pool signature or parent unavailable")
+		}
+		payload := binary.BigEndian.AppendUint16(nil, uint16(len(sig)))
+		payload = append(payload, sig...)
+		payload = append(payload, raw.Bytes()...)
+		if len(payload) > wire.MaxBlockPayload {
+			return nativeMResult{}, fmt.Errorf("Core pool proposal too large")
+		}
+		return nativeMResult{height: height, block: msg.BlockHash(), proposal: payload}, nil
+	}
+	if local != bootstrap || role.NodeType != common.NODE_TYPE_BOOTSTRAP || role.Father != nil || !pinned() {
+		return nativeMResult{}, fmt.Errorf("wrong pool proposal approver")
+	}
+	n := int(binary.BigEndian.Uint16(req.raw[:2]))
+	if n == 0 || n > scommon.MaxPOSApprovalSignatureSize || n >= len(req.raw)-2 {
+		return nativeMResult{}, fmt.Errorf("invalid Core pool signature frame")
+	}
+	der, raw := req.raw[2:2+n], req.raw[2+n:]
+	pubBytes, err := hex.DecodeString(slot.PubKey)
+	if err != nil {
+		return nativeMResult{}, err
+	}
+	pub, err := btcec.ParsePubKey(pubBytes)
+	if err != nil {
+		return nativeMResult{}, err
+	}
+	sig, err := ecdsa.ParseDERSignature(der)
+	if err != nil || !bytes.Equal(sig.Serialize(), der) || !anchortx.VerifyMessage(pub, raw, sig) {
+		return nativeMResult{}, fmt.Errorf("invalid scheduled Core pool signature")
+	}
+	rd := bytes.NewReader(raw)
+	var msg wire.MsgBlock
+	if err := msg.Deserialize(rd); err != nil || rd.Len() != 0 || !match(&msg) || msg.BlockHash() != req.block {
+		return nativeMResult{}, fmt.Errorf("Core pool proposal differs from expected block")
+	}
+	var canonical bytes.Buffer
+	if err := msg.Serialize(&canonical); err != nil || !bytes.Equal(canonical.Bytes(), raw) {
+		return nativeMResult{}, fmt.Errorf("noncanonical Core pool proposal")
+	}
+	if err := blockchain.ValidatePOSWitnessCommitment(btcutil.NewBlock(&msg), true); err != nil {
+		return nativeMResult{}, err
+	}
+	seq := s.assetIndexer.GetSeqMgr()
+	producer, signer, reward, err := seq.POSMiningInfo(msg.Transactions[0], int(height))
+	if err != nil || producer != slot.PubKey || signer != bootstrap ||
+		scommon.GetMiningAddress(&msg, s.chainParams) != reward || !pinned() {
+		return nativeMResult{}, fmt.Errorf("Core pool proposal producer, reward or parent changed")
+	}
+	block, err := s.chain.ApprovePOSBlock(&msg, bootstrap, stp.SignMsg)
+	if err != nil {
+		return nativeMResult{}, err
+	}
+	tip, _, err := nativeMCommittedBytes(s, block, req.parent, height)
+	if err != nil {
+		return nativeMResult{}, err
+	}
+	approved := block.MsgBlock().Copy()
+	if tip.Hash != req.block || !match(approved) || len(approved.Transactions[0].TxIn[0].Witness) != 2 {
+		return nativeMResult{}, fmt.Errorf("approved Core pool block differs")
+	}
+	approved.Transactions[0].TxIn[0].Witness = approved.Transactions[0].TxIn[0].Witness[:1]
+	var unsigned bytes.Buffer
+	if err := approved.Serialize(&unsigned); err != nil || !bytes.Equal(unsigned.Bytes(), raw) {
+		return nativeMResult{}, fmt.Errorf("approval changed Core pool proposal bytes")
 	}
 	return nativeMResult{height: height, block: tip.Hash}, nil
 }
@@ -1261,7 +1452,7 @@ func (c *nativeMRPCTestControl) checkReceiptAt(s *server, tip *blockchain.BestSt
 	record := view.Registration
 	if record.OriginChain != scommon.DevXAPBTCChain || record.OriginHostTxID != host.String() ||
 		record.DestinationChain != scommon.DevXAPSNChain || record.RegistrationTxID != r.String() ||
-		record.RegistrationWTxID != r.String() || record.RegistrationVout != 0 || record.RegistrationTxIndex != 1 ||
+		record.RegistrationWTxID != r.String() || record.RegistrationVout == nil || *record.RegistrationVout != 0 || record.RegistrationTxIndex != 1 ||
 		record.RegistrationHeight != height || record.RegistrationBlockHash != block.Hash().String() ||
 		record.RegistrationParentHash != block.MsgBlock().Header.PrevBlock.String() || record.ConfirmationBlockHash != child ||
 		s.ConnectedCount() != 0 || s.chain.BestSnapshot() != tip {

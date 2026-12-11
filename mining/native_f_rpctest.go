@@ -47,22 +47,8 @@ func ReadRPCTestBTCFAnchor(profile blockchain.DevBTCNativeMConfig, rawR []byte) 
 		out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeFull {
 		return nil, nil, noHost, fmt.Errorf("native BTC F requires the exact stock transaction")
 	}
-	var frame *wire.NativeXAPFrame
-	var err error
-	switch len(out.PkScript) {
-	case 1: // legacy one-byte lock
-		_, frame, err = wire.ParseNativeXAPBTCFullBase(raw, target, profile.TxVersion, blockchain.MaxBlockBaseSize)
-	case 34: // native commitment lock
-		slot := out.SAssets.SpendChain
-		if slot > 0xff {
-			return nil, nil, noHost, fmt.Errorf("invalid native BTC F FE transaction")
-		}
-		// This encoded byte is only for a strict reread of the same frame.
-		// It does not establish the enrolled slot or select chain policy.
-		_, frame, err = wire.ParseNativeXAPBTCFullLocalBase(raw, target, profile.TxVersion, byte(slot), blockchain.MaxBlockBaseSize)
-	default:
-		return nil, nil, noHost, fmt.Errorf("invalid native BTC F FE transaction")
-	}
+	// Select the slot from the verified instance, not the candidate.
+	_, frame, err := profile.ParseRPCTestNativeFAnchor(raw, blockchain.MaxBlockBaseSize)
 	if err != nil || frame == nil {
 		return nil, nil, noHost, fmt.Errorf("invalid native BTC F FE transaction")
 	}

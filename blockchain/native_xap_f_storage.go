@@ -1,10 +1,6 @@
 package blockchain
 
 import (
-	"bytes"
-	"fmt"
-	"math"
-
 	"github.com/sat20-labs/satoshinet/database"
 	"github.com/sat20-labs/satoshinet/wire"
 )
@@ -18,85 +14,65 @@ const storedNativeFVersion = 2
 func parseDevBTCNativeFBase(raw []byte, target wire.NativeXAPContext, version int32,
 	f *devBTCNativeFVerifiedManifest, maxBytes int) (wire.NativeXAPBTCFullAnchor, *wire.NativeXAPFrame, error) {
 
-	if f != nil {
-		return wire.ParseNativeXAPBTCFullLocalBase(raw, target, version, f.spendChainSlot, maxBytes)
+	if f == nil {
+		return wire.NativeXAPBTCFullAnchor{}, nil, errDevBTCNativeMUnavailable
 	}
-	return wire.ParseNativeXAPBTCFullBase(raw, target, version, maxBytes)
+	return wire.ParseNativeXAPBTCFullLocalBase(raw, target, version, f.spendChainSlot, maxBytes)
 }
 
 func encodeDevNativeFOutput(out *wire.TxOut, f *devBTCNativeFVerifiedManifest, maxBytes int) ([]byte, error) {
-	if f != nil {
-		return wire.EncodeNativeXAPFullLocalOutput(out, f.spendChainSlot, maxBytes)
+	if f == nil {
+		return nil, AssertError("native F output requires its verified slot profile")
 	}
-	return wire.EncodeNativeXAPBTCFullOutput(out, maxBytes)
+	return wire.EncodeNativeXAPFullLocalOutput(out, f.spendChainSlot, maxBytes)
 }
 
-func (m *devBTCNativeMContext) requireDevBTCNativeFManifestStorage(dbTx database.Tx) error {
-	if dbTx == nil || m == nil || m.fManifest == nil || m.mode != wire.PrivacyModeFull {
-		return devBTCNativeMCorruption("manifest-bound native F UTXO has no matching pinned profile")
+func (m *devBTCNativeMContext) requireNativePrivateStorage(dbTx database.Tx) error {
+	if dbTx == nil || m == nil || m.fManifest == nil || m.mode != wire.PrivacyModeFull && !m.indexedETHInbound() {
+		return devBTCNativeMCorruption("native private UTXO has no matching pinned profile")
 	}
 	return m.requireDevBTCNativeRawScope(dbTx)
-}
-
-func validStoredNativeFKey(outpoint wire.OutPoint) bool {
-	return outpoint.Index == 0 && outpoint.Hash != zeroHash
-}
-
-func serializeStoredNativeF(out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
-	return serializeStoredNativeFForManifest(out, height, coinbase, nil)
 }
 
 func serializeStoredNativeFForManifest(out *wire.TxOut, height int32, coinbase bool,
 	f *devBTCNativeFVerifiedManifest) ([]byte, error) {
 
-	if height <= 0 || coinbase {
-		return nil, AssertError("invalid native F output birth")
+	if f == nil || out == nil || out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeFull {
+		return nil, AssertError("native F output requires its verified slot profile and F body")
 	}
-	payload, err := encodeDevNativeFOutput(out, f, wire.MaxBlockPayload)
-	if err != nil {
-		return nil, err
-	}
-	var b bytes.Buffer
-	b.Grow(len(storedNativeMPrefix) + 1 + wire.VarIntSerializeSize(uint64(height)) + len(payload))
-	b.WriteString(storedNativeMPrefix)
-	b.WriteByte(storedNativeFVersion)
-	if err := wire.WriteVarInt(&b, 0, uint64(height)); err != nil {
-		return nil, err
-	}
-	b.Write(payload)
-	return b.Bytes(), nil
+	return encodeStoredNativePrivateForSlot(out, height, coinbase, f.spendChainSlot)
 }
 
-func decodeStoredNativeF(serialized []byte) (*wire.TxOut, int32, error) {
-	return decodeStoredNativeFForManifest(serialized, nil)
-}
-
+// The common TxOut codec is length-framed. Read one exact row for a
+// reverse-vin journal; the UTXO decoder additionally rejects any suffix.
 func decodeStoredNativeFForManifest(serialized []byte, f *devBTCNativeFVerifiedManifest) (*wire.TxOut, int32, error) {
-	offset := len(storedNativeMPrefix)
-	if len(serialized) <= offset || !bytes.HasPrefix(serialized, []byte(storedNativeMPrefix)) ||
-		serialized[offset] != storedNativeFVersion {
-		return nil, 0, errDeserialize("unknown or truncated native F output storage prefix/version")
-	}
-	r := bytes.NewReader(serialized[offset+1:])
-	h, err := wire.ReadVarInt(r, 0)
-	if err != nil || h == 0 || h > math.MaxInt32 {
-		return nil, 0, errDeserialize("invalid native F output birth")
-	}
-	offset = len(serialized) - r.Len()
-	if f != nil {
-		// The local decoder checks the entire remaining payload.
-		out, err := wire.DecodeNativeXAPFullLocalOutput(serialized[offset:], f.spendChainSlot, wire.MaxBlockPayload)
-		if err != nil {
-			return nil, 0, errDeserialize(fmt.Sprintf("invalid native F output: %v", err))
-		}
-		return out, int32(h), nil
-	}
-	out, n, err := wire.DecodeNativeXAPBTCFullOutput(serialized[offset:], wire.MaxBlockPayload)
+	out, height, n, err := decodeStoredNativeFPrefix(serialized, f)
 	if err != nil {
-		return nil, 0, errDeserialize(fmt.Sprintf("invalid native F output: %v", err))
+		return nil, 0, err
 	}
-	if n != len(serialized)-offset {
-		return nil, 0, errDeserialize("trailing bytes after native F output")
+	if n != len(serialized) {
+		return nil, 0, errDeserialize("trailing bytes after native F UTXO")
 	}
-	return out, int32(h), nil
+	return out, height, nil
+}
+
+func decodeStoredNativeFPrefix(serialized []byte, f *devBTCNativeFVerifiedManifest) (*wire.TxOut, int32, int, error) {
+	if f == nil {
+		return nil, 0, 0, errDeserialize("native F output requires its verified slot profile")
+	}
+	out, height, n, err := decodeStoredNativePrivateForSlot(serialized, f.spendChainSlot)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if out.SAssets.Mode != wire.PrivacyModeFull {
+		return nil, 0, 0, errDeserialize("non-F output in exact native F record")
+	}
+	return out, height, n, nil
+}
+
+func (m *devBTCNativeMContext) encodeStoredNativeFInDB(dbTx database.Tx, out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
+	if err := m.requireNativePrivateStorage(dbTx); err != nil {
+		return nil, err
+	}
+	return serializeStoredNativeFForManifest(out, height, coinbase, m.fManifest)
 }

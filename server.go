@@ -1806,6 +1806,14 @@ func (s *server) pushTxMsg(sp *serverPeer, hash *chainhash.Hash, doneChan chan<-
 		return err
 	}
 
+	if tx.MsgTx().IsNativeXAP() && (s.chainParams.Net != wire.RegNet ||
+		encoding != wire.WitnessEncoding || !sp.IsWitnessEnabled()) {
+		if doneChan != nil {
+			doneChan <- struct{}{}
+		}
+		return wire.ErrNativeXAPWireDisabled
+	}
+
 	// Once we have fetched data wait for any previous operation to finish.
 	if waitChan != nil {
 		<-waitChan
@@ -1847,6 +1855,14 @@ func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash, doneChan cha
 	// Deserialize the block.
 	var msgBlock wire.MsgBlock
 	err = msgBlock.DeserializeBytes(blockBytes)
+	if err == nil && msgBlock.HasNativeXAPTransactions() {
+		switch {
+		case msgBlock.BlockHash() != *hash:
+			err = wire.ErrInvalidNativeXAPFrame
+		case s.chainParams.Net != wire.RegNet || encoding != wire.WitnessEncoding || !sp.IsWitnessEnabled():
+			err = wire.ErrNativeXAPWireDisabled
+		}
+	}
 	if err != nil {
 		peerLog.Tracef("Unable to deserialize requested block hash "+
 			"%v: %v", hash, err)
@@ -4234,6 +4250,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		},
 		ChainParams:    chainParams,
 		FetchUtxoView:  s.chain.FetchUtxoView,
+		PrepareNativeSpend: s.chain.PrepareIndexedNativeSpend,
 		FetchAnchorTx:  s.chain.FetchAnchorTx,
 		BestHeight:     func() int32 { return s.chain.BestSnapshot().Height },
 		MedianTimePast: func() time.Time { return s.chain.BestSnapshot().MedianTime },
@@ -4246,7 +4263,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		AddrIndex:          s.addrIndex,
 		FeeEstimator:       s.feeEstimator,
 	}
-	if devXAP != nil {
+	if devXAP != nil || devM != nil && devM.ArrivalMode == blockchain.DevETHNativeArrivalT || s.chain.PrivateBTCAnchorEnabled() {
 		txC.PrepareDevXAPCombined = s.chain.PrepareDevXAPCombinedRelay
 	}
 	s.txMemPool = mempool.New(&txC)
@@ -4332,26 +4349,10 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		BtcdDir:                homeDir,
 	})
 
-	isBTCBootstrap := isBTCLuckyBootstrapConfig()
-	if !cfg.BTCLuckyMining {
-		srvrLog.Infof("BTC lucky miner runtime: disabled by config")
-	} else if isBTCBootstrap {
-		if cfg.BTCLuckyMining {
-			srvrLog.Warnf("BTC lucky miner disabled on bootstrap node")
-		}
-	} else {
-		minerCfg, err := resolveBTCLuckyMinerConfig(chainParams)
-		if err != nil {
-			srvrLog.Warnf("BTC lucky miner disabled: %v", err)
-		} else {
-			indexerBaseURL := resolveBTCLuckyIndexerBaseURL()
-			srvrLog.Infof("BTC lucky miner runtime: initializing enabled=%v backend=%s network=%s indexer=%s reward=%s miner_id=%s jobs_mode=%s low_priority=%v sleep=%s",
-				minerCfg.Enabled, minerCfg.Backend, minerCfg.Network, indexerBaseURL, minerCfg.RewardAddr, minerCfg.MinerID, minerCfg.Jobs, minerCfg.LowPriority, minerCfg.LowPrioritySleep)
-			if err := s.initLuckyMiner(minerCfg, indexerBaseURL); err != nil {
-				srvrLog.Warnf("BTC lucky miner disabled: %v", err)
-			}
-		}
-	}
+	// Lucky Mining is disabled on the XAP development branch until the
+	// indexer's revised reward API is integrated. SatoshiNet generation
+	// and XAP acceptance remain unchanged.
+	srvrLog.Infof("BTC lucky miner runtime: disabled in XAP development")
 
 	// Only setup a function to return new addresses to connect to when
 	// not running in connect-only mode.  The simulation network is always
@@ -4584,30 +4585,7 @@ func (s *server) initLuckyMiner(minerCfg btclucky.BTCLuckyMinerConfig, url strin
 }
 
 func (s *server) checkLuckyReward(providerHex string) error {
-	miner, err := hex.DecodeString(cfg.MiningPubKey)
-	if err != nil {
-		return err
-	}
-	provider, err := hex.DecodeString(providerHex)
-	if err != nil {
-		return err
-	}
-	bootstrap, err := hex.DecodeString(common.GetBootstrapPubKey())
-	if err != nil {
-		return err
-	}
-	signer, err := btclucky.RewardSigner(miner, provider, bootstrap, s.assetIndexer.IsCoreNode(cfg.MiningPubKey))
-	if err != nil {
-		return err
-	}
-	addr, err := getP2WSHAddress(miner, signer, s.chainParams)
-	if err != nil {
-		return err
-	}
-	if s.btcCpuMiner.Status().RewardAddress != addr.EncodeAddress() {
-		return fmt.Errorf("BTC lucky reward address does not match the service signer")
-	}
-	return nil
+	return errors.New("BTC Lucky Mining is disabled in XAP development")
 }
 
 func resolveBTCLuckyRewardAddress(params *chaincfg.Params) (string, error) {

@@ -62,3 +62,63 @@ func TestDevNativeXAPFullMoveFrame(t *testing.T) {
 		t.Fatal("parse exceeded cap")
 	}
 }
+
+func TestNativeXAPFullMoveStockRoundTrip(t *testing.T) {
+	ctx := NativeXAPContext{Universe: [32]byte{1}, ExecChain: [2]byte{nativeXAPSatoshiNet, nativeXAPRegtest}}
+	previous := OutPoint{Hash: chainhash.Hash{2}, Index: 1}
+	for _, slot := range []byte{0, 2, 255} {
+		out, err := NewNativeXAPFullLocalOutput([32]byte{3}, slot, make([]byte, nativeXAPFullLocalRecovery+nativeXAPFMinCipher))
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft, err := NewDevNativeXAPFullMoveBase(ctx, previous, slot, out, []byte{4}, MaxBlockPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		witness := DevNativeXAPFullMoveWitness{AuthTag: [32]byte{5}, Proof: [128]byte{6}}
+		full, err := BuildDevNativeXAPFullMove(draft.BaseBytes(), ctx, previous, slot, witness, MaxBlockPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := full.FullBytes()
+		// Stream framing must leave the next transaction untouched.
+		stream := bytes.NewReader(append(bytes.Clone(raw), 0x42))
+		var tx MsgTx
+		if err := tx.Deserialize(stream); err != nil {
+			t.Fatal("stock F spend decode", err)
+		}
+		if stream.Len() != 1 || !tx.IsNativeXAPFullMove() || tx.IsNativeXAPSemiSpend() ||
+			tx.TxHash() != full.TxID() || tx.WitnessHash() != full.WitnessID() ||
+			tx.SerializeSize() != len(raw) || tx.SerializeSizeStripped() != len(draft.BaseBytes()) ||
+			tx.TxOut[0].SAssets.SpendChain != uint32(slot) {
+			t.Fatal("stock F spend framing changed canonical identities or geometry")
+		}
+		var encoded, stripped bytes.Buffer
+		if err := tx.Copy().Serialize(&encoded); err != nil || !bytes.Equal(encoded.Bytes(), raw) {
+			t.Fatal("stock F Full round trip", err)
+		}
+		if err := tx.SerializeNoWitness(&stripped); err != nil || !bytes.Equal(stripped.Bytes(), draft.BaseBytes()) {
+			t.Fatal("stock F Base round trip", err)
+		}
+		changed := tx.Copy()
+		changed.TxIn[0].Witness[1][0] ^= 1
+		if changed.TxHash() != tx.TxHash() || changed.WitnessHash() == tx.WitnessHash() {
+			t.Fatal("witness changed base identity or failed to change witness identity")
+		}
+		changed.TxIn[0].Witness[1] = changed.TxIn[0].Witness[1][:127]
+		if changed.Serialize(&bytes.Buffer{}) == nil {
+			t.Fatal("stock encoder accepted wrong proof width")
+		}
+		// No implicit proof or slot authorization follows from stock decoding.
+		if _, _, _, err := ParseDevNativeXAPFullMove(raw, ctx, previous, slot^1, MaxBlockPayload); err == nil {
+			t.Fatal("named proof parser accepted wrong slot")
+		}
+		bad := bytes.Clone(raw)
+		bad[len(draft.BaseBytes())+1] = 1
+		for _, sample := range [][]byte{bad, raw[:len(raw)-1], draft.BaseBytes()} {
+			if err := new(MsgTx).Deserialize(bytes.NewReader(sample)); err == nil {
+				t.Fatal("stock decoder accepted malformed or incomplete F spend")
+			}
+		}
+	}
+}

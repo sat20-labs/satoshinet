@@ -228,6 +228,10 @@ func NewUtxoEntry(
 type UtxoViewpoint struct {
 	entries  map[wire.OutPoint]*UtxoEntry
 	bestHash chainhash.Hash
+	// Ephemeral verified native spends for this exact candidate parent.
+	nativeSpends map[chainhash.Hash]*nativeXAPCheckedSpend
+	// Verified effects survive execution only until the next parent change.
+	nativeBlock *nativeXAPBlockEffects
 }
 
 // BestHash returns the hash of the best block in the chain the view currently
@@ -239,6 +243,10 @@ func (view *UtxoViewpoint) BestHash() *chainhash.Hash {
 // SetBestHash sets the hash of the best block in the chain the view currently
 // represents.
 func (view *UtxoViewpoint) SetBestHash(hash *chainhash.Hash) {
+	if view.bestHash != *hash {
+		view.nativeSpends = nil
+		view.nativeBlock = nil
+	}
 	view.bestHash = *hash
 }
 
@@ -343,7 +351,19 @@ func (view *UtxoViewpoint) AddTxOuts(tx *btcutil.Tx, blockHeight int32) {
 // view does not contain the required utxos.
 func (view *UtxoViewpoint) connectTransaction(tx *btcutil.Tx, blockHeight int32, stxos *[]SpentTxOut) error {
 	if tx.MsgTx().IsNativeXAP() {
-		return ruleError(ErrBadTxOutValue, wire.ErrNativeXAPWireDisabled.Error())
+		checked := view.nativeSpends[*tx.Hash()]
+		if err := view.checkNativeXAPCheckedSpend(tx, blockHeight, checked); err != nil {
+			return err
+		}
+		rows, err := view.connectPreparedNativeXAPSpend(tx, blockHeight, checked.slots, checked.inputs)
+		if err != nil {
+			return err
+		}
+		if stxos != nil {
+			*stxos = append(*stxos, rows...)
+		}
+		delete(view.nativeSpends, *tx.Hash())
+		return nil
 	}
 	if tx.MsgTx().HasSUTXOOutputs() {
 		return ruleError(ErrBadTxOutValue, wire.ErrUnencodedSUTXOOutput.Error())
@@ -406,89 +426,6 @@ func (view *UtxoViewpoint) connectTransactions(block *btcutil.Block, stxos *[]Sp
 	return nil
 }
 
-// Only the controlled M spend's paired, local scratch validation calls this.
-// The view owns exact predecessors and prevents the ordinary connect path
-// from ever consuming R. Keep STXOs in literal vin order for stock undo.
-func (view *UtxoViewpoint) connectDevMToT(block *btcutil.Block, member *btcutil.Tx) ([]SpentTxOut, error) {
-	msg := member.MsgTx()
-	if err := checkDevMToTMemberShape(msg); err != nil {
-		return nil, err
-	}
-	stxos := make([]SpentTxOut, len(msg.TxIn))
-	for i, in := range msg.TxIn {
-		entry := view.LookupEntry(in.PreviousOutPoint)
-		if entry == nil || entry.IsSpent() || entry.IsNativeXAPTransparent() || (i == 0) != (entry.sAssets != nil) {
-			return nil, AssertError("native M to T scratch lacks its checked input")
-		}
-		stxos[i] = entry.spentOutput()
-	}
-	for _, in := range msg.TxIn {
-		view.LookupEntry(in.PreviousOutPoint).Spend()
-	}
-	view.AddTxOuts(block.Transactions()[0], block.Height())
-	view.AddTxOuts(member, block.Height())
-	native := view.LookupEntry(wire.OutPoint{Hash: *member.Hash()})
-	if native == nil || native.IsSpent() {
-		return nil, AssertError("native M to T scratch lacks its actual output")
-	}
-	native.markNativeXAPTransparent()
-	view.SetBestHash(block.Hash())
-	return stxos, nil
-}
-
-// This exact checked scratch commits the local R debit and its ordinary
-// funding, then the actual flagged N:0 and ordinary N:1. There is no D3.
-func (view *UtxoViewpoint) connectDevETHNativeTLocal(block *btcutil.Block, member *btcutil.Tx) ([]SpentTxOut, error) {
-	msg := member.MsgTx()
-	if _, err := devETHNativeTLocalShape(msg); err != nil {
-		return nil, err
-	}
-	stxos := make([]SpentTxOut, len(msg.TxIn))
-	for i, in := range msg.TxIn {
-		entry := view.LookupEntry(in.PreviousOutPoint)
-		if entry == nil || entry.IsSpent() || entry.sAssets != nil ||
-			entry.IsNativeXAPTransparent() != (i == 0) {
-			return nil, devBTCNativeMCorruption("native ETH T local spend scratch lacks its actual input")
-		}
-		stxos[i] = entry.spentOutput()
-	}
-	if _, err := encodeDevETHNativeTLocalUndo(stxos); err != nil {
-		return nil, err
-	}
-	for _, in := range msg.TxIn {
-		view.LookupEntry(in.PreviousOutPoint).Spend()
-	}
-	view.AddTxOuts(block.Transactions()[0], block.Height())
-	view.AddTxOuts(member, block.Height())
-	out := view.LookupEntry(wire.OutPoint{Hash: *member.Hash()})
-	if out == nil || out.IsSpent() {
-		return nil, devBTCNativeMCorruption("native ETH T local spend lost its actual N:0")
-	}
-	out.markNativeXAPTransparent()
-	view.SetBestHash(block.Hash())
-	return stxos, nil
-}
-
-// The only XAP effect at this SN cut is consuming the actual local R.
-// The signed zero-sat D3 TxOut is unspendable on SN and never materializes.
-// Only checkDevTD3Scratch calls this on its local scratch view, after
-// verifying the named route, target, authenticated baskets, and fees.
-func (view *UtxoViewpoint) connectDevTD3(block *btcutil.Block, member *btcutil.Tx, route devTD3Route) ([]SpentTxOut, error) {
-	if actual, err := readDevTD3RouteShape(member.MsgTx()); err != nil || actual != route {
-		return nil, wire.ErrInvalidNativeXAPFrame
-	}
-	R := member.MsgTx().TxIn[0].PreviousOutPoint
-	entry := view.LookupEntry(R)
-	if entry == nil || entry.IsSpent() || !entry.IsNativeXAPTransparent() || entry.sAssets != nil {
-		return nil, AssertError("native T D3 scratch lacks its checked R")
-	}
-	stxo := entry.spentOutput()
-	entry.Spend()
-	view.AddTxOuts(block.Transactions()[0], block.Height())
-	view.SetBestHash(block.Hash())
-	return []SpentTxOut{stxo}, nil
-}
-
 // fetchEntryByHash attempts to find any available utxo for the given hash by
 // searching the entire set of possible outputs for the given hash.  It checks
 // the view first and then falls back to the database if needed.
@@ -519,7 +456,7 @@ func (view *UtxoViewpoint) fetchEntryByHash(db database.DB, hash *chainhash.Hash
 // created by the passed block, restoring all utxos the transactions spent by
 // using the provided spent txo information, and setting the best hash for the
 // view to the block before the passed block.
-func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil.Block, stxos []SpentTxOut) error {
+func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil.Block, stxos []SpentTxOut, native *devBTCNativeMContext) error {
 	// Sanity check the correct number of stxos are provided.
 	if len(stxos) != countSpentOutputs(block) {
 		return AssertError("disconnectTransactions called with bad " +
@@ -547,6 +484,149 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 		// entry for it and then mark it spent.  This is done because
 		// the code relies on its existence in the view in order to
 		// signal modifications have happened.
+		// The scoped journal reader already authenticated the durable
+		// commit. Retain the exact named route constraints at this
+		// boundary; the actual UTXO inverse is shared by both routes.
+		// F undo uses the same verified instance slot that decoded the durable
+		// journal. Do not infer the slot from the candidate or route it through
+		// the transparent D3 undo path. Admission/receipt gates are unchanged.
+		if tx.MsgTx().IsNativeXAPSemiSpend() {
+			if native == nil {
+				return AssertError("native M rollback lacks its verified instance")
+			}
+			var slot byte
+			switch {
+			case native.mode == wire.PrivacyModeSemi && native.hasDevBTCNativeMStorage():
+				slot = native.mStorage.spendChainSlot
+			case native.indexedETHInbound() && native.semiVerifiers != nil && native.fManifest != nil:
+				slot = native.fManifest.spendChainSlot
+			default:
+				return AssertError("native M rollback lacks its verified instance")
+			}
+			n := len(tx.MsgTx().TxIn)
+			if n == 0 || stxoIdx+1 < n {
+				return AssertError("incomplete native M rollback journal")
+			}
+			if native.semiVerifiers == nil {
+				if err := checkDevMToTMemberShape(tx.MsgTx()); err != nil {
+					return err
+				}
+			}
+			rows := stxos[stxoIdx+1-n : stxoIdx+1]
+			slots := nativeSpendLocalSlots(tx.MsgTx(), slot)
+			if native.indexedETHInbound() && txscript.NativeSemiD3(tx.MsgTx()) {
+				slots = native.fManifest.slots
+			}
+			err := view.disconnectCheckedNativeSpend(tx, block.Height(), slots, rows,
+				func(i int, row SpentTxOut) error {
+					if tagVin, conversion := tx.MsgTx().NativeXAPFTagVin(); conversion {
+						if i != tagVin {
+							if !row.NativeT || row.SAssets != nil || row.IsCoinBase || row.Amount != 0 ||
+								len(row.Assets) == 0 || !txscript.IsPayToTaproot(row.PkScript) {
+								return AssertError("native F conversion rollback requires its transparent predecessor")
+							}
+							return nil
+						}
+						if row.SAssets == nil || row.SAssets.Mode != wire.PrivacyModeFull ||
+							row.NativeT || row.IsCoinBase || row.Amount != 0 || len(row.Assets) != 0 {
+							return AssertError("native F conversion rollback requires its typed predecessor")
+						}
+						_, err := wire.ExtractNativeXAPFullLock(row.PkScript)
+						return err
+					}
+					if native.semiVerifiers != nil {
+						if !txscript.IsPayToTaproot(row.PkScript) || row.SAssets != nil && (row.SAssets.Mode != wire.PrivacyModeSemi || row.NativeT || row.IsCoinBase || row.Amount != 0 || len(row.Assets) != 0) {
+							return AssertError("invalid indexed native M rollback journal")
+						}
+						return nil
+					}
+					if row.NativeT || i == 0 && (row.SAssets == nil || row.SAssets.Mode != wire.PrivacyModeSemi) ||
+						i != 0 && row.SAssets != nil || !txscript.IsPayToTaproot(row.PkScript) {
+						return AssertError("invalid native M rollback journal")
+					}
+					return nil
+				})
+			if err != nil {
+				return err
+			}
+			stxoIdx -= n
+			continue
+		}
+		if tx.MsgTx().IsNativeXAPFullMove() {
+			if native == nil || native.fManifest == nil ||
+				native.mode != wire.PrivacyModeFull && !(native.indexedETHInbound() && native.fullMoveVerifier != nil) {
+				return AssertError("native F rollback lacks its verified instance")
+			}
+			n := len(tx.MsgTx().TxIn)
+			if n == 0 || stxoIdx+1 < n {
+				return AssertError("incomplete native F rollback journal")
+			}
+			rows := stxos[stxoIdx+1-n : stxoIdx+1]
+			err := view.disconnectCheckedNativeSpend(tx, block.Height(), native.fManifest.slots, rows,
+				func(i int, row SpentTxOut) error {
+					msg := tx.MsgTx()
+					stack := msg.TxIn[i].Witness
+					if len(stack) != 2 || len(stack[1]) != 128 {
+						return AssertError("invalid native F rollback witness")
+					}
+					if row.NativeT {
+						if native.fullCreate == nil || row.SAssets != nil || row.Amount != 0 || len(row.Assets) != 2 ||
+							len(msg.TxOut) != 1 || (len(stack[0]) != 64 && len(stack[0]) != 65) {
+							return AssertError("invalid native T-to-F rollback predecessor")
+						}
+						return nil
+					}
+					if row.SAssets != nil && row.SAssets.Mode == wire.PrivacyModeSemi {
+						if native.fullCreateM == nil || row.Amount != 0 || len(row.Assets) != 0 ||
+							!txscript.IsPayToTaproot(row.PkScript) || len(msg.TxOut) != 1 || (len(stack[0]) != 64 && len(stack[0]) != 65) {
+							return AssertError("invalid native M-to-F rollback predecessor")
+						}
+						return nil
+					}
+					if row.SAssets == nil || row.SAssets.Mode != wire.PrivacyModeFull || len(stack[0]) != 32 {
+						return AssertError("native F rollback requires its typed predecessor")
+					}
+					_, err := wire.ExtractNativeXAPFullLock(row.PkScript)
+					return err
+				})
+			if err != nil {
+				return err
+			}
+			stxoIdx -= n
+			continue
+		}
+		if tx.MsgTx().IsNativeXAP() && !tx.MsgTx().IsNativeXAPSemiSpend() && !IsAnchorTx(tx.MsgTx()) {
+			n := len(tx.MsgTx().TxIn)
+			if n == 0 || stxoIdx+1 < n {
+				return AssertError("incomplete native T rollback journal")
+			}
+			rows := stxos[stxoIdx+1-n : stxoIdx+1]
+			if native != nil && native.mode == devETHNativeTMode && !native.indexedETHInbound() && devETHNativeTLocalBlockSlot(block) {
+				member, err := devETHNativeTLocalMember(block)
+				if err != nil || txIdx != 1 || *member.Hash() != *tx.Hash() {
+					return AssertError("native ETH T local undo does not match its exact member")
+				}
+				if _, err := encodeDevETHNativeTLocalUndo(rows); err != nil {
+					return err
+				}
+			} else if native.hasDevTD3Block(block) {
+				member, err := devTD3Member(block)
+				if err != nil || txIdx != 1 || *member.Hash() != *tx.Hash() || len(rows) != 1 {
+					return AssertError("native T undo does not match its exact D3 member")
+				}
+				if _, err := encodeDevTD3Undo(rows[0]); err != nil {
+					return err
+				}
+			} else if native == nil || !isDevNativeTArrival(native.mode) && native.semiVerifiers == nil {
+				return AssertError("native T rollback lacks its configured instance")
+			}
+			if err := view.disconnectCheckedNativeTransparentSpend(tx, block.Height(), rows); err != nil {
+				return err
+			}
+			stxoIdx -= n
+			continue
+		}
+
 		txHash := tx.Hash()
 		prevOut := wire.OutPoint{Hash: *txHash}
 		for txOutIdx, txOut := range tx.MsgTx().TxOut {
@@ -581,23 +661,7 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 				return AssertError("invalid native M spent output metadata")
 			}
 			if stxo.NativeT {
-				if devETHNativeTLocalBlockSlot(block) {
-					member, err := devETHNativeTLocalMember(block)
-					if err != nil || txIdx != 1 || txInIdx != 0 || *member.Hash() != *txHash || len(stxos) != 2 {
-						return AssertError("native ETH T local undo does not match its exact custody input")
-					}
-					if _, err := encodeDevETHNativeTLocalUndo(stxos); err != nil {
-						return err
-					}
-				} else {
-					member, err := devTD3Member(block)
-					if err != nil || txIdx != 1 || txInIdx != 0 || *member.Hash() != *txHash {
-						return AssertError("native T undo does not match its exact custody input")
-					}
-					if _, err := encodeDevTD3Undo(*stxo); err != nil {
-						return err
-					}
-				}
+				return AssertError("native T undo requires an authenticated native transparent spend")
 			}
 
 			// When there is not already an entry for the referenced
@@ -855,6 +919,13 @@ func (b *BlockChain) FetchUtxoView(tx *btcutil.Tx) (*UtxoViewpoint, error) {
 	view := NewUtxoViewpoint()
 	b.chainLock.RLock()
 	err := view.fetchUtxosFromCache(b.utxoCache, needed)
+	if err == nil {
+		// Bind the fetched inputs to the same canonical parent under the
+		// chain lock. Native input validation must not guess this parent.
+		if tip := b.bestChain.Tip(); tip != nil {
+			view.SetBestHash(&tip.hash)
+		}
+	}
 	b.chainLock.RUnlock()
 	return view, err
 }

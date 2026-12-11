@@ -77,6 +77,7 @@ func (cfg DevBTCNativeMConfig) WithVerifiedRPCTestNativeMRuntimeManifest(raw []b
 // functions. They are used for the candidate and for its BTC-based rebuild.
 func devBTCSemiSlottedFrameCodec(slot byte) devBTCSemiFrameCodec {
 	return devBTCSemiFrameCodec{
+		slot: slot,
 		parse: func(raw []byte, target wire.NativeXAPContext, version int32, limit int) (*wire.MsgTx, *wire.NativeXAPFrame, error) {
 			return wire.ParseNativeXAPBTCInboundMSlottedBase(raw, target, version, slot, limit)
 		},

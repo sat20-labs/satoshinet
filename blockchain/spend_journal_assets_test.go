@@ -59,7 +59,7 @@ func TestUtxoViewSpendJournalRestoresAssets(t *testing.T) {
 		testCoinbaseTx(), spendTx,
 	}})
 	block.SetHeight(2)
-	if err := view.disconnectTransactions(nil, block, stxos); err != nil {
+	if err := view.disconnectTransactions(nil, block, stxos, nil); err != nil {
 		t.Fatalf("disconnectTransactions: %v", err)
 	}
 	restored := view.LookupEntry(previous)

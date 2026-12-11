@@ -11,6 +11,8 @@ import (
 
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/indexapi"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 const (
@@ -26,8 +28,16 @@ const (
 var errDevBTCNativeFManifest = errors.New("invalid or unpinned development BTC native F manifest")
 
 type devBTCNativeManifestProjection struct {
-	spendChainSlot byte
-	startHeight    uint64 // SatoshiNet's configured registry start, not PoS activation
+	policyPin       [32]byte
+	spendChainSlot  byte
+	budgetBytes     int
+	budgetWork      uint64
+	startHeight     uint64 // SatoshiNet's configured registry start, not PoS activation
+	moveRelation    string
+	moveFingerprint [32]byte
+	namedFullPins   map[string][32]byte
+	semiPins        []txcore.SemiVerifierPin
+	slots           map[byte]uint32
 }
 
 // projectDevBTCNativeFManifest retains the existing F-only role check
@@ -35,8 +45,9 @@ type devBTCNativeManifestProjection struct {
 func projectDevBTCNativeFManifest(raw []byte, cfg *DevBTCNativeMConfig,
 	params *chaincfg.Params) (devBTCNativeManifestProjection, error) {
 
-	if cfg == nil || cfg.ArrivalMode != DevBTCNativeArrivalF ||
-		cfg.EthereumGenesis != "" || cfg.EthereumSourceGenesis != "" {
+	if cfg == nil || cfg.EthereumGenesis != "" ||
+		cfg.ArrivalMode != DevBTCNativeArrivalF && cfg.ArrivalMode != DevETHNativeArrivalT ||
+		(cfg.ArrivalMode == DevETHNativeArrivalT) != (cfg.EthereumSourceGenesis != "") {
 		return devBTCNativeManifestProjection{}, errDevBTCNativeFManifest
 	}
 	projected, ok := projectDevBTCNativeManifest(raw, cfg, params)
@@ -111,7 +122,7 @@ func projectDevBTCNativeManifest(raw []byte, cfg *DevBTCNativeMConfig,
 	}
 
 	var result devBTCNativeManifestProjection
-	var hasIssuer, hasBTC, hasSN bool
+	var hasIssuer, hasBTC, hasSN, hasETH bool
 	var prevHost uint64
 	snGenesis := params.GenesisHash.String()
 	for i := uint64(0); i < hosts; i++ {
@@ -139,18 +150,27 @@ func projectDevBTCNativeManifest(raw []byte, cfg *DevBTCNativeMConfig,
 				return zero, false
 			}
 			hasBTC = true
+		case devASCENDETH:
+			if cfg.EthereumSourceGenesis != "" && (string(genesis) != cfg.EthereumSourceGenesis || string(network) != "regtest") {
+				return zero, false
+			}
+			hasETH = true
 		case devASCENDSN:
 			if string(genesis) != snGenesis {
 				return zero, false
 			}
 			hasSN = true
-			result = devBTCNativeManifestProjection{spendChainSlot: slot, startHeight: start}
+			result = devBTCNativeManifestProjection{policyPin: [32]byte(policy), spendChainSlot: slot, startHeight: start, budgetBytes: int(budget), budgetWork: work}
 		}
 		hasIssuer = hasIssuer || tag == issuer
 		prevHost = tag
 	}
-	if !hasIssuer || !hasBTC || !hasSN || !r.relations() || len(r) != 0 {
+	if !hasIssuer || !hasBTC || !hasSN || cfg.EthereumSourceGenesis != "" && !hasETH || !r.relations(&result) || len(r) != 0 {
 		return zero, false
+	}
+	result.slots = make(map[byte]uint32, len(slots))
+	for chain, slot := range slots {
+		result.slots[slot] = uint32(chain)
 	}
 	return result, true
 }
@@ -176,21 +196,55 @@ func (r *devBTCNativeManifestReader) uvarint() (uint64, bool) {
 	return v, true
 }
 
-func (r *devBTCNativeManifestReader) relations() bool {
+func (r *devBTCNativeManifestReader) relations(projected *devBTCNativeManifestProjection) bool {
 	count, ok := r.uvarint()
 	if !ok || count == 0 || count > devBTCNativeManifestMaxRelations {
 		return false
 	}
 	var prevName []byte
+	moves := 0
+	split, _ := txcore.EthereumLocalFullSplit.Option()
+	exit, _ := txcore.EthereumLocalFullExit.Option()
+	splitExit, _ := txcore.SatoshiNetFullSplitExit.Option()
+	mixed, _ := txcore.EthereumLocalFullMixed.Option()
+	btcMixed, _ := txcore.BitcoinMixedFullExport.Option()
+	create, _ := txcore.SatoshiNetLocalTToF.Option()
+	createM, _ := txcore.SatoshiNetLocalMToF.Option()
+	toM, _ := txcore.SatoshiNetLocalFToM.Option()
+	toT, _ := txcore.SatoshiNetLocalFToT.Option()
+	mixedConversion, _ := txcore.SatoshiNetLocalFTToMT.Option()
+	fundedOne, _ := txcore.LocalFundedF1.Option()
+	fundedTwo, _ := txcore.LocalFundedF2.Option()
+	projected.namedFullPins = make(map[string][32]byte)
 	for i := uint64(0); i < count; i++ {
 		n, ok := r.uvarint()
 		if !ok || n == 0 || n > 128 {
 			return false
 		}
 		name := r.take(int(n))
+		fp := r.take(32)
 		if !devBTCNativeManifestRelation(name) || (i != 0 && bytes.Compare(prevName, name) >= 0) ||
-			r.take(32) == nil { // fingerprint is raw bytes, not display hex
+			fp == nil { // fingerprint is raw bytes, not display hex
 			return false
+		}
+		if string(name) == split.Relation || string(name) == exit.Relation || string(name) == splitExit.Relation ||
+			string(name) == mixed.Relation || string(name) == btcMixed.Relation ||
+			string(name) == create.Relation || string(name) == createM.Relation ||
+			string(name) == toM.Relation || string(name) == toT.Relation || string(name) == mixedConversion.Relation ||
+			string(name) == fundedOne.Relation || string(name) == fundedTwo.Relation {
+			projected.namedFullPins[string(name)] = [32]byte(fp)
+		} else if bytes.HasPrefix(name, []byte("xap-native-full-move-v1-")) {
+			moves++
+			if moves == 1 {
+				projected.moveRelation, projected.moveFingerprint = string(name), [32]byte(fp)
+			} else {
+				// The isolated first F sweep has one exact enrolled relation.
+				// Do not select arbitrarily if a broader manifest has several.
+				projected.moveRelation, projected.moveFingerprint = "", [32]byte{}
+			}
+		}
+		if bytes.HasPrefix(name, []byte(txcore.SemiRelationPrefix)) {
+			projected.semiPins = append(projected.semiPins, txcore.SemiVerifierPin{Relation: string(name), Fingerprint: [32]byte(fp)})
 		}
 		prevName = name
 	}
@@ -198,19 +252,7 @@ func (r *devBTCNativeManifestReader) relations() bool {
 }
 
 func devBTCNativeManifestRelation(name []byte) bool {
-	// This is the exact closed set accepted by indexapi.Identity.Manifest.
-	for _, prefix := range [...]string{
-		"xap-outpoint-basket-v1-",
-		"xap-outpoint-semi-transfer-v1-",
-		"xap-native-full-create-v1-",
-		"xap-native-full-spend-v1-",
-		"xap-native-full-move-v1-",
-	} {
-		if bytes.HasPrefix(name, []byte(prefix)) {
-			return devBTCNativeManifestLowerHex32(name[len(prefix):])
-		}
-	}
-	return false
+	return indexapi.ValidRelationName(string(name))
 }
 
 func devBTCNativeManifestLowerHex32(raw []byte) bool {

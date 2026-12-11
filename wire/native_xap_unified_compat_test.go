@@ -6,12 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 type historicalXAPCompatTxPin struct {
@@ -135,23 +139,14 @@ func TestNativeXAPUnifiedCompatSyntheticM(t *testing.T) {
 		Ephemeral: [32]byte{0x16}, Ciphertext: bytes.Repeat([]byte{0x17}, 96), Tag: [32]byte{0x18},
 	}
 	legacy, legacyBodyAt := syntheticXAPCompatM(context, ascend, pay, selected, nil)
-	legacyDraft, legacyFrame, err := NewNativeXAPBTCInboundMBase(context, TxVersion, ascend, pay, selected, MaxBlockPayload)
-	if err != nil || !bytes.Equal(legacyFrame.BaseBytes(), legacy) {
-		t.Fatalf("legacy M constructor changed fixed raw bytes: %v", err)
+	var legacyStock MsgTx
+	if err := legacyStock.DeserializeBytes(legacy); err == nil {
+		t.Fatal("stock decoder accepted the retired implicit-slot M grammar")
 	}
-	legacyParsed, frame, err := ParseNativeXAPBTCInboundMBase(legacy, context, TxVersion, MaxBlockPayload)
-	if err != nil || frame.TxID() != chainhash.DoubleHashH(legacy) || legacyParsed.TxOut[0].SAssets.SpendChain != 0x0102 {
-		t.Fatalf("legacy named M parser changed implicit chain or identity: %v", err)
+	var legacyBlock MsgBlock
+	if err := legacyBlock.DeserializeBytes(syntheticXAPCompatBlock(legacy)); err == nil {
+		t.Fatal("block decoder accepted the retired implicit-slot M grammar")
 	}
-	if got, err := EncodeNativeXAPBTCInboundMBase(legacyDraft, context, TxVersion, MaxBlockPayload); err != nil || !bytes.Equal(got.BaseBytes(), legacy) {
-		t.Fatalf("legacy named M encoder changed fixed raw bytes: %v", err)
-	}
-	legacyStock := checkSyntheticXAPCompatStock(t, legacy)
-	if _, explicit := legacyStock.NativeXAPSemiSpendChainSlot(); explicit || legacyStock.TxOut[0].SAssets.SpendChain != 0x0102 ||
-		legacy[legacyBodyAt] != 0x02 {
-		t.Fatal("legacy M was reinterpreted as an explicit-slot output")
-	}
-
 	for _, slot := range []byte{0, 37} {
 		t.Run(fmt.Sprintf("explicit-slot-%d", slot), func(t *testing.T) {
 			raw, bodyAt := syntheticXAPCompatM(context, ascend, pay, selected, &slot)
@@ -176,15 +171,36 @@ func TestNativeXAPUnifiedCompatSyntheticM(t *testing.T) {
 					MaxBlockPayload, true, nativeXAPOutputSyntax{semiSlot: &expected})
 			}
 			buildSlotted := func(tx *MsgTx, expected byte) (*NativeXAPFrame, error) {
-				return encodeNativeXAPBTCInboundMBase(tx, context, TxVersion, &expected, MaxBlockPayload)
+				return encodeNativeInboundMBase(tx, context, TxVersion, &expected, MaxBlockPayload)
 			}
-			built, builtFrame, err := newNativeXAPBTCInboundMBase(context, TxVersion, ascend, pay, selected, &slot, MaxBlockPayload)
+			built, builtFrame, err := newNativeInboundMBase(context, TxVersion, ascend, pay, selected, &slot, MaxBlockPayload)
 			if err != nil || !bytes.Equal(builtFrame.BaseBytes(), raw) {
 				t.Fatalf("named slotted M constructor differs from fixed raw: %v", err)
 			}
 			parsed, frame, err := parseSlotted(raw, slot)
 			if err != nil || frame.TxID() != chainhash.DoubleHashH(raw) || parsed.TxOut[0].SAssets.SpendChain != uint32(slot) {
 				t.Fatalf("named slotted M parser changed explicit slot or identity: %v", err)
+			}
+			// The independently constructed wire vector is also the shared
+			// core's exact input/output/TxData/LockTime model, not another
+			// native-only encoding. This covers the explicit zero slot too.
+			commonRaw := raw[nativeXAPBaseHeaderSize:]
+			commonReader := &io.LimitedReader{R: bytes.NewReader(commonRaw), N: int64(len(commonRaw))}
+			commonTx, err := xwire.ReadTxCore(commonReader, TxVersion, true)
+			if err != nil || commonReader.N != 0 || len(commonTx.TxIn) != 1 ||
+				!commonTx.TxIn[0].IsAnchor() || len(commonTx.TxOut) != 1 ||
+				commonTx.TxOut[0].SAssets == nil || commonTx.TxOut[0].SAssets.SpendChain != uint32(slot) ||
+				len(commonTx.TxData) != 0 || commonTx.LockTime != 0 {
+				t.Fatalf("shared core changed named M Anchor: %v", err)
+			}
+			var commonBytes bytes.Buffer
+			if err := commonTx.WriteTxCore(&commonBytes, len(commonRaw), true); err != nil ||
+				!bytes.Equal(commonBytes.Bytes(), commonRaw) {
+				t.Fatalf("shared core re-encoding changed native M Anchor: %v", err)
+			}
+			if _, err := xwire.ReadTxCore(&io.LimitedReader{R: bytes.NewReader(commonRaw), N: int64(len(commonRaw))},
+				TxVersion, false); err == nil {
+				t.Fatal("ordinary shared core accepted an Anchor input")
 			}
 			stock := checkSyntheticXAPCompatStock(t, raw)
 			if got, explicit := stock.NativeXAPSemiSpendChainSlot(); !explicit || got != slot || stock.TxOut[0].SAssets.SpendChain != uint32(slot) {
@@ -202,11 +218,8 @@ func TestNativeXAPUnifiedCompatSyntheticM(t *testing.T) {
 			if _, _, err := parseSlotted(legacy, slot); err == nil {
 				t.Fatal("implicit legacy M was accepted as explicit")
 			}
-			if _, _, err := ParseNativeXAPBTCInboundMBase(raw, context, TxVersion, MaxBlockPayload); err == nil {
-				t.Fatal("new M was downgraded to legacy by the legacy named parser")
-			}
-			if _, err := EncodeNativeXAPBTCInboundMBase(stock, context, TxVersion, MaxBlockPayload); err == nil {
-				t.Fatal("legacy named encoder dropped the explicit slot")
+			if _, err := encodeNativeInboundMBase(stock, context, TxVersion, nil, MaxBlockPayload); err == nil {
+				t.Fatal("encoder omitted explicit slot")
 			}
 			out := stock.Copy().TxOut[0]
 			out.SAssets.SpendChain = uint32(slot) + 256
@@ -227,9 +240,6 @@ func TestNativeXAPUnifiedCompatSyntheticM(t *testing.T) {
 				}
 				if _, _, err := parseSlotted(malformed, slot); err == nil {
 					t.Fatal("slotted parser accepted malformed new M")
-				}
-				if _, _, err := ParseNativeXAPBTCInboundMBase(malformed, context, TxVersion, MaxBlockPayload); err == nil {
-					t.Fatal("legacy named parser accepted malformed recognized M")
 				}
 				var block MsgBlock
 				if err := block.DeserializeBytes(syntheticXAPCompatBlock(malformed)); err == nil {
@@ -313,4 +323,111 @@ func checkSyntheticXAPCompatStock(t *testing.T, raw []byte) *MsgTx {
 		t.Fatalf("mixed block round trip changed original bytes: %v", err)
 	}
 	return &tx
+}
+
+func TestNativeXAPCommonTransparentAnchor(t *testing.T) {
+	context := NativeXAPContext{Universe: [32]byte{0x11}, ExecChain: [2]byte{1, 2}}
+	pay := append([]byte{0x51, 32}, bytes.Repeat([]byte{0x13}, 32)...)
+	assets := TxAssets{{
+		Name: AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"},
+		Amount: common.Decimal{Precision: 2, Value: big.NewInt(12345)},
+	}}
+	for _, family := range []byte{nativeXAPBitcoin, nativeXAPEthereum} {
+		t.Run(fmt.Sprint(family), func(t *testing.T) {
+			ascend := append([]byte{34, family, nativeXAPRegtest}, bytes.Repeat([]byte{0x12}, 32)...)
+			ascend = append(ascend, 0, 0, 0, 0)
+			build, parse, wrong := NewNativeXAPBTCInboundTBase, ParseNativeXAPBTCInboundTBase, ParseNativeXAPETHInboundTBase
+			if family == nativeXAPEthereum {
+				build = func(ctx NativeXAPContext, version int32, ascend, pay []byte, assets TxAssets, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+					return NewNativeXAPETHInboundTBase(ctx, version, ascend, []*TxOut{NewTxOut(0, assets, pay)}, maxBytes)
+				}
+				parse, wrong = ParseNativeXAPETHInboundTBase, ParseNativeXAPBTCInboundTBase
+			}
+			tx, frame, err := build(context, TxVersion, ascend, pay, assets, MaxBlockPayload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			common := &xwire.MsgTx{
+				Version: TxVersion, Context: xwire.Context{Universe: context.Universe, Chain: 0x0102},
+				TxIn: sharedNativeXAPInputs(tx.TxIn), TxOut: tx.TxOut,
+			}
+			want, err := common.BuildFrame(nil, frame.BaseSize(), true)
+			if err != nil || !bytes.Equal(want.BaseBytes(), frame.BaseBytes()) ||
+				chainhash.Hash(want.TxID()) != frame.TxID() {
+				t.Fatalf("named transparent Anchor differs from shared model: %v", err)
+			}
+			raw := frame.BaseBytes()
+			if _, decoded, err := parse(raw, context, TxVersion, len(raw)); err != nil ||
+				decoded.TxID() != frame.TxID() {
+				t.Fatalf("named transparent Anchor round trip: %v", err)
+			}
+			if _, _, err := wrong(raw, context, TxVersion, len(raw)); err == nil {
+				t.Fatal("accepted another source family")
+			}
+			if _, err := common.BuildFrame([]byte{0}, len(raw)+2, true); err == nil {
+				t.Fatal("shared Anchor acquired a witness")
+			}
+			checkSyntheticXAPCompatStock(t, raw)
+		})
+	}
+}
+
+// A stock F Anchor shares the exact local commitment lock and explicit
+// slot with the canonical transaction core. The obsolete one-byte lock
+// must never be parsed as a different valid slot.
+func TestNativeXAPCommonFullAnchor(t *testing.T) {
+	context := NativeXAPContext{Universe: [32]byte{0x11}, ExecChain: [2]byte{1, 2}}
+	ascend := append([]byte{34, 0, 2}, bytes.Repeat([]byte{0x12}, 32)...)
+	ascend = append(ascend, 0, 0, 0, 0)
+	selected := NativeXAPBTCFullOutput{Commitment: [32]byte{0x13}, Ephemeral: [32]byte{0x14},
+		Ciphertext: bytes.Repeat([]byte{0x15}, xwire.NativeXAPFMinCipher), Tag: [32]byte{0x16}}
+	for _, slot := range []byte{0, 37, 255} {
+		frame, err := EncodeNativeXAPBTCFullLocalBase(context, TxVersion, slot, ascend, selected, MaxBlockPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := frame.BaseBytes()
+		tx := checkSyntheticXAPCompatStock(t, raw)
+		out := tx.TxOut[0]
+		c, err := ExtractNativeXAPFullLock(out.PkScript)
+		if err != nil || c != selected.Commitment || out.SAssets.SpendChain != uint32(slot) ||
+			out.SAssets.Commitment != ([32]byte{}) {
+			t.Fatalf("F commitment or explicit slot changed: %v", err)
+		}
+		common := &xwire.MsgTx{Version: tx.Version, Context: xwire.Context{Universe: context.Universe, Chain: 0x0102},
+			TxIn: sharedNativeXAPInputs(tx.TxIn), TxOut: tx.TxOut}
+		want, err := common.BuildFrame(nil, len(raw), true)
+		if err != nil || !bytes.Equal(want.BaseBytes(), raw) {
+			t.Fatalf("stock F differs from canonical Base: %v", err)
+		}
+		if _, _, err := ParseNativeXAPBTCFullLocalBase(raw, context, TxVersion, slot^1, len(raw)); err == nil {
+			t.Fatal("accepted incorrect authenticated F slot")
+		}
+	}
+	// Build an obsolete F output solely as malformed test bytes. It has
+	// no ChainSlot, an OP_FALSE lock and a separate commitment.
+	frame, err := EncodeNativeXAPBTCFullLocalBase(context, TxVersion, 0, ascend, selected, MaxBlockPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := frame.BaseBytes()
+	bodyAt := bytes.Index(raw, append([]byte{3, 0, 34, 32}, selected.Commitment[:]...))
+	if bodyAt < 2 || raw[bodyAt-2] != 1 || raw[bodyAt-1] != byte(1+1+1+34+64+len(selected.Ciphertext)) {
+		t.Fatal("unexpected F test fixture layout")
+	}
+	legacy := bytes.Clone(raw[:bodyAt-1])
+	legacy = append(legacy, byte(3+96+len(selected.Ciphertext)), 3, 1, 0)
+	legacy = append(legacy, selected.Commitment[:]...)
+	legacy = append(legacy, selected.Ephemeral[:]...)
+	legacy = append(legacy, selected.Ciphertext...)
+	legacy = append(legacy, selected.Tag[:]...)
+	legacy = append(legacy, 0, 0, 0, 0, 0)
+	var tx MsgTx
+	if err := tx.DeserializeBytes(legacy); err == nil {
+		t.Fatal("stock decoder accepted the retired implicit-slot F grammar")
+	}
+	var block MsgBlock
+	if err := block.DeserializeBytes(syntheticXAPCompatBlock(legacy)); err == nil {
+		t.Fatal("block decoder accepted the retired implicit-slot F grammar")
+	}
 }

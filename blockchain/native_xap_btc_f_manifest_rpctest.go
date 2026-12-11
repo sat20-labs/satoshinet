@@ -15,12 +15,20 @@ func (cfg DevBTCNativeMConfig) WithVerifiedRPCTestNativeFManifest(raw []byte,
 		return nil, err
 	}
 	cfg.fManifest = &devBTCNativeFVerifiedManifest{
-		instance:       cfg.Instance,
-		btcGenesis:     cfg.BitcoinGenesis,
-		universe:       cfg.Universe,
-		snGenesis:      *params.GenesisHash,
-		spendChainSlot: projected.spendChainSlot,
-		startHeight:    projected.startHeight,
+		policyPin:       projected.policyPin,
+		instance:        cfg.Instance,
+		btcGenesis:      cfg.BitcoinGenesis,
+		universe:        cfg.Universe,
+		snGenesis:       *params.GenesisHash,
+		spendChainSlot:  projected.spendChainSlot,
+		startHeight:     projected.startHeight,
+		budgetBytes:     projected.budgetBytes,
+		budgetWork:      projected.budgetWork,
+		moveRelation:    projected.moveRelation,
+		moveFingerprint: projected.moveFingerprint,
+		semiPins:        projected.semiPins,
+		namedFullPins:   projected.namedFullPins,
+		slots:           projected.slots,
 	}
 	return &cfg, nil
 }

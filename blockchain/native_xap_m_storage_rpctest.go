@@ -40,9 +40,10 @@ func (m *DevVerifiedRPCTestNativeMManifest) serializeStoredNativeM(out *wire.TxO
 	if !ok {
 		return nil, AssertError("missing verified native M storage manifest")
 	}
-	return serializeStoredNativeMWithOutput(out, height, coinbase, func(out *wire.TxOut, limit int) ([]byte, error) {
-		return wire.EncodeDevNativeXAPSemiLocalOutput(out, slot, limit)
-	})
+	if out == nil || out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeSemi {
+		return nil, AssertError("non-M output in exact native M record")
+	}
+	return encodeStoredNativePrivateForSlot(out, height, coinbase, slot)
 }
 
 // decodeStoredNativeMUTXO consumes exactly one stored UTXO value.
@@ -65,7 +66,12 @@ func (m *DevVerifiedRPCTestNativeMManifest) decodeStoredNativeMSTXO(serialized [
 	if !ok {
 		return nil, 0, 0, errDeserialize("missing verified native M storage manifest")
 	}
-	return decodeStoredNativeMWithOutput(serialized, func(raw []byte, limit int) (*wire.TxOut, int, error) {
-		return wire.DecodeDevNativeXAPSemiLocalOutputPrefix(raw, slot, limit)
-	})
+	out, height, n, err := decodeStoredNativePrivateForSlot(serialized, slot)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if out.SAssets.Mode != wire.PrivacyModeSemi {
+		return nil, 0, 0, errDeserialize("non-M output in exact native M record")
+	}
+	return out, height, n, nil
 }

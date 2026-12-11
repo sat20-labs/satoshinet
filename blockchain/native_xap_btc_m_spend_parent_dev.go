@@ -43,6 +43,9 @@ func (b *BlockChain) CheckDevNativeMToTOwnership(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	if profile == nil {
+		return errDevBTCNativeMUnavailable
+	}
 	full, err := wire.ParseNativeXAPSemiSpendFull(raw, m.target, m.version, wire.MaxBlockPayload)
 	if err != nil {
 		return err
@@ -58,17 +61,10 @@ func (b *BlockChain) CheckDevNativeMToTOwnership(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var signatureErr error
-	if profile == nil {
-		signatureErr = txscript.CheckDevNativeXAPMToTKeyPathSignatures(full.FullBytes(), m.target,
-			m.version, full.TxID(), full.WitnessID(), registered, previous, wire.MaxBlockPayload)
-	} else {
-		// readDevMToTPrevouts matched this facet's database seal and
-		// compared the live output with the exact archived FE. Only the
-		// independently verified instance supplies the expected slot.
-		signatureErr = txscript.CheckDevNativeXAPMToTSlottedKeyPathSignatures(full.FullBytes(), m.target,
-			m.version, full.TxID(), full.WitnessID(), registered, previous, wire.MaxBlockPayload, profile.spendChainSlot)
-	}
+	// readDevMToTPrevouts matched the database seal and exact archived FE.
+	// Only the independently verified instance supplies the expected slot.
+	signatureErr := txscript.CheckDevNativeXAPMToTSlottedKeyPathSignatures(full.FullBytes(), m.target,
+		m.version, full.TxID(), full.WitnessID(), registered, previous, wire.MaxBlockPayload, profile.spendChainSlot)
 
 	// No chain or DB lock covers the signature check. Do not report even
 	// its verdict for a parent that stopped being the current durable one.
@@ -77,12 +73,12 @@ func (b *BlockChain) CheckDevNativeMToTOwnership(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	parent, err := b.devMToTLiveParentLocked(parentHeight, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(parentHeight, parentHash)
 	if err != nil {
 		return err
 	}
 	if err := b.db.View(func(dbTx database.Tx) error {
-		return checkDevMToTDurableParent(dbTx, parent)
+		return checkNativeXAPDurableParent(dbTx, parent)
 	}); err != nil {
 		return err
 	}
@@ -93,36 +89,12 @@ func (b *BlockChain) CheckDevNativeMToTOwnership(ctx context.Context,
 }
 
 // The caller holds chainLock for the whole snapshot or its final re-pin.
-func (b *BlockChain) devMToTLiveParentLocked(height int32, hash chainhash.Hash) (*blockNode, error) {
-	if b.posDurabilityErr != nil {
-		return nil, b.posDurabilityErr
-	}
-	tip, best := b.bestChain.Tip(), b.BestSnapshot()
-	if tip == nil || best == nil || tip.height != height || tip.hash != hash ||
-		best.Height != height || best.Hash != hash {
-		return nil, nativeXAPParentNotReady(tip, errDevBTCNativeMUnavailable)
-	}
-	return tip, nil
-}
-
-func checkDevMToTDurableParent(dbTx database.Tx, parent *blockNode) error {
-	best, err := deserializeBestChainState(dbTx.Metadata().Get(chainStateKeyName))
-	if err != nil {
-		return err
-	}
-	if best.hash != parent.hash || best.height != uint32(parent.height) ||
-		!bytes.Equal(dbFetchUtxoStateConsistency(dbTx), parent.hash[:]) {
-		return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
-	}
-	return nil
-}
-
 func (b *BlockChain) readDevMToTPrevouts(ctx context.Context, height int32, hash, host chainhash.Hash,
 	inputs []*wire.TxIn) (wire.OutPoint, map[wire.OutPoint]*wire.TxOut, error) {
 
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
-	parent, err := b.devMToTLiveParentLocked(height, hash)
+	parent, err := b.nativeXAPLiveParentLocked(height, hash)
 	if err != nil {
 		return wire.OutPoint{}, nil, err
 	}
@@ -133,7 +105,7 @@ func (b *BlockChain) readDevMToTPrevouts(ctx context.Context, height int32, hash
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkDevMToTDurableParent(dbTx, parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, parent); err != nil {
 			return err
 		}
 		bucket := dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket)
@@ -150,9 +122,8 @@ func (b *BlockChain) readDevMToTPrevouts(ctx context.Context, height int32, hash
 		if r == nil || r.height >= parent.height {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
 		}
-		owner, child := parent.Ancestor(r.height), parent.Ancestor(r.height+1)
-		if !r.onParentBranch(parent) || child == nil || child.parent != owner {
-			return devBTCNativeMCorruption("native M spend receipt and successor are not on its parent branch")
+		if !r.onParentBranch(parent) {
+			return devBTCNativeMCorruption("native M spend receipt is not on its parent branch")
 		}
 		registered = r.outpoint()
 		found := false
@@ -167,34 +138,24 @@ func (b *BlockChain) readDevMToTPrevouts(ctx context.Context, height int32, hash
 		if !found {
 			return wire.ErrInvalidNativeXAPFrame
 		}
-		block, err := dbFetchOwnedDevBTCNativeMBlock(dbTx, &owner.hash)
+		op, _, _, err := b.dbNativeXAPRegistrationAtParent(dbTx, parent, r.height, registered)
 		if err != nil {
 			return err
 		}
-		block.SetHeight(owner.height)
-		plan, err := b.dbCommittedDevBTCNativeM(dbTx, owner, block, false)
-		if err != nil {
-			return err
-		}
-		op := plan.nativeMAt(int(r.slot))
-		if op == nil || op.output == nil || op.receipt.id != r.id || op.receipt.origin.host != host {
+		if op.receipt.id != r.id || op.receipt.origin.host != host ||
+			op.receipt.slot != r.slot || op.receipt.mode != wire.PrivacyModeSemi {
 			return devBTCNativeMCorruption("native M spend receipt does not match its archived FE slot")
 		}
 
-		utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-		if utxos == nil {
-			return devBTCNativeMCorruption("missing UTXO bucket for native M spend read")
+		reader, err := b.nativeXAPParentUTXOs(dbTx, m)
+		if err != nil {
+			return err
 		}
 		for _, in := range inputs {
 			id := in.PreviousOutPoint
-			// A cached nil or spent entry is authoritative. Do not fill
-			// the cache or fetch from disk over a cached tombstone.
-			entry, cached := b.utxoCache.cachedEntries.get(id)
-			if !cached {
-				entry, err = dbFetchUtxoEntryForNative(dbTx, utxos, id, m)
-				if err != nil {
-					return err
-				}
+			entry, err := reader.read(id)
+			if err != nil {
+				return err
 			}
 			if entry == nil || entry.IsSpent() {
 				return ruleError(ErrMissingTxOut, "native M spend input is not unspent on the current parent")
@@ -210,17 +171,9 @@ func (b *BlockChain) readDevMToTPrevouts(ctx context.Context, height int32, hash
 			out := &wire.TxOut{Value: entry.Amount(), PkScript: bytes.Clone(entry.pkScript)}
 			if id == registered {
 				out.SAssets = entry.SAssets()
-				encode := func(out *wire.TxOut) ([]byte, error) {
-					return wire.EncodeNativeXAPBTCInboundMOutput(out, MaxBlockBaseSize)
-				}
-				if m.hasDevBTCNativeMStorage() {
-					encode = func(out *wire.TxOut) ([]byte, error) {
-						return m.encodeStoredNativeMInDB(dbTx, out, owner.height, false)
-					}
-				}
-				got, gotErr := encode(out)
-				want, wantErr := encode(op.output)
-				if entry.IsCoinBase() || entry.BlockHeight() != owner.height ||
+				got, gotErr := m.encodeStoredNativeMInDB(dbTx, out, r.height, false)
+				want, wantErr := m.encodeStoredNativeMInDB(dbTx, op.outputs[0], r.height, false)
+				if entry.IsCoinBase() || entry.BlockHeight() != r.height ||
 					gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
 					return devBTCNativeMCorruption("live native M output differs from its exact archived R:0")
 				}

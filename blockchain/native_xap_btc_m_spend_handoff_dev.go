@@ -35,16 +35,16 @@ type devMToTProofPoint struct {
 }
 
 type devMToTProofRequest struct {
-	Version               uint8                      `json:"version"`
-	Nonce                 string                     `json:"nonce"`
-	Instance              string                     `json:"instance"`
-	Universe              string                     `json:"universe"`
-	BTCGenesis            string                     `json:"btc_genesis"`
-	SNGenesis             string                     `json:"sn_genesis"`
-	HostTxID              string                     `json:"host_txid"`
-	Parent                devMToTProofPoint          `json:"parent"`
-	RegistrationID string `json:"registration_txid"`
-	Full                  []byte                     `json:"full"`
+	Version        uint8             `json:"version"`
+	Nonce          string            `json:"nonce"`
+	Instance       string            `json:"instance"`
+	Universe       string            `json:"universe"`
+	BTCGenesis     string            `json:"btc_genesis"`
+	SNGenesis      string            `json:"sn_genesis"`
+	HostTxID       string            `json:"host_txid"`
+	Parent         devMToTProofPoint `json:"parent"`
+	RegistrationID string            `json:"registration_txid"`
+	Full           []byte            `json:"full"`
 }
 
 type devMToTOccurrence struct {
@@ -56,14 +56,14 @@ type devMToTOccurrence struct {
 }
 
 type devMToTOrigin struct {
-	HostTxID         string                        `json:"host_txid"`
-	WitnessID string `json:"wtxid"`
-	XAPTxID          string                        `json:"xap_txid"`
-	XAPVout          uint32                        `json:"xap_vout"`
-	SpendsSHA string `json:"source_spends_sha256"`
-	Admission        devMToTOccurrence             `json:"admission"`
-	Current          devMToTOccurrence             `json:"current"`
-	Depth            devMToTProofPoint             `json:"depth"`
+	HostTxID  string            `json:"host_txid"`
+	WitnessID string            `json:"wtxid"`
+	XAPTxID   string            `json:"xap_txid"`
+	XAPVout   uint32            `json:"xap_vout"`
+	SpendsSHA string            `json:"source_spends_sha256"`
+	Admission devMToTOccurrence `json:"admission"`
+	Current   devMToTOccurrence `json:"current"`
+	Depth     devMToTProofPoint `json:"depth"`
 }
 
 type devMToTRegistration struct {
@@ -76,14 +76,14 @@ type devMToTRegistration struct {
 }
 
 type devMToTProofReply struct {
-	Version                          uint8                 `json:"version"`
-	RequestSHA                       string                `json:"request_sha256"`
-	Parent                           devMToTProofPoint     `json:"parent"`
-	Origin                           devMToTOrigin         `json:"origin"`
+	Version      uint8               `json:"version"`
+	RequestSHA   string              `json:"request_sha256"`
+	Parent       devMToTProofPoint   `json:"parent"`
+	Origin       devMToTOrigin       `json:"origin"`
 	Registration devMToTRegistration `json:"registration"`
-	TxID                             string                `json:"txid"`
-	WitnessID                        string                `json:"wtxid"`
-	Fence                            devASCENDFence        `json:"fence"`
+	TxID         string              `json:"txid"`
+	WitnessID    string              `json:"wtxid"`
+	Fence        devASCENDFence      `json:"fence"`
 }
 
 // CheckDevNativeMToTHandoff pairs the existing local ownership check with
@@ -121,7 +121,7 @@ func (b *BlockChain) CheckDevNativeMToTHandoff(ctx context.Context,
 		return errDevBTCNativeMUnavailable
 	}
 	r := archived.Registration
-	if r == nil || r.RegistrationVout != 0 || r.RegistrationWTxID != r.RegistrationTxID ||
+	if r == nil || r.RegistrationVout == nil || *r.RegistrationVout != 0 || r.RegistrationWTxID != r.RegistrationTxID ||
 		r.OriginHostTxID != host.String() || !devASCENDID(r.RegistrationTxID) || !devASCENDID(r.ConfirmationBlockHash) {
 		return errDevBTCNativeMUnavailable
 	}
@@ -142,7 +142,7 @@ func (b *BlockChain) CheckDevNativeMToTHandoff(ctx context.Context,
 		Version: devMToTProofVersion, Nonce: hex.EncodeToString(nonce[:]),
 		Instance: m.instance, Universe: c.universe, BTCGenesis: m.btcGenesis,
 		SNGenesis: b.chainParams.GenesisHash.String(), HostTxID: host.String(),
-		Parent: devMToTProofPoint{Height: uint64(parentHeight), Hash: parentHash.String()},
+		Parent:         devMToTProofPoint{Height: uint64(parentHeight), Hash: parentHash.String()},
 		RegistrationID: r.RegistrationTxID, Full: pinnedFull,
 	}
 	reply, err := c.readDevMToTProof(work, q)
@@ -156,11 +156,11 @@ func (b *BlockChain) CheckDevNativeMToTHandoff(ctx context.Context,
 	if err := work.Err(); err != nil {
 		return err
 	}
-	parent, err := b.devMToTLiveParentLocked(parentHeight, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(parentHeight, parentHash)
 	if err != nil {
 		return err
 	}
-	if err := b.db.View(func(dbTx database.Tx) error { return checkDevMToTDurableParent(dbTx, parent) }); err != nil {
+	if err := b.db.View(func(dbTx database.Tx) error { return checkNativeXAPDurableParent(dbTx, parent) }); err != nil {
 		return err
 	}
 	return work.Err()

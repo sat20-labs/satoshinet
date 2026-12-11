@@ -18,16 +18,16 @@ import (
 )
 
 const (
-	nativeFArchivePath       = "/internal/xap/native-f/registration"
-	nativeTArchivePath       = "/internal/xap/native-t/registration"
-	nativeTD3ArchivePath     = "/internal/xap/native-t/descend"
-	nativeTETHD3ArchivePath  = "/internal/xap/native-t/descend-eth"
+	nativeFArchivePath          = "/internal/xap/native-f/registration"
+	nativeTArchivePath          = "/internal/xap/native-t/registration"
+	nativeTD3ArchivePath        = "/internal/xap/native-t/descend"
+	nativeTETHD3ArchivePath     = "/internal/xap/native-t/descend-eth"
 	nativeETHNativeTArchivePath = "/internal/xap/native-t/eth-inbound"
 	nativeBTCETHFullArchivePath = "/internal/xap/combined-f-eth/registration"
-	nativeMToTArchivePath    = "/internal/xap/native-m/spend"
-	nativeFArchiveMaxQuery   = 512
-	nativeFArchiveMaxReply   = 16 << 20
-	nativeFArchiveWriteLimit = 10 * time.Second
+	nativeMToTArchivePath       = "/internal/xap/native-m/spend"
+	nativeFArchiveMaxQuery      = 512
+	nativeFArchiveMaxReply      = 16 << 20
+	nativeFArchiveWriteLimit    = 10 * time.Second
 )
 
 const (
@@ -60,7 +60,7 @@ func (s *rpcServer) mountDevBTCNativeFRegistration(mux *http.ServeMux) {
 	switch {
 	case s.cfg.Chain.DevBTCNativeFRegistrationEnabled():
 		path, serve = nativeFArchivePath, s.serveDevBTCNativeFRegistration
-	case s.cfg.Chain.DevBTCNativeTRegistrationEnabled():
+	case s.cfg.Chain.DevBTCNativeTArchiveEnabled():
 		path, serve = nativeTArchivePath, s.serveDevBTCNativeTRegistration
 	case s.cfg.Chain.DevETHNativeTRegistrationEnabled():
 		path, serve = nativeETHNativeTArchivePath, s.serveDevETHNativeTRegistration
@@ -80,6 +80,9 @@ func (s *rpcServer) mountDevBTCNativeFRegistration(mux *http.ServeMux) {
 		}
 	}
 	mux.HandleFunc(path, serve)
+	if path != nativeFArchivePath && s.cfg.Chain.DevBTCNativeFArchiveEnabled() {
+		mux.HandleFunc(nativeFArchivePath, s.serveDevBTCNativeFRegistration)
+	}
 	if path == nativeTArchivePath {
 		switch {
 		case s.cfg.Chain.DevBTCNativeTD3ArchiveEnabled():
@@ -117,13 +120,13 @@ func nativeFArchiveHash(s string) (chainhash.Hash, bool) {
 func (s *rpcServer) serveDevBTCNativeFRegistration(w http.ResponseWriter, r *http.Request) {
 	chain := s.cfg.Chain
 	serveDevBTCNativeArchive(s, w, r, nativeFArchivePath,
-		chain.DevBTCNativeFRegistrationEnabled, chain.ReadDevBTCNativeFRegistration)
+		chain.DevBTCNativeFArchiveEnabled, chain.ReadDevBTCNativeFRegistration)
 }
 
 func (s *rpcServer) serveDevBTCNativeTRegistration(w http.ResponseWriter, r *http.Request) {
 	chain := s.cfg.Chain
 	serveDevBTCNativeArchive(s, w, r, nativeTArchivePath,
-		chain.DevBTCNativeTRegistrationEnabled, chain.ReadDevBTCNativeTRegistration)
+		chain.DevBTCNativeTArchiveEnabled, chain.ReadDevBTCNativeTRegistration)
 }
 
 // In this paired lane host_txid names the original signed Ethereum host H.
@@ -384,7 +387,7 @@ func (s *rpcServer) serveDevBTCNativeFParent(w http.ResponseWriter, r *http.Requ
 		Version: nativeFParentVersion, RequestSHA256: hex.EncodeToString(digest[:]),
 		OriginWitness: previous.OriginWitness, XAPTxID: previous.XAPTxID, XAPVout: previous.XAPVout,
 		RegistrationBlockHash: previous.RegistrationBlock,
-		Previous: nativeFParentPrevout{Height: previous.Height, IsCoinbase: false, OutputHex: hex.EncodeToString(previous.Output)},
+		Previous:              nativeFParentPrevout{Height: previous.Height, IsCoinbase: false, OutputHex: hex.EncodeToString(previous.Output)},
 	}
 	encoded, err := json.Marshal(reply)
 	if err != nil || len(encoded) > nativeFParentMaxReply ||

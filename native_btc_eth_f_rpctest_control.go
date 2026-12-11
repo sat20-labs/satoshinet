@@ -36,9 +36,9 @@ func selectRPCTestBTCETHFull(params *chaincfg.Params) (*blockchain.DevXAPCombine
 		return nil, false, nil
 	}
 	fail := func() (*blockchain.DevXAPCombinedRegistrationConfig, bool, error) {
-		return nil, true, fmt.Errorf("invalid isolated %s / %s=3 enrollment", rpctestBTCETHFullEnv, nativeBTCETHFullFD)
+		return nil, true, fmt.Errorf("invalid isolated %s enrollment or %s descriptor", rpctestBTCETHFullEnv, nativeBTCETHFullFD)
 	}
-	if raw == "" || fd != "3" || len(raw) > 4096 || params == nil || params.Net != wire.RegNet ||
+	if raw == "" || fdSet && fd != "3" || len(raw) > 4096 || params == nil || params.Net != wire.RegNet ||
 		params.GenesisHash == nil || *params.GenesisHash != *chaincfg.RegressionNetParams.GenesisHash ||
 		params.POSV2Height != 32 {
 		return fail()
@@ -373,4 +373,3 @@ func (c *nativeMRPCTestControl) applyBTCETHFullPlain(s *server, req nativeMReque
 	}
 	return nativeMResult{height: height, block: tip.Hash}, nil
 }
-

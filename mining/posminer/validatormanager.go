@@ -574,7 +574,13 @@ func (vm *ValidatorManager) VerifyBlockSig(validatorId string, payload, sig []by
 func (vm *ValidatorManager) OnBlockGenerated(peer *peerpkg.Peer, msg *wire.MsgMineBlock) {
 	if vm.cfg.ChainParams.POSV2Height > 0 {
 		var decoded wire.MsgBlock
-		if decoded.BtcDecodeLegacy(bytes.NewReader(msg.Payload), 0, wire.WitnessEncoding) == nil && len(decoded.Transactions) > 0 {
+		var err error
+		if vm.cfg.ChainParams.Net == wire.RegNet && vm.cfg.Chain.IndexedNativeSpendEnabled() {
+			err = decoded.DeserializeBytes(msg.Payload)
+		} else {
+			err = decoded.BtcDecodeLegacy(bytes.NewReader(msg.Payload), 0, wire.WitnessEncoding)
+		}
+		if err == nil && len(decoded.Transactions) > 0 {
 			height, err := blockchain.ExtractCoinbaseHeight(btcutil.NewTx(decoded.Transactions[0]))
 			if err == nil && vm.cfg.ChainParams.POSV2Active(height) {
 				vm.onPOSBlockGenerated(peer, msg, &decoded, height)

@@ -2,7 +2,6 @@ package blockchain
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -116,42 +115,42 @@ func devETHNativeTLocalPlain(out *wire.TxOut) bool {
 	return ok
 }
 
-// This exact fixture shape reuses the ordinary transparent Full and positive
-// transfer fee body. No D3 output, extra fee, proof tail, or mint is admitted.
-func devETHNativeTLocalShape(tx *wire.MsgTx) (uint64, error) {
+// This isolated fixture reuses ordinary transparent Full with a zero GAS
+// debit. The node separately enforces the actual sats network fee. No D3
+// output, extra fee, proof tail, or mint is admitted.
+func devETHNativeTLocalShape(tx *wire.MsgTx) error {
 	if tx == nil || !tx.IsNativeXAP() || tx.IsNativeXAPSemiSpend() || tx.Version != wire.TxVersion ||
 		len(tx.TxIn) != 2 || len(tx.TxOut) != 2 || tx.TxIn[0] == nil || tx.TxIn[1] == nil {
-		return 0, wire.ErrInvalidNativeXAPFrame
+		return wire.ErrInvalidNativeXAPFrame
 	}
 	r, funding := tx.TxIn[0].PreviousOutPoint, tx.TxIn[1].PreviousOutPoint
 	if !validStoredNativeTKey(r) || funding.Hash == (chainhash.Hash{}) || funding.Hash == r.Hash ||
 		funding.Index != 1 {
-		return 0, wire.ErrInvalidNativeXAPFrame
+		return wire.ErrInvalidNativeXAPFrame
 	}
 	for _, in := range tx.TxIn {
 		if len(in.SignatureScript) != 0 || len(in.Witness) != 1 {
-			return 0, wire.ErrInvalidNativeXAPFrame
+			return wire.ErrInvalidNativeXAPFrame
 		}
 		sig := in.Witness[0]
 		if len(sig) != schnorr.SignatureSize &&
 			(len(sig) != schnorr.SignatureSize+1 || sig[schnorr.SignatureSize] != byte(txscript.SigHashAll)) {
-			return 0, wire.ErrInvalidNativeXAPFrame
+			return wire.ErrInvalidNativeXAPFrame
 		}
 	}
 	out := tx.TxOut[0]
 	if out == nil || out.Value != 0 || out.SAssets != nil || len(out.Assets) != 2 ||
 		!devETHNativeTLocalP2TR(out.PkScript) || !devETHNativeTLocalPlain(tx.TxOut[1]) {
-		return 0, wire.ErrInvalidNativeXAPFrame
+		return wire.ErrInvalidNativeXAPFrame
 	}
 	if _, err := wire.EncodeNativeXAPBTCInboundTOutput(out, devETHNativeTLocalLimit); err != nil {
-		return 0, err
+		return err
 	}
 	_, terms, _ := tx.NativeXAPFields()
-	fee, n := binary.Uvarint(terms)
-	if fee == 0 || n <= 0 || !bytes.Equal(terms, append(binary.AppendUvarint(nil, fee), 0, 0)) {
-		return 0, wire.ErrInvalidNativeXAPFrame
+	if !bytes.Equal(terms, []byte{0, 0, 0}) {
+		return wire.ErrInvalidNativeXAPFrame
 	}
-	return fee, nil
+	return nil
 }
 
 func devETHNativeTLocalMember(block *btcutil.Block) (*btcutil.Tx, error) {
@@ -162,7 +161,7 @@ func devETHNativeTLocalMember(block *btcutil.Block) (*btcutil.Tx, error) {
 	if len(txs) != 2 || txs[0] == nil || txs[0].IsNativeXAP() || !IsCoinBaseTx(txs[0]) {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
-	if _, err := devETHNativeTLocalShape(txs[1]); err != nil {
+	if err := devETHNativeTLocalShape(txs[1]); err != nil {
 		return nil, err
 	}
 	return block.Transactions()[1], nil
@@ -246,7 +245,7 @@ func (b *BlockChain) dbDevETHNativeTLocalOrigin(dbTx database.Tx, parent *blockN
 		return nil, devBTCNativeMCorruption("native ETH T local spend lacks its archived registration")
 	}
 	op := plan.nativeMAt(1)
-	if op == nil || op.output == nil || len(op.output.Assets) != 2 || op.receipt.id != registration ||
+	if op == nil || len(op.outputs) != 1 || op.outputs[0] == nil || len(op.outputs[0].Assets) != 2 || op.receipt.id != registration ||
 		op.receipt.origin.host != host || op.receipt.mode != devETHNativeTMode || !op.receipt.onParentBranch(parent) {
 		return nil, errDevBTCNativeMUnavailable
 	}
@@ -303,33 +302,17 @@ func encodeDevETHNativeTLocalUndo(stxos []SpentTxOut) ([]byte, error) {
 			Assets: stxos[1].Assets, SAssets: stxos[1].SAssets}) {
 		return nil, devBTCNativeMCorruption("native ETH T local spend undo is not its exact two inputs")
 	}
-	r := stxos[0]
-	typed, err := serializeStoredNativeT(&wire.TxOut{Value: r.Amount, PkScript: r.PkScript, Assets: r.Assets},
-		r.Height, false)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := serializeSpendJournalEntryChecked(stxos[1:])
-	if err != nil {
-		return nil, err
-	}
-	return append(plain, typed...), nil
+	return serializeNativeTSpendJournal(stxos)
 }
 
-func decodeDevETHNativeTLocalUndo(raw []byte) ([]SpentTxOut, error) {
+func decodeDevETHNativeTLocalUndo(raw []byte, member *wire.MsgTx) ([]SpentTxOut, error) {
 	if len(raw) == 0 || len(raw) > devETHNativeTLocalLimit {
 		return nil, devBTCNativeMCorruption("native ETH T local spend undo is absent or oversized")
 	}
-	var funding SpentTxOut
-	n, err := decodeSpentTxOut(raw, &funding)
-	if err != nil || n <= 0 || n >= len(raw) {
-		return nil, devBTCNativeMCorruption("native ETH T local spend cannot decode ordinary funding undo")
-	}
-	r, height, err := decodeStoredNativeT(raw[n:])
+	stxos, err := deserializeNativeTSpendJournal(raw, []*wire.MsgTx{member})
 	if err != nil {
-		return nil, err
+		return nil, devBTCNativeMCorruption("native ETH T local spend cannot decode its complete undo")
 	}
-	stxos := []SpentTxOut{{NativeT: true, Amount: r.Value, Assets: r.Assets, PkScript: r.PkScript, Height: height}, funding}
 	exact, err := encodeDevETHNativeTLocalUndo(stxos)
 	if err != nil || !bytes.Equal(exact, raw) {
 		return nil, devBTCNativeMCorruption("native ETH T local spend undo is noncanonical")
@@ -388,7 +371,7 @@ func (b *BlockChain) dbCheckDevETHNativeTLocalCommit(dbTx database.Tx, node *blo
 	}
 	got, a := serializeStoredNativeT(&wire.TxOut{Value: stxos[0].Amount, PkScript: stxos[0].PkScript, Assets: stxos[0].Assets},
 		stxos[0].Height, false)
-	want, c := serializeStoredNativeT(op.output, op.receipt.height, false)
+	want, c := serializeStoredNativeT(op.outputs[0], op.receipt.height, false)
 	if a != nil || c != nil || !bytes.Equal(got, want) {
 		return nil, devBTCNativeMCorruption("native ETH T local undo does not restore the actual R")
 	}
@@ -399,13 +382,22 @@ func (b *BlockChain) dbCheckDevETHNativeTLocalCommit(dbTx database.Tx, node *blo
 	if err != nil {
 		return nil, err
 	}
-	if err := b.checkDevETHNativeTLocalCoinbase(block, fee); err != nil {
+	if err := b.checkDevETHNativeTLocalCoinbase(block, fee, nativeXAPJournalPrevouts(stxos)); err != nil {
 		return nil, err
 	}
 	return stxos, nil
 }
 
-func (b *BlockChain) checkDevETHNativeTLocalCoinbase(block *btcutil.Block, fee int64) error {
+func (b *BlockChain) checkDevETHNativeTLocalCoinbase(block *btcutil.Block, fee int64, previous []*wire.TxOut) error {
+	member, err := devETHNativeTLocalMember(block)
+	if err != nil {
+		return err
+	}
+	// Historical journal validation uses the containing height, never the
+	// current tip's tariff. This lane admits only actual sats payment.
+	if err := checkNativeXAPSatsNetworkFee(member.MsgTx(), previous, uint64(block.Height()), fee); err != nil {
+		return err
+	}
 	reward, ok := addNativeXAPSatValue(CalcBlockSubsidy(block.Height(), b.chainParams), fee)
 	if !ok || fee <= 0 {
 		return ruleError(ErrBadCoinbaseValue, "native ETH T local spend coinbase reward is out of range")
@@ -460,47 +452,54 @@ func dbReadDevETHNativeTLocalUndo(dbTx database.Tx, block *btcutil.Block, raw []
 	if hash == nil || *hash != r.block {
 		return nil, devBTCNativeMCorruption("native ETH T local spend journal has no canonical block")
 	}
-	return decodeDevETHNativeTLocalUndo(raw)
+	return decodeDevETHNativeTLocalUndo(raw, member.MsgTx())
 }
 
 // At the canonical cut both consumed inputs must be absent. N:0 remains a
 // flagged local output until a separately implemented spend is accepted.
 // Plain N:1 may be spent by an ordinary later block; check it at h37 itself.
 func dbCheckDevETHNativeTLocalOutputs(dbTx database.Tx, block *btcutil.Block, checkPlain bool) error {
+	return dbCheckDevETHNativeTLocalOutputsAt(dbTx, block, checkPlain, nil)
+}
+
+func dbCheckDevETHNativeTLocalOutputsAt(dbTx database.Tx, block *btcutil.Block, checkPlain bool, detachView *UtxoViewpoint) error {
 	member, err := devETHNativeTLocalMember(block)
 	if err != nil {
 		return err
+	}
+	if detachView != nil && *detachView.BestHash() != *block.Hash() {
+		return devBTCNativeMCorruption("native ETH T local spend detach view differs from canonical block")
 	}
 	u := dbTx.Metadata().Bucket(utxoSetBucketName)
 	if u == nil {
 		return devBTCNativeMCorruption("missing native ETH T local spend outputs bucket")
 	}
 	for _, in := range member.MsgTx().TxIn {
-		key := outpointKey(in.PreviousOutPoint)
-		exists := u.Get(*key) != nil
-		recycleOutpointKey(key)
-		if exists {
+		raw, err := nativeXAPRawUTXOAtCut(dbTx, u, in.PreviousOutPoint, detachView, nil)
+		if err != nil {
+			return err
+		}
+		if raw != nil {
 			return devBTCNativeMCorruption("native ETH T local spend input was not consumed")
 		}
 	}
 	id := wire.OutPoint{Hash: *member.Hash()}
-	key := outpointKey(id)
-	want, err := serializeStoredNativeT(member.MsgTx().TxOut[0], devETHNativeTLocalHeight, false)
-	same := err == nil && bytes.Equal(want, u.Get(*key))
-	recycleOutpointKey(key)
-	if !same {
+	want, err := serializeStoredNativeT(member.MsgTx().TxOut[0], block.Height(), false)
+	if err != nil {
+		return err
+	}
+	got, err := nativeXAPRawUTXOAtCut(dbTx, u, id, detachView, nil)
+	if err != nil || !bytes.Equal(got, want) {
 		return devBTCNativeMCorruption("native ETH T local spend result N:0 is absent or mismatched")
 	}
-	if checkPlain {
+	if checkPlain || detachView != nil {
 		id.Index = 1
-		row, err := dbFetchUtxoEntry(dbTx, u, id)
-		out := member.MsgTx().TxOut[1]
+		want, err := serializeUtxoEntry(NewUtxoEntry(member.MsgTx().TxOut[1], block.Height(), false))
 		if err != nil {
 			return err
 		}
-		if row == nil || row.IsSpent() || row.IsCoinBase() || row.IsNativeXAPTransparent() || row.sAssets != nil ||
-			len(row.txAssets) != 0 || row.BlockHeight() != devETHNativeTLocalHeight ||
-			row.Amount() != out.Value || !bytes.Equal(row.PkScript(), out.PkScript) {
+		got, err := nativeXAPRawUTXOAtCut(dbTx, u, id, detachView, nil)
+		if err != nil || !bytes.Equal(got, want) {
 			return devBTCNativeMCorruption("native ETH T local spend ordinary change N:1 is absent or mismatched")
 		}
 	}
@@ -526,9 +525,6 @@ func (c *devETHNativeTLocalCommit) put(dbTx database.Tx, block *btcutil.Block) e
 		return err
 	}
 	if err := bucket.Put(devETHNativeTLocalKey, c.record.encode()); err != nil {
-		return err
-	}
-	if err := dbPutUtxoView(dbTx, c.view); err != nil {
 		return err
 	}
 	if err := journal.Put(c.record.block[:], c.undo); err != nil {

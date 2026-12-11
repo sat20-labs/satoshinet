@@ -103,7 +103,7 @@ func (b *BlockChain) readDevNativeTBTCDescendSnapshot(ctx context.Context,
 
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
-	parent, err := b.devMToTLiveParentLocked(parentHeight, parentHash)
+	parent, err := b.nativeXAPLiveParentLocked(parentHeight, parentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func (b *BlockChain) readDevNativeTBTCDescendSnapshot(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := checkDevMToTDurableParent(dbTx, parent); err != nil {
+		if err := checkNativeXAPDurableParent(dbTx, parent); err != nil {
 			return err
 		}
 		if dbTx.Metadata().Bucket(devBTCNativeMReceiptBucket) == nil {
@@ -121,20 +121,14 @@ func (b *BlockChain) readDevNativeTBTCDescendSnapshot(ctx context.Context,
 		if err := m.requireDevBTCNativeRawScope(dbTx); err != nil {
 			return err
 		}
-		utxos := dbTx.Metadata().Bucket(utxoSetBucketName)
-		if utxos == nil {
-			return devBTCNativeMCorruption("missing UTXO bucket for native T parent read")
+		reader, err := b.nativeXAPParentUTXOs(dbTx, nil)
+		if err != nil {
+			return err
 		}
-		entry, cached := b.utxoCache.cachedEntries.get(id)
-		if !cached {
-			var err error
-			entry, err = dbFetchUtxoEntry(dbTx, utxos, id)
-			if err != nil {
-				return err
-			}
+		entry, err := reader.read(id)
+		if err != nil {
+			return err
 		}
-		// A cached tombstone is authoritative. Do not resurrect it from
-		// disk, hydrate the cache, or substitute an ordinary TxAssets row.
 		if entry == nil || entry.IsSpent() {
 			return ruleError(ErrMissingTxOut, "native T parent input is not unspent")
 		}
@@ -145,42 +139,17 @@ func (b *BlockChain) readDevNativeTBTCDescendSnapshot(ctx context.Context,
 		if height < m.firstHeight || height >= parent.height {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
 		}
-		owner, child := parent.Ancestor(height), parent.Ancestor(height+1)
-		if owner == nil || child == nil || child.parent != owner {
-			return devBTCNativeMCorruption("native T birth and direct child are not on this parent branch")
-		}
-		block, err := dbFetchOwnedDevBTCNativeMBlock(dbTx, &owner.hash)
+		match, child, block, err := b.dbNativeXAPRegistrationAtParent(dbTx, parent, height, id)
 		if err != nil {
 			return err
 		}
-		block.SetHeight(owner.height)
-		// Read archived identities and reverse owners only. Current
-		// unspent state is needed for this R, not every sibling birth.
-		plan, err := b.dbCommittedDevBTCNativeM(dbTx, owner, block, false)
-		if err != nil {
-			return err
-		}
-		if plan == nil {
-			return devBTCNativeMCorruption("native T UTXO birth has no archived native slots")
-		}
-		var match *devBTCNativeMOperation
-		for slot, op := range plan.nativeM {
-			if op == nil || op.receipt.outpoint() != id {
-				continue
-			}
-			if match != nil || op.receipt.slot != slot {
-				return devBTCNativeMCorruption("native T UTXO has no unique archived R slot")
-			}
-			match = op
-		}
-		if match == nil || match.output == nil || match.receipt.mode != devBTCNativeTMode ||
-			len(match.receipt.origin.spends) != 1 || !match.receipt.onParentBranch(parent) {
+		if match.receipt.mode != devBTCNativeTMode || len(match.receipt.origin.spends) != 1 {
 			return devBTCNativeMCorruption("native T UTXO does not have its scoped v4 birth")
 		}
 		r := match.receipt
 		previous := &wire.TxOut{Value: entry.Amount(), PkScript: bytes.Clone(entry.pkScript), Assets: entry.txAssets.Clone()}
 		got, gotErr := wire.EncodeNativeXAPBTCInboundTOutput(previous, MaxBlockBaseSize)
-		want, wantErr := wire.EncodeNativeXAPBTCInboundTOutput(match.output, MaxBlockBaseSize)
+		want, wantErr := wire.EncodeNativeXAPBTCInboundTOutput(match.outputs[id.Index], MaxBlockBaseSize)
 		if gotErr != nil || wantErr != nil || !bytes.Equal(got, want) {
 			return devBTCNativeMCorruption("native T live UTXO differs from the exact archived R:0")
 		}

@@ -326,16 +326,18 @@ func WriteMessageWithEncodingN(w io.Writer, msg Message, pver uint32,
 	}
 	copy(command[:], []byte(cmd))
 
-	// The direct Tx/Block codec can store native syntax, but the default
-	// peer envelope has not negotiated or enabled it in either direction.
-	switch msg := msg.(type) {
-	case *MsgTx:
-		if msg.IsNativeXAP() {
-			return totalBytes, ErrNativeXAPWireDisabled
-		}
-	case *MsgBlock:
-		if msg.HasNativeXAPTransactions() {
-			return totalBytes, ErrNativeXAPWireDisabled
+	// Native transactions travel only on the RegNet witness path. A pure
+	// Anchor still uses its complete FE frame in that encoding.
+	if btcnet != RegNet || encoding != WitnessEncoding {
+		switch msg := msg.(type) {
+		case *MsgTx:
+			if msg.IsNativeXAP() {
+				return totalBytes, ErrNativeXAPWireDisabled
+			}
+		case *MsgBlock:
+			if msg.HasNativeXAPTransactions() {
+				return totalBytes, ErrNativeXAPWireDisabled
+			}
 		}
 	}
 
@@ -477,13 +479,25 @@ func ReadMessageWithEncodingN(r io.Reader, pver uint32, btcnet BitcoinNet,
 	// Unmarshal message.  NOTE: This must be a *bytes.Buffer since the
 	// MsgVersion BtcDecode function requires it.
 	pr := bytes.NewBuffer(payload)
+	allowNative := btcnet == RegNet && enc == WitnessEncoding
 	switch msg := msg.(type) {
 	case *MsgTx:
-		err = msg.btcDecodeWithLimit(pr, pver, enc, 0)
+		limit := 0
+		if allowNative {
+			limit = nativeXAPReadLimit(pr)
+		}
+		err = msg.btcDecodeWithLimit(pr, pver, enc, limit)
+		if err == nil && msg.IsNativeXAP() && pr.Len() != 0 {
+			err = ErrInvalidNativeXAPFrame
+		}
 	case *MsgBlock:
-		err = msg.BtcDecodeLegacy(pr, pver, enc)
+		_, err = msg.btcDecode(pr, pver, enc, false, allowNative)
 		if err == nil {
-			msg.framedLegacy = legacyBlockFrame{length: len(payload), hash: payloadHash}
+			if !msg.HasNativeXAPTransactions() {
+				msg.framedLegacy = legacyBlockFrame{length: len(payload), hash: payloadHash}
+			} else if pr.Len() != 0 {
+				err = ErrInvalidNativeXAPFrame
+			}
 		}
 	default:
 		err = msg.BtcDecode(pr, pver, enc)

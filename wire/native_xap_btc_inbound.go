@@ -7,61 +7,28 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-const (
-	nativeXAPOutputSUTXO = xwire.OutputSUTXO
-	nativeXAPBTCInboundMMode = xwire.NativeXAPMMode
-	nativeXAPMWordSize = xwire.NativeXAPMWordSize
-	nativeXAPMFixedDataSize = xwire.NativeXAPMFixedDataSize
-	nativeXAPMMinCipherSize = xwire.NativeXAPMMinCipherSize
-	nativeXAPMMinOutputBody = xwire.NativeXAPMMinOutputBody
-	nativeXAPMSlottedMinBody = xwire.NativeXAPMSlottedMinBody
-)
-
 // NewNativeXAPBTCInboundTBase constructs one detached pure BTC-to-SatoshiNet
 // regtest T Anchor. Use only the original source's complete P2TR script and
 // asset basket. This syntax helper does not authenticate either or admit R.
 func NewNativeXAPBTCInboundTBase(expected NativeXAPContext, expectedVersion int32,
 	ascendScript, pkScript []byte, assets TxAssets, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
 
-	tx := newNativeXAPTx(expectedVersion, expected, nil, 0)
-	tx.AddTxIn(&TxIn{
-		PreviousOutPoint: OutPoint{Index: AnchorTxOutIndex},
-		SignatureScript:  ascendScript,
-		Sequence:         AnchorTxOutIndex,
-	})
-	tx.AddTxOut(NewTxOut(0, assets, pkScript))
-	frame, err := EncodeNativeXAPBTCInboundTBase(tx, expected, expectedVersion, maxBytes)
-	if err != nil {
-		return nil, nil, err
+	if !isNativeXAPAscendScriptFor(ascendScript, nativeXAPBitcoin) {
+		return nil, nil, ErrInvalidNativeXAPFrame
 	}
-	return tx.Copy(), frame, nil
+	return NewNativeXAPInboundTBase(expected, expectedVersion, ascendScript, []*TxOut{NewTxOut(0, assets, pkScript)}, maxBytes)
 }
 
 // ParseNativeXAPBTCInboundTBase accepts the exact witnessless BTC T profile,
 // not BTC M/F, any other source family or an ordinary unsigned spend.
 func ParseNativeXAPBTCInboundTBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
-	tx, frame, err := parseNativeXAPPureAscendBase(raw, expected, expectedVersion, maxBytes, nativeXAPBitcoin)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !isNativeXAPBTCInboundT(tx) {
-		return nil, nil, ErrInvalidNativeXAPFrame
-	}
-	return tx, frame, nil
+	return parseNativeXAPPureAscendBase(raw, expected, expectedVersion, maxBytes, nativeXAPBitcoin, true)
 }
 
 // EncodeNativeXAPBTCInboundTBase is the matching pure BTC T encoder. The
 // resulting TxID and WitnessID identify the actual native R, not source P:n.
 func EncodeNativeXAPBTCInboundTBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*NativeXAPFrame, error) {
-	if !isNativeXAPBTCInboundT(tx) {
-		return nil, ErrInvalidNativeXAPFrame
-	}
-	return encodeNativeXAPPureAscendBase(tx, expected, expectedVersion, maxBytes, nativeXAPBitcoin)
-}
-
-// BTC and ETH pure T Anchors use the same zero-sat P2TR output grammar.
-func isNativeXAPBTCInboundT(tx *MsgTx) bool {
-	return tx != nil && len(tx.TxOut) == 1 && isNativeXAPETHInboundTOutput(tx.TxOut[0])
+	return encodeNativeXAPPureAscendBase(tx, expected, expectedVersion, maxBytes, nativeXAPBitcoin, true)
 }
 
 // EncodeNativeXAPBTCInboundTOutput writes one existing canonical pure BTC T
@@ -105,32 +72,20 @@ func DecodeNativeXAPBTCInboundTOutput(raw []byte, maxBytes int) (*TxOut, int, er
 // the source and matching the actual payment script to its commitment.
 type NativeXAPBTCInboundMOutput = xwire.NativeXAPSemiOutputData
 
-// NewNativeXAPBTCInboundMBase constructs one detached witnessless Anchor
-// using the stock ASCEND input script and one actual zero-sats output. This
-// encodes syntax only. It does not verify H, a BTC proof or a fee, and the
-// result cannot be submitted through the ordinary transaction codec.
-func NewNativeXAPBTCInboundMBase(expected NativeXAPContext, expectedVersion int32,
-	ascendScript, pkScript []byte, selected NativeXAPBTCInboundMOutput, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
-
-	return newNativeXAPBTCInboundMBase(expected, expectedVersion, ascendScript, pkScript, selected, nil, maxBytes)
-}
-
-func newNativeXAPBTCInboundMBase(expected NativeXAPContext, expectedVersion int32,
-	ascendScript, pkScript []byte, selected NativeXAPBTCInboundMOutput, slot *byte, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+func newNativeInboundMBase(expected NativeXAPContext, expectedVersion int32,
+	ascendScript, pkScript []byte, selected NativeXAPBTCInboundMOutput, slot *byte, maxBytes int,
+	btcMarker ...*TxOut) (*MsgTx, *NativeXAPFrame, error) {
 
 	maxBytes = min(maxBytes, MaxBlockPayload)
-	if !expected.regtest() || !isNativeXAPAscendScriptFor(ascendScript, nativeXAPBitcoin) || !isNativeXAPAnchorPaymentScript(pkScript) ||
-		maxBytes < nativeXAPMMinOutputBody || len(selected.Ciphertext) > maxBytes ||
+	family, ok := nativeXAPAscendScriptFamily(ascendScript)
+	if slot == nil || !nativeXAPSlottedMEnabled || !expected.regtest() || !ok ||
+		(family != nativeXAPBitcoin && family != nativeXAPEthereum) || !isNativeXAPAnchorPaymentScript(pkScript) ||
+		maxBytes < xwire.NativeXAPMSlottedMinBody || len(selected.Ciphertext) > maxBytes ||
 		!nativeXAPMRecoveryMatches(selected.EntryCount, len(selected.Ciphertext)) {
 		return nil, nil, ErrInvalidNativeXAPFrame
 	}
 	tx := newNativeXAPTx(expectedVersion, expected, nil, 0)
-	spendChain := nativeXAPMSpendChain(expected.ExecChain)
-	if slot != nil {
-		value := *slot
-		spendChain = uint32(value)
-		tx.nativeXAP.semiSlot = &value
-	}
+	spendChain := uint32(*slot)
 	tx.AddTxIn(&TxIn{
 		PreviousOutPoint: OutPoint{Index: AnchorTxOutIndex},
 		SignatureScript:  bytes.Clone(ascendScript),
@@ -141,73 +96,145 @@ func newNativeXAPBTCInboundMBase(expected NativeXAPContext, expectedVersion int3
 		return nil, nil, err
 	}
 	tx.AddTxOut(out)
-	frame, err := encodeNativeXAPBTCInboundMBase(tx, expected, expectedVersion, slot, maxBytes)
+	if len(btcMarker) != 0 {
+		if len(btcMarker) != 1 || family != nativeXAPEthereum || !IsEmptyBTCXAPD3(btcMarker[0]) {
+			return nil, nil, ErrInvalidNativeXAPFrame
+		}
+		tx.AddTxOut(NewTxOut(0, nil, bytes.Clone(btcMarker[0].PkScript)))
+	}
+	frame, err := encodeNativeInboundMBase(tx, expected, expectedVersion, slot, maxBytes)
 	if err != nil {
 		return nil, nil, err
 	}
 	return tx, frame, nil
 }
 
-// ParseNativeXAPBTCInboundMBase parses exactly one detached BTC-to-SatoshiNet
-// regtest M Anchor. It accepts only 00 FE with the exact local output shape
-// and neither establishes source authority nor admits the transaction.
-func ParseNativeXAPBTCInboundMBase(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
-	tx, frame, err := parseNativeXAPPureAscendBase(raw, expected, expectedVersion, maxBytes, nativeXAPBitcoin)
-	if err != nil {
-		return nil, nil, err
-	}
-	if nativeXAPBTCInboundMode(tx) != PrivacyModeSemi {
-		return nil, nil, ErrInvalidNativeXAPFrame
-	}
-	return tx, frame, nil
-}
-
-// EncodeNativeXAPBTCInboundMBase is the paired detached encoder. The
-// common prefix checks the exact stock ASCEND input and refuses even
-// attached dummy witness. The resulting TxID and WitnessID are both R.
-func EncodeNativeXAPBTCInboundMBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*NativeXAPFrame, error) {
-	return encodeNativeXAPBTCInboundMBase(tx, expected, expectedVersion, nil, maxBytes)
-}
-
-func encodeNativeXAPBTCInboundMBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32,
+func encodeNativeInboundMBase(tx *MsgTx, expected NativeXAPContext, expectedVersion int32,
 	slot *byte, maxBytes int) (*NativeXAPFrame, error) {
 
-	if nativeXAPBTCInboundMode(tx) != PrivacyModeSemi || !tx.IsNativeXAP() ||
-		tx.nativeXAP.context != expected || !expected.regtest() || !isNativeXAPPureAscend(tx.TxIn) ||
-		!isNativeXAPAscendScriptFor(tx.TxIn[0].SignatureScript, nativeXAPBitcoin) {
+	if slot == nil || !nativeXAPSlottedMEnabled || !tx.IsNativeXAP() ||
+		tx.nativeXAP.context != expected || !expected.regtest() || !isNativeXAPPureAscend(tx.TxIn) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, expectedVersion, min(maxBytes, MaxBlockPayload),
 		nil, true, nativeXAPOutputSyntax{semiSlot: slot})
 }
 
+// NewNativeInboundMBase uses the shared explicit-slot FE grammar for a
+// BTC or ETH M anchor. An ETH combined registration can add its empty BTC
+// D3 marker after the M payment. Callers authenticate the source separately.
+func NewNativeInboundMBase(expected NativeXAPContext, version int32, ascend, script []byte,
+	data NativeXAPBTCInboundMOutput, slot byte, maxBytes int, btcMarker ...*TxOut) (*MsgTx, *NativeXAPFrame, error) {
+	return newNativeInboundMBase(expected, version, ascend, script, data, &slot, maxBytes, btcMarker...)
+}
+
+func ParseNativeInboundMBase(raw []byte, expected NativeXAPContext, version int32,
+	slot byte, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+	return parseNativeXAPTypedFrameWithOutputSyntax(raw, expected, version, NativeXAPBaseForm,
+		min(maxBytes, MaxBlockPayload), true, nativeXAPOutputSyntax{semiSlot: &slot})
+}
+
+func EncodeNativeInboundMBase(tx *MsgTx, expected NativeXAPContext, version int32,
+	slot byte, maxBytes int) (*NativeXAPFrame, error) {
+	return encodeNativeInboundMBase(tx, expected, version, &slot, maxBytes)
+}
+
+// NewNativeBTCMixedMBase uses the existing witnessless Anchor frame for the
+// ordered Bitcoin M receipts followed by their Ethereum D3 markers.
+func NewNativeBTCMixedMBase(expected NativeXAPContext, version int32, ascend []byte, slot byte,
+	outputs []*TxOut, maxBytes int) (*NativeXAPFrame, error) {
+	start := BTCETHD3Start(outputs)
+	if !isNativeXAPAscendScriptFor(ascend, nativeXAPBitcoin) || start == 0 || start == len(outputs) ||
+		outputs[0] == nil || outputs[0].SAssets == nil || outputs[0].SAssets.Mode != PrivacyModeSemi {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	tx := newNativeXAPTx(version, expected, nil, 0)
+	tx.AddTxIn(&TxIn{PreviousOutPoint: OutPoint{Index: AnchorTxOutIndex}, Sequence: AnchorTxOutIndex, SignatureScript: ascend})
+	tx.TxOut = outputs
+	return EncodeNativeInboundMBase(tx, expected, version, slot, maxBytes)
+}
+
+// BTCAnchorReceiptCount separates actual SatoshiNet outputs from the ordered
+// ETH D3 suffix. The source verifier matches the complete vector afterwards.
+func BTCAnchorReceiptCount(outputs []*TxOut) int {
+	i := len(outputs)
+	for i > 0 && (IsETHXAPEOAD3(outputs[i-1]) || isETHXAPFullD3(outputs[i-1])) {
+		i--
+	}
+	return i
+}
+
+// NewNativeBTCBasketAnchor writes a witnessless BTC registration with the
+// usual Anchor framing and the exact outputs supplied by the source reader.
+func NewNativeBTCBasketAnchor(ctx NativeXAPContext, version int32, ascend []byte, slot byte,
+	outputs []*TxOut, maxBytes int) (*NativeXAPFrame, error) {
+	if !isNativeXAPAscendScriptFor(ascend, nativeXAPBitcoin) {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	tx := newNativeXAPTx(version, ctx, nil, 0)
+	tx.AddTxIn(&TxIn{PreviousOutPoint: OutPoint{Index: AnchorTxOutIndex}, Sequence: AnchorTxOutIndex, SignatureScript: ascend})
+	tx.TxOut = outputs
+	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, version, min(maxBytes, MaxBlockPayload),
+		nil, true, nativeXAPOutputSyntax{basketSlot: &slot})
+}
+
+func ParseNativeBTCBasketAnchor(raw []byte, ctx NativeXAPContext, version int32,
+	slot byte, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+	return parseNativeXAPTypedFrameWithOutputSyntax(raw, ctx, version, NativeXAPBaseForm,
+		min(maxBytes, MaxBlockPayload), true, nativeXAPOutputSyntax{basketSlot: &slot})
+}
+
+func checkBTCBasketAnchorOuts(outputs []*TxOut, expected *byte) error {
+	slot := expected
+	local := BTCAnchorReceiptCount(outputs)
+	for _, out := range outputs[:local] {
+		if out == nil || out.Value != 0 {
+			return ErrInvalidNativeXAPFrame
+		}
+		if out.SAssets == nil {
+			if !isNativeXAPETHInboundTOutput(out) {
+				return ErrInvalidNativeXAPFrame
+			}
+			continue
+		}
+		assets := out.SAssets
+		if assets.SpendChain > 255 || len(out.Assets) != 0 || slot != nil && assets.SpendChain != uint32(*slot) {
+			return ErrInvalidNativeXAPFrame
+		}
+		if slot == nil {
+			first := byte(assets.SpendChain)
+			slot = &first
+		}
+		switch assets.Mode {
+		case PrivacyModeSemi:
+			if !nativeXAPSlottedMEnabled || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+				return ErrInvalidNativeXAPFrame
+			}
+		case PrivacyModeFull:
+			if _, err := xwire.ExtractNativeXAPFullLock(out.PkScript); err != nil {
+				return ErrInvalidNativeXAPFrame
+			}
+		default:
+			return ErrInvalidNativeXAPFrame
+		}
+	}
+	return nil
+}
+
 // Mode selects wire syntax only. A BTC ASCEND source is authenticated later.
 func nativeXAPBTCInboundMode(tx *MsgTx) PrivacyMode {
-	if tx == nil || len(tx.TxOut) != 1 || tx.TxOut[0] == nil || tx.TxOut[0].SAssets == nil {
+	if tx == nil || len(tx.TxOut) == 0 || tx.TxOut[0] == nil || tx.TxOut[0].SAssets == nil {
 		return 0
 	}
 	return tx.TxOut[0].SAssets.Mode
 }
 
-// EncodeNativeXAPBTCInboundMOutput writes only the existing framed local
-// regtest M output. It does not encode a transaction or confer admission.
-func EncodeNativeXAPBTCInboundMOutput(out *TxOut, maxBytes int) ([]byte, error) {
-	return encodeNativeXAPBTCInboundMOutput(out, nil, maxBytes)
-}
-
 func encodeNativeXAPBTCInboundMOutput(out *TxOut, slot *byte, maxBytes int) ([]byte, error) {
 	var raw bytes.Buffer
-	if err := writeNativeXAPBTCInboundMOutput(&raw, out, min(maxBytes, MaxBlockPayload), [2]byte{1, 2}, slot); err != nil {
+	if err := writeNativeXAPBTCInboundMOutput(&raw, out, min(maxBytes, MaxBlockPayload), slot); err != nil {
 		return nil, err
 	}
 	return raw.Bytes(), nil
-}
-
-// DecodeNativeXAPBTCInboundMOutput reads one canonical local regtest M
-// output from a prefix. The caller checks consumption of its enclosing
-// record or journal. Output buffers do not alias the input.
-func DecodeNativeXAPBTCInboundMOutput(raw []byte, maxBytes int) (*TxOut, int, error) {
-	return decodeNativeXAPBTCInboundMOutput(raw, nil, maxBytes)
 }
 
 func decodeNativeXAPBTCInboundMOutput(raw []byte, slot *byte, maxBytes int) (*TxOut, int, error) {
@@ -216,20 +243,15 @@ func decodeNativeXAPBTCInboundMOutput(raw []byte, slot *byte, maxBytes int) (*Tx
 		return nil, 0, ErrInvalidNativeXAPFrame
 	}
 	r := &io.LimitedReader{R: bytes.NewReader(raw), N: int64(limit)}
-	buf := binarySerializer.Borrow()
-	defer binarySerializer.Return(buf)
-	if _, err := io.ReadFull(r, buf[:1]); err != nil || buf[0] != nativeXAPOutputSUTXO {
+	if slot == nil || !nativeXAPSlottedMEnabled {
 		return nil, 0, ErrInvalidNativeXAPFrame
 	}
-	out, _, err := readNativeXAPBTCInboundPrivateAfterTag(r, buf, [2]byte{1, 2}, false, nativeXAPOutputSyntax{semiSlot: slot})
-	if err != nil {
-		return nil, 0, err
+	out, err := xwire.ReadTxOutput(r)
+	if err != nil || out.SAssets == nil || out.SAssets.Mode != PrivacyModeSemi ||
+		out.SAssets.SpendChain != uint32(*slot) || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+		return nil, 0, ErrInvalidNativeXAPFrame
 	}
 	return out, limit - int(r.N), nil
-}
-
-func nativeXAPMSpendChain(chain [2]byte) uint32 {
-	return uint32(chain[0])<<8 | uint32(chain[1])
 }
 
 // The original one-member M group uses one seed field and ceil(32*n/31)
@@ -239,112 +261,11 @@ func nativeXAPMRecoveryMatches(entries uint64, cipherBytes int) bool {
 	return xwire.NativeXAPMRecoveryMatches(entries, cipherBytes)
 }
 
-// The pure BTC slot selects its output grammar from the already-defined
-// output tag. A failed branch is never retried as another type or as legacy.
-// The extra result records the explicit M slot for exact MsgTx re-encoding.
-func readNativeXAPPureBTCInboundOutput(r *io.LimitedReader, buf []byte, execChain [2]byte,
-	syntax nativeXAPOutputSyntax) (*TxOut, *byte, error) {
-
-	if _, err := io.ReadFull(r, buf[:1]); err != nil {
-		return nil, nil, ErrInvalidNativeXAPFrame
+func writeNativeXAPBTCInboundMOutput(w *bytes.Buffer, out *TxOut, maxBytes int, slot *byte) error {
+	if slot == nil || !nativeXAPSlottedMEnabled || out == nil || out.SAssets == nil ||
+		out.SAssets.Mode != PrivacyModeSemi || out.SAssets.SpendChain != uint32(*slot) ||
+		!xwire.IsNativeXAPP2TRScript(out.PkScript) {
+		return ErrInvalidNativeXAPFrame
 	}
-	switch buf[0] {
-	case nativeXAPOutputPublic:
-		if syntax.fullSlot != nil || syntax.semiSlot != nil {
-			return nil, nil, ErrInvalidNativeXAPFrame
-		}
-		out, err := readNativeXAPTransparentOutputAfterTag(r, buf)
-		if err != nil || !isNativeXAPETHInboundTOutput(out) {
-			return nil, nil, ErrInvalidNativeXAPFrame
-		}
-		return out, nil, nil
-	case nativeXAPOutputSUTXO:
-		return readNativeXAPBTCInboundPrivateAfterTag(r, buf, execChain, true, syntax)
-	default:
-		return nil, nil, ErrInvalidNativeXAPFrame
-	}
-}
-
-// This is the same bounded output reader for a standalone M output and the
-// BTC ASCEND transaction. Only the latter enables F and has a Base tail.
-func readNativeXAPBTCInboundPrivateAfterTag(r *io.LimitedReader, buf []byte, execChain [2]byte,
-	allowF bool, syntax nativeXAPOutputSyntax) (*TxOut, *byte, error) {
-
-	size, err := ReadVarIntBuf(r, 0, buf)
-	minBody := nativeXAPMMinOutputBody
-	if allowF {
-		minBody = min(minBody, nativeXAPFMinBody)
-	}
-	if err != nil || size < uint64(minBody) || size > uint64(r.N) {
-		return nil, nil, ErrInvalidNativeXAPFrame
-	}
-	body := &io.LimitedReader{R: r, N: int64(size)}
-	if _, err := io.ReadFull(body, buf[:1]); err != nil {
-		return nil, nil, ErrInvalidNativeXAPFrame
-	}
-	switch buf[0] {
-	case nativeXAPBTCInboundMMode:
-		if syntax.fullSlot != nil || size < nativeXAPMMinOutputBody {
-			break
-		}
-		// The original M body is odd-sized: 36 fixed mode/script bytes,
-		// one odd-width CompactSize count, and whole 32-byte words. The
-		// explicit slot makes the new body even. This is a dispatch,
-		// not a probe or a fallback after an invalid body.
-		if size&1 == 0 {
-			if !nativeXAPSlottedMEnabled || (!syntax.stock && syntax.semiSlot == nil) ||
-				size < nativeXAPMSlottedMinBody || (allowF && r.N-body.N < nativeXAPFTailBytes) {
-				break
-			}
-			if _, err := io.ReadFull(body, buf[:1]); err != nil ||
-				(syntax.semiSlot != nil && buf[0] != *syntax.semiSlot) {
-				return nil, nil, ErrInvalidNativeXAPFrame
-			}
-			slot := buf[0]
-			out, err := readNativeXAPBTCInboundMBody(body, buf, uint32(slot))
-			if err != nil {
-				return nil, nil, err
-			}
-			return out, &slot, nil
-		}
-		if syntax.semiSlot == nil {
-			out, err := readNativeXAPBTCInboundMBody(body, buf, nativeXAPMSpendChain(execChain))
-			return out, nil, err
-		}
-	case nativeXAPBTCFullMode:
-		// Preserve the pure Base tail budget. The body length selects exactly
-		// one F grammar: legacy 99+32*k or local 101+32*k. Each reader then
-		// checks the exact script and valid recovery size, without fallback.
-		if !allowF || syntax.semiSlot != nil || r.N < nativeXAPFTailBytes || body.N > r.N-nativeXAPFTailBytes {
-			break
-		}
-		switch size % nativeXAPFWordBytes {
-		case (nativeXAPFHeaderBytes + nativeXAPFFixedBytes) % nativeXAPFWordBytes:
-			if syntax.fullSlot == nil {
-				out, err := readNativeXAPBTCFullBody(body, execChain)
-				return out, nil, err
-			}
-		case nativeXAPFullLocalFixedBody % nativeXAPFWordBytes:
-			if syntax.stock || syntax.fullSlot != nil {
-				out, err := readNativeXAPFullLocalBody(body, syntax.fullSlot)
-				return out, nil, err
-			}
-		}
-	}
-	return nil, nil, ErrInvalidNativeXAPFrame
-}
-
-func readNativeXAPBTCInboundMBody(body *io.LimitedReader, _ []byte, spendChain uint32) (*TxOut, error) {
-	return xwire.ReadNativeXAPSemiBody(body, spendChain)
-}
-
-func writeNativeXAPBTCInboundMOutput(w *bytes.Buffer, out *TxOut, maxBytes int, execChain [2]byte, slot *byte) error {
-	spendChain := nativeXAPMSpendChain(execChain)
-	if slot != nil {
-		if !nativeXAPSlottedMEnabled {
-			return ErrInvalidNativeXAPFrame
-		}
-		spendChain = uint32(*slot)
-	}
-	return xwire.WriteNativeXAPSemiOutput(w, out, maxBytes, spendChain, slot)
+	return xwire.WriteTxOutput(w, out, maxBytes)
 }

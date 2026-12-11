@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,6 +23,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/stp"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/txcore"
 )
 
 const rpctestNativeMEnv = "SATOSHINET_RPCTEST_XAP_NATIVE_M"
@@ -223,13 +227,13 @@ func devBTCNativeMRPCTestConfig(params *chaincfg.Params, pruned bool) (*blockcha
 		params.POSV2Height != stockPOSV2Height || pruned {
 		return nil, fmt.Errorf("%s requires unpruned stock RegNet", envKey)
 	}
-	if os.Getenv("SATOSHINET_RPCTEST_XAP_COMBINED") != "" {
+	if !ethPair && os.Getenv("SATOSHINET_RPCTEST_XAP_COMBINED") != "" {
 		return nil, fmt.Errorf("%s cannot be combined with SATOSHINET_RPCTEST_XAP_COMBINED", envKey)
 	}
 	bad := func() (*blockchain.DevBTCNativeMConfig, error) {
 		return nil, fmt.Errorf("invalid %s fixture configuration", envKey)
 	}
-	manifestAllowed := envKey == rpctestNativeFEnv || envKey == rpctestNativeMEnv
+	manifestAllowed := envKey == rpctestNativeFEnv || envKey == rpctestNativeMEnv || ethPair
 	manifestEncodedLimit := 0
 	if manifestAllowed {
 		manifestEncodedLimit = base64.StdEncoding.EncodedLen(rpctestNativeManifestMaxBytes)
@@ -246,6 +250,9 @@ func devBTCNativeMRPCTestConfig(params *chaincfg.Params, pruned bool) (*blockcha
 		EthereumGenesis       string  `json:"ethereum_genesis,omitempty"`
 		EthereumSourceGenesis string  `json:"ethereum_source_genesis,omitempty"`
 		InstanceManifest      *string `json:"instance_manifest,omitempty"`
+		IndexerEndpoint       string  `json:"indexer_endpoint,omitempty"`
+		SemiParameters        string  `json:"semi_parameters,omitempty"`
+		FullParameters        string  `json:"full_parameters,omitempty"`
 	}
 	d := json.NewDecoder(strings.NewReader(raw))
 	d.DisallowUnknownFields()
@@ -260,7 +267,8 @@ func devBTCNativeMRPCTestConfig(params *chaincfg.Params, pruned bool) (*blockcha
 		h, err := chainhash.NewHashFromStr(text)
 		return err == nil && *h != (chainhash.Hash{}) && h.String() == text
 	}
-	if !filepath.IsAbs(data.Socket) || filepath.Clean(data.Socket) != data.Socket || filepath.Dir(data.Socket) == data.Socket ||
+	validSocket := filepath.IsAbs(data.Socket) && filepath.Clean(data.Socket) == data.Socket && filepath.Dir(data.Socket) != data.Socket
+	if !ethPair && !validSocket || ethPair && (data.Socket != "" || data.IndexerEndpoint == "") ||
 		!validID(data.Instance) || !validID(data.BitcoinGenesis) || !validID(data.Universe) ||
 		data.EthereumGenesis != "" && (!transparent || !validID(data.EthereumGenesis)) ||
 		ethPair && !validID(data.EthereumSourceGenesis) || !ethPair && data.EthereumSourceGenesis != "" {
@@ -281,12 +289,19 @@ func devBTCNativeMRPCTestConfig(params *chaincfg.Params, pruned bool) (*blockcha
 		return bad()
 	}
 	profile := &blockchain.DevBTCNativeMConfig{
-		Socket: data.Socket, Instance: data.Instance, BitcoinGenesis: data.BitcoinGenesis,
+		Socket: data.Socket, Instance: data.Instance, BitcoinGenesis: data.BitcoinGenesis, IndexerEndpoint: data.IndexerEndpoint,
 		EthereumGenesis: data.EthereumGenesis, EthereumSourceGenesis: data.EthereumSourceGenesis,
 		Universe: [32]byte(universe), TxVersion: wire.TxVersion, FirstHeight: stockPOSV2Height, ArrivalMode: mode,
 	}
+	if data.SemiParameters != "" && (envKey != rpctestNativeMEnv && !ethPair || data.IndexerEndpoint == "" ||
+		!filepath.IsAbs(data.SemiParameters) || filepath.Clean(data.SemiParameters) != data.SemiParameters) {
+		return bad()
+	}
+	if data.FullParameters != "" && (envKey != rpctestNativeFEnv && !ethPair || data.IndexerEndpoint == "" || !filepath.IsAbs(data.FullParameters) || filepath.Clean(data.FullParameters) != data.FullParameters) {
+		return bad()
+	}
 	if data.InstanceManifest == nil {
-		if envKey == rpctestNativeMEnv {
+		if manifestAllowed && (!ethPair || data.SemiParameters != "" || data.FullParameters != "") {
 			return nil, fmt.Errorf("%s is missing the XAP instance manifest needed to authenticate the ChainSlot", envKey)
 		}
 		if len(raw) > 4<<10 {
@@ -311,5 +326,300 @@ func devBTCNativeMRPCTestConfig(params *chaincfg.Params, pruned bool) (*blockcha
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s instance_manifest: %w", envKey, err)
 	}
+	if data.SemiParameters != "" {
+		if _, _, pinErr := profile.DevETHSemiMovePin(); ethPair && pinErr == nil {
+			profile.SemiVerifiers, err = loadRPCTestETHSemiMove(data.SemiParameters, profile)
+		} else {
+			profile.SemiVerifiers, err = loadRPCTestNativeSemiVerifiers(data.SemiParameters)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load native M parameters: %w", err)
+		}
+	}
+	if data.FullParameters != "" {
+		if ethPair {
+			profile.FullMoveVerifier, err = loadRPCTestETHFullMove(data.FullParameters, profile, txcore.EthereumLocalFullMove)
+			profile.FullExtras = make(map[string]*txcore.DevNativeFToFParameters)
+			for _, kind := range []txcore.EthereumLocalFullProofKind{
+				txcore.EthereumLocalFullSplit, txcore.EthereumLocalFullExit, txcore.SatoshiNetFullSplitExit,
+			} {
+				if err != nil {
+					break
+				}
+				opt, _ := kind.Option()
+				profile.FullExtras[opt.Relation], err = loadRPCTestETHFullMove(data.FullParameters, profile, kind)
+			}
+			if err == nil {
+				profile.FullCreate, err = loadRPCTestNativeCreate(data.FullParameters, profile, txcore.SatoshiNetLocalTToF)
+			}
+			if err == nil {
+				profile.FullCreateM, err = loadRPCTestNativeCreate(data.FullParameters, profile, txcore.SatoshiNetLocalMToF)
+			}
+			profile.FullConversions = make(map[txcore.EthereumLocalFullProofKind]*txcore.NativeFConversion)
+			for _, kind := range []txcore.EthereumLocalFullProofKind{txcore.SatoshiNetLocalFToM, txcore.SatoshiNetLocalFToT, txcore.SatoshiNetLocalFTToMT, txcore.LocalFundedF1, txcore.LocalFundedF2} {
+				if err != nil {
+					break
+				}
+				profile.FullConversions[kind], err = loadRPCTestFConversion(data.FullParameters, profile, kind)
+			}
+		} else {
+			profile.FullMoveVerifier, err = loadRPCTestNativeFullVerifier(data.FullParameters)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load native F parameters: %w", err)
+		}
+	}
 	return profile, nil
+}
+
+// Load the existing offline compact parameter manifest, not a second proof
+// configuration format. Only its M profiles are needed by this node.
+// Their key fingerprints are rebound to the authenticated instance identity
+// before the normal admission path can verify any transaction.
+func loadRPCTestNativeSemiVerifiers(directory string, baseline ...*txcore.SemiVerifier) (*txcore.SemiVerifiers, error) {
+	var manifest struct {
+		Version      uint32
+		Budget       txcore.Budget
+		SemiProfiles []struct {
+			Layout txcore.SemiLayout
+			Digest [32]byte
+		}
+	}
+	read := func(file string, limit int64) ([]byte, error) {
+		f, err := os.Open(filepath.Join(directory, file))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 || int64(len(raw)) > limit {
+			return nil, fmt.Errorf("invalid native proof parameter size")
+		}
+		return raw, nil
+	}
+	raw, err := read("compact.gob", 65536)
+	if err != nil {
+		return nil, err
+	}
+	d := gob.NewDecoder(bytes.NewReader(raw))
+	if err := d.Decode(&manifest); err != nil {
+		return nil, err
+	}
+	if d.Decode(new(any)) != io.EOF || manifest.Version != 2 || len(manifest.SemiProfiles)+len(baseline) == 0 || len(manifest.SemiProfiles) > 128 || manifest.Budget.Bytes > 16<<20 {
+		return nil, fmt.Errorf("invalid compact M parameter manifest")
+	}
+	verifiers := baseline
+	for _, p := range manifest.SemiProfiles {
+		if err := p.Layout.Validate(manifest.Budget); err != nil {
+			return nil, err
+		}
+		relation := p.Layout.Relation()
+		if relation == "" {
+			return nil, fmt.Errorf("invalid M relation")
+		}
+		bundle, err := read(relation+".bin", 64<<20)
+		if err != nil {
+			return nil, err
+		}
+		v, err := txcore.LoadSemiDevelopment(p.Layout, manifest.Budget, bundle, p.Digest)
+		if err != nil {
+			return nil, err
+		}
+		verifiers = append(verifiers, v)
+	}
+	return txcore.NewSemiVerifiers(verifiers...)
+}
+
+// Reuse the existing compact parameter manifest. Only the enrolled F move
+// relation is loaded at startup; the blockchain constructor checks its
+// verification fingerprint against the authenticated instance manifest.
+func loadRPCTestNativeFullVerifier(directory string) (*txcore.DevNativeFToFParameters, error) {
+	var manifest struct {
+		Version            uint32
+		Budget             txcore.Budget
+		FullNativeProfiles []struct {
+			Relation  string
+			Shape     txcore.Shape
+			FullIndex int
+			Digest    [32]byte
+		}
+	}
+	read := func(file string, limit int64) ([]byte, error) {
+		f, err := os.Open(filepath.Join(directory, file))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 || int64(len(raw)) > limit {
+			return nil, fmt.Errorf("invalid native F parameter size")
+		}
+		return raw, nil
+	}
+	raw, err := read("compact.gob", 65536)
+	if err != nil {
+		return nil, err
+	}
+	d := gob.NewDecoder(bytes.NewReader(raw))
+	if err := d.Decode(&manifest); err != nil {
+		return nil, err
+	}
+	if d.Decode(new(any)) != io.EOF || manifest.Version != 2 || len(manifest.FullNativeProfiles) == 0 || len(manifest.FullNativeProfiles) > 128 || manifest.Budget.Bytes > 16<<20 {
+		return nil, fmt.Errorf("invalid compact F parameter manifest")
+	}
+	var result *txcore.DevNativeFToFParameters
+	for _, p := range manifest.FullNativeProfiles {
+		if !strings.HasPrefix(p.Relation, txcore.FullNativeMoveRelationPrefix) {
+			continue
+		}
+		if result != nil || filepath.Base(p.Relation) != p.Relation {
+			return nil, fmt.Errorf("ambiguous native F move relation")
+		}
+		bundle, err := read(p.Relation+".bin", 64<<20)
+		if err != nil {
+			return nil, err
+		}
+		proof, err := txcore.LoadFullNativeMoveProof(p.Shape, manifest.Budget, bundle, p.Digest)
+		if err != nil {
+			return nil, err
+		}
+		if proof.Relation() != p.Relation {
+			return nil, fmt.Errorf("native F move relation mismatch")
+		}
+		pin, err := proof.Fingerprint()
+		if err != nil {
+			return nil, err
+		}
+		result, err = txcore.BindDevNativeFToFParameters(proof, pin)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if result == nil {
+		return nil, fmt.Errorf("missing native F move relation")
+	}
+	return result, nil
+}
+
+// Load the relation named by the authenticated instance manifest.
+func loadRPCTestETHFullMove(directory string, profile *blockchain.DevBTCNativeMConfig, kind txcore.EthereumLocalFullProofKind) (*txcore.DevNativeFToFParameters, error) {
+	opt, _ := kind.Option()
+	budget, fingerprint, err := profile.DevETHFullMovePin()
+	if err == nil && kind != txcore.EthereumLocalFullMove {
+		fingerprint, err = profile.NativeFExtraPin(opt.Relation)
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Join(directory, opt.Relation+".bin"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const limit = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) == 0 || len(raw) > limit {
+		return nil, fmt.Errorf("invalid Ethereum F Move parameter size")
+	}
+	return txcore.NativeFVerifierFromBundle(kind, budget, fingerprint, raw)
+}
+
+func loadRPCTestETHSemiMove(directory string, profile *blockchain.DevBTCNativeMConfig) (*txcore.SemiVerifiers, error) {
+	budget, pin, err := profile.DevETHSemiMovePin()
+	if err != nil {
+		return nil, err
+	}
+	layout := txcore.EthereumSemiLocalMoveLayout()
+	f, err := os.Open(filepath.Join(directory, layout.Relation()+".bin"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const limit = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) == 0 || len(raw) > limit {
+		return nil, fmt.Errorf("invalid Ethereum M Move parameter size")
+	}
+	v, err := txcore.LoadSemiDevelopment(layout, budget, raw, sha256.Sum256(raw))
+	if err != nil {
+		return nil, err
+	}
+	fingerprint, err := v.Fingerprint()
+	if err != nil || fingerprint != pin {
+		return nil, fmt.Errorf("Ethereum M Move verification key differs from instance")
+	}
+	return loadRPCTestNativeSemiVerifiers(directory, v)
+}
+
+func loadRPCTestNativeCreate(directory string, profile *blockchain.DevBTCNativeMConfig, kind txcore.EthereumLocalFullProofKind) (*txcore.FullNativeCreationProof, error) {
+	opt, _ := kind.Option()
+	budget, _, err := profile.DevETHFullMovePin()
+	if err != nil {
+		return nil, err
+	}
+	pin, err := profile.NativeFExtraPin(opt.Relation)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Join(directory, opt.Relation+".bin"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const limit = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) == 0 || len(raw) > limit {
+		return nil, fmt.Errorf("invalid native F creation parameter size")
+	}
+	var v *txcore.FullNativeCreationProof
+	if kind == txcore.SatoshiNetLocalMToF {
+		v, err = txcore.LoadNativeMToFProof(budget, raw, sha256.Sum256(raw))
+	} else {
+		v, err = txcore.LoadFullNativeCreationProof(opt.Shape, 0, budget, raw, sha256.Sum256(raw))
+	}
+	if err != nil {
+		return nil, err
+	}
+	fp, err := v.Fingerprint()
+	if err != nil || fp != pin {
+		return nil, fmt.Errorf("native F creation verification key differs from instance")
+	}
+	return v, nil
+}
+
+func loadRPCTestFConversion(directory string, profile *blockchain.DevBTCNativeMConfig, kind txcore.EthereumLocalFullProofKind) (*txcore.NativeFConversion, error) {
+	opt, _ := kind.Option()
+	budget, _, err := profile.DevETHFullMovePin()
+	if err != nil {
+		return nil, err
+	}
+	pin, err := profile.NativeFExtraPin(opt.Relation)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Join(directory, opt.Relation+".bin"))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	const limit = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) == 0 || len(raw) > limit {
+		return nil, fmt.Errorf("invalid native F conversion parameter size")
+	}
+	v, err := txcore.LoadNativeFConversion(kind, budget, raw, sha256.Sum256(raw))
+	if err != nil {
+		return nil, err
+	}
+	fp, err := v.Fingerprint()
+	if err != nil || fp != pin {
+		return nil, fmt.Errorf("native F conversion verification key differs from instance")
+	}
+	return v, nil
 }

@@ -120,7 +120,7 @@ func (g *BlkTmplGenerator) buildRPCTestBTCTDescend(profile blockchain.DevBTCNati
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	if eth {
-		exports, _, err := common.ClassifyNativeXAPDescends(tx)
+		exports, _, err := common.ClassifyNativeXAPDescends(tx, nil)
 		if err != nil || len(exports) != 1 || exports[0].Vout != 0 || exports[0].Mode != 0 ||
 			exports[0].Descend.Destination != common.DevXAPETHChain {
 			return nil, wire.ErrInvalidNativeXAPFrame

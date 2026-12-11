@@ -10,6 +10,7 @@ import (
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/amount"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // nativeXAPSatDelta reconciles only native SatoshiNet Value. It consumes the
@@ -87,6 +88,51 @@ func addNativeXAPSatValue(total, value int64) (int64, bool) {
 	return total + value, true
 }
 
+// nativeXAPNetworkTariff is the single transfer tariff for authenticated
+// native predecessors. Inputs are classified from their actual UTXOs, never
+// from the candidate outputs or a wallet-supplied tier. This is arithmetic,
+// not admission or proof verification. Registration and issuance are handled
+// by their own verified operation rules.
+func nativeXAPNetworkTariff(tx *wire.MsgTx, previous []*wire.TxOut, height uint64) (amount.TieredFee, error) {
+	q, err := txscript.NativeXAPNetworkTariff(tx, previous, height)
+	if err != nil {
+		return q, ruleError(ErrBadFees, err.Error())
+	}
+	return q, nil
+}
+
+// nativeXAPNetworkQuote returns the whole-GAS (sats-equivalent) tariff.
+// The caller has already established the actual predecessor vector.
+func nativeXAPNetworkQuote(tx *wire.MsgTx, previous []*wire.TxOut, height uint64) (*big.Int, error) {
+	quote, err := nativeXAPNetworkTariff(tx, previous, height)
+	if err != nil {
+		return nil, err
+	}
+	return quote.Quote(0, 0, new(big.Int))
+}
+
+func nativeXAPJournalPrevouts(stxos []SpentTxOut) []*wire.TxOut {
+	previous := make([]*wire.TxOut, len(stxos))
+	for i := range stxos {
+		previous[i] = nativeSpendJournalOutput(stxos[i])
+	}
+	return previous
+}
+
+// checkNativeXAPSatsNetworkFee checks a verified sats-only transfer against
+// the same tariff. The caller must separately verify zero GAS debit and
+// the exact input and output baskets or privacy proof.
+func checkNativeXAPSatsNetworkFee(tx *wire.MsgTx, previous []*wire.TxOut, height uint64, sats int64) error {
+	required, err := nativeXAPNetworkQuote(tx, previous, height)
+	if err != nil {
+		return err
+	}
+	if err := amount.CheckNetworkFee(required, sats, new(big.Int), 0); err != nil {
+		return ruleError(ErrBadFees, err.Error())
+	}
+	return nil
+}
+
 // checkNativeXAPTransparentNetworkFee checks an ordinary native T transfer,
 // using the actual prepared inputs and the complete projected baskets. The
 // caller must have verified the transfer kind, scripts, signatures, and the
@@ -102,15 +148,34 @@ func checkNativeXAPTransparentNetworkFee(tx *wire.MsgTx, prepared *nativeXAPPrep
 	if err != nil {
 		return 0, nil, err
 	}
-	exports, native, err := sncommon.ClassifyNativeXAPDescends(tx)
+	previous := make([]*wire.TxOut, len(prepared.ordered))
+	for i, p := range prepared.ordered {
+		previous[i] = p.previous
+		if i >= len(baskets.inputs) || len(baskets.inputs[i].entries) != len(p.deployments) {
+			return 0, nil, ruleError(ErrBadFees, "native XAP fee input basket mismatch")
+		}
+		for j, entry := range baskets.inputs[i].entries {
+			if entry.deployment != p.deployments[j] {
+				return 0, nil, ruleError(ErrBadFees, "native XAP fee input deployment mismatch")
+			}
+		}
+	}
+	return checkNativeXAPTransparentFeeVectors(tx, previous, baskets, fixedGas, height, sats)
+}
+
+// Shared arithmetic over independently authenticated predecessor vectors.
+// Source lookup, maturity and spend-state checks remain with each caller.
+func checkNativeXAPTransparentFeeVectors(tx *wire.MsgTx, previous []*wire.TxOut,
+	baskets nativeXAPTransparentBaskets, fixedGas *nativeXAPDeploymentRef, height uint64, sats int64) (int64, *big.Int, error) {
+	exports, native, err := sncommon.ClassifyNativeXAPDescends(tx, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	if !native || len(exports) != 0 {
+	exportT := len(exports) > 0 && txscript.NativeTransparentD3(tx)
+	if !native || len(exports) != 0 && !exportT {
 		return 0, nil, ruleError(ErrBadFees, "native XAP registration is not an ordinary transfer")
 	}
-	ctx, _, _ := tx.NativeXAPFields()
-	if len(baskets.inputs) != len(tx.TxIn) || len(baskets.outputs) != len(tx.TxOut) {
+	if len(previous) != len(tx.TxIn) || len(baskets.inputs) != len(tx.TxIn) || len(baskets.outputs) != len(tx.TxOut) {
 		return 0, nil, ruleError(ErrBadFees, "incomplete native XAP fee baskets")
 	}
 	// Bind the arithmetic to the actual T vectors, not just their lengths.
@@ -128,94 +193,92 @@ func checkNativeXAPTransparentNetworkFee(tx *wire.MsgTx, prepared *nativeXAPPrep
 		}
 		return true
 	}
-	chainTag := uint32(ctx.ExecChain[0])<<8 | uint32(ctx.ExecChain[1])
-	rates, err := amount.FeeRatesAt(chainTag, height)
-	if err != nil {
-		return 0, nil, err
-	}
-	quote := rates.NewFee()
 	for i, in := range baskets.inputs {
-		p := &prepared.ordered[i]
-		if in.previous != tx.TxIn[i].PreviousOutPoint ||
-			!matches(in.entries, p.previous) || len(in.entries) != len(p.deployments) {
+		if tx.TxIn[i] == nil || in.previous != tx.TxIn[i].PreviousOutPoint ||
+			!matches(in.entries, previous[i]) {
 			return 0, nil, ruleError(ErrBadFees, "native XAP fee input basket mismatch")
-		}
-		for j, entry := range in.entries {
-			if entry.deployment != p.deployments[j] {
-				return 0, nil, ruleError(ErrBadFees, "native XAP fee input deployment mismatch")
-			}
-		}
-		if err := quote.Add(amount.FeeTransparent, true); err != nil {
-			return 0, nil, err
 		}
 	}
 	for i, out := range tx.TxOut {
 		if !matches(baskets.outputs[i], out) {
 			return 0, nil, ruleError(ErrBadFees, "native XAP fee output basket mismatch")
 		}
-		if txscript.IsUnspendable(out.PkScript) {
+		if txscript.IsUnspendable(out.PkScript) && !exportT {
 			if len(baskets.outputs[i]) != 0 || len(out.Assets) != 0 || out.SAssets != nil {
 				return 0, nil, ruleError(ErrBadFees, "ordinary native XAP transfer cannot export or burn assets")
 			}
 			continue
 		}
-		if err := quote.Add(amount.FeeTransparent, false); err != nil {
-			return 0, nil, err
-		}
 	}
 
-	chain := [2]byte{0, ctx.ExecChain[1]}
-	var gasID *nativeXAPDeploymentID
-	var precision uint8
-	if fixedGas != nil {
-		id := fixedGas.id()
-		if id.chain != chain || id.hash == ([32]byte{}) || fixedGas.precision > 38 ||
-			fixedGas.name != (wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}) {
-			return 0, nil, ruleError(ErrBadFees, "invalid authenticated GAS deployment")
-		}
-		gasID, precision = &id, fixedGas.precision
-		checkRef := func(entries []nativeXAPTransparentBasketEntry) bool {
-			for _, entry := range entries {
-				if entry.deployment.id() == id && entry.deployment != *fixedGas {
-					return false
-				}
-			}
-			return true
-		}
-		for _, in := range baskets.inputs {
-			if !checkRef(in.entries) {
-				return 0, nil, ruleError(ErrBadFees, "GAS input deployment metadata mismatch")
-			}
-		}
-		for _, out := range baskets.outputs {
-			if !checkRef(out) {
-				return 0, nil, ruleError(ErrBadFees, "GAS output deployment metadata mismatch")
-			}
-		}
-	}
-	gas, err := nativeXAPTransparentDelta(baskets, chain, gasID)
+	actualSats, gas, err := nativeXAPTransferFeeFacts(tx, previous, baskets, fixedGas, height)
 	if err != nil {
-		return 0, nil, err
-	}
-	// The signed transfer body declares the actual GAS debit, not its
-	// sats-equivalent quote. A pure-sats transfer therefore declares zero.
-	// T-only transfers have no recovery groups. ExtraFee, if present,
-	// is a portion of the actual GAS debit, never a second protocol charge.
-	_, data, _ := tx.NativeXAPFields()
-	declared, n, err := amount.ReadU128(data)
-	if err != nil || declared.Cmp(gas) != 0 {
-		return 0, nil, ruleError(ErrBadFees, "native XAP signed GAS fee differs from the actual asset debit")
-	}
-	extra, m, err := amount.ReadU128(data[n:])
-	if err != nil || extra.Cmp(declared) > 0 || len(data)-n-m != 1 || data[n+m] != 0 {
-		return 0, nil, ruleError(ErrBadFees, "invalid native transparent transfer fee body")
-	}
-	required, err := quote.Quote(0, 0, new(big.Int))
-	if err != nil {
-		return 0, nil, err
-	}
-	if err := amount.CheckNetworkFee(required, sats, gas, precision); err != nil {
 		return 0, nil, ruleError(ErrBadFees, err.Error())
 	}
+	if actualSats != sats {
+		return 0, nil, ruleError(ErrBadFees, "native XAP fee vectors changed")
+	}
 	return sats, gas, nil
+}
+
+// checkNativeXAPFullMoveNetworkFee projects the verified debit for the current
+// GAS-only F move relation into miner fee assets. The proof and exact prior
+// outputs must already be authenticated by the caller. This is not an
+// admission check and does not handle mixed sats/F payments or registrations.
+func checkNativeXAPFullMoveNetworkFee(tx *wire.MsgTx, previous []*wire.TxOut, height uint64,
+	gas nativeXAPDeploymentRef, debit *big.Int) (wire.TxAssets, error) {
+	if tx == nil || !tx.IsNativeXAPFullMove() || len(tx.TxIn) == 0 ||
+		len(tx.TxOut) == 0 || len(previous) != len(tx.TxIn) {
+		return nil, ruleError(ErrBadFees, "incomplete native F fee vectors")
+	}
+	ctx, data, native := tx.NativeXAPFields()
+	if !native || ctx.Universe == ([32]byte{}) || ctx.ExecChain[0] != 1 ||
+		gas.hostChain != ([2]byte{0, ctx.ExecChain[1]}) || gas.id().hash == ([32]byte{}) ||
+		gas.name != (wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}) ||
+		gas.precision > 38 || debit == nil || debit.Sign() < 0 || debit.BitLen() > 128 {
+		return nil, ruleError(ErrBadFees, "invalid authenticated native F GAS debit")
+	}
+	declared, n, err := amount.ReadU128(data)
+	if err != nil || declared.Cmp(debit) != 0 || len(data)-n != 2 ||
+		data[n] != 0 || data[n+1] != 0 {
+		return nil, ruleError(ErrBadFees, "native F proof debit differs from the signed GAS-only fee body")
+	}
+	full := func(out *wire.TxOut) bool {
+		return out != nil && out.Value == 0 && len(out.Assets) == 0 &&
+			out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeFull &&
+			!txscript.IsUnspendable(out.PkScript)
+	}
+	for i, in := range tx.TxIn {
+		if in == nil || !full(previous[i]) {
+			return nil, ruleError(ErrBadFees, "native F GAS-only fee input mismatch")
+		}
+	}
+	if tx.TxOut[0] != nil && txscript.IsUnspendable(tx.TxOut[0].PkScript) {
+		for _, out := range tx.TxOut {
+			if out == nil {
+				return nil, ruleError(ErrBadFees, "missing native F output")
+			}
+			_, _, err := xwire.ParseFullD3Script(out.PkScript)
+			if err != nil || debit.Sign() != 0 || out.Value != 0 || len(out.Assets) != 0 || out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeFull {
+				return nil, ruleError(ErrBadFees, "invalid native F cross-chain fee")
+			}
+		}
+		return nil, nil
+	}
+	for _, out := range tx.TxOut {
+		if !full(out) {
+			return nil, ruleError(ErrBadFees, "native F GAS-only fee output mismatch")
+		}
+	}
+	q, err := nativeXAPNetworkTariff(tx, previous, height)
+	if err != nil {
+		return nil, err
+	}
+	want, err := q.Quote(gas.precision, 0, new(big.Int))
+	if err != nil || debit.Cmp(want) != 0 {
+		return nil, ruleError(ErrBadFees, "native F proof debit does not match the candidate network tariff")
+	}
+	return wire.TxAssets{{Name: gas.name, Amount: common.Decimal{
+		Precision: int(gas.precision), Value: new(big.Int).Set(debit),
+	}}}, nil
 }

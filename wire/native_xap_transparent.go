@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	nativeXAPOutPointSize = chainhash.HashSize + 4
-	nativeXAPInputSize    = 1 + nativeXAPOutPointSize + 4 // CompactSize(36), OutPoint, Sequence
-	nativeXAPContextSize  = 32 + 2
+	nativeXAPOutPointSize = xwire.OutPointSize
+	nativeXAPInputSize    = xwire.TxInSize // CompactSize(36), OutPoint, Sequence
+	nativeXAPContextSize  = xwire.ContextSize
 	// The shared XAP ChainTag writes the family byte then the network byte.
 	nativeXAPBitcoin    = 0
 	nativeXAPSatoshiNet = 1
@@ -21,16 +21,14 @@ const (
 
 	// Stock ASCEND uses one minimal data push for family/network and
 	// display-order host H, followed by four OP_0 (N/A) fields.
-	nativeXAPOriginSize          = 2 + chainhash.HashSize
-	nativeXAPAscendScriptSize    = 1 + nativeXAPOriginSize + 4
+	nativeXAPAscendScriptSize    = xwire.AnchorSourceScriptSize
 	nativeXAPAnchorPayScriptSize = xwire.NativeXAPP2TRScriptSize
 	nativeXAPPurePrefixSize      = nativeXAPContextSize + 1 + nativeXAPInputSize + 1 + nativeXAPAscendScriptSize
 
 	nativeXAPFullMovePrefixSize = nativeXAPContextSize + 1 + nativeXAPInputSize
-	nativeXAPFullMoveMinTail    = 1 + 1 + nativeXAPLockTimeSize // CompactSize, nonempty TxData, LockTime
 
-	nativeXAPOutputPublic = xwire.OutputPublic
-	nativeXAPMaxOutputs = xwire.MaxTxOutputs
+	nativeXAPOutputPublic    = xwire.OutputPublic
+	nativeXAPMaxOutputs      = xwire.MaxTxOutputs
 	nativeXAPMinPublicOutput = xwire.NativeXAPMinPublicOutput
 )
 
@@ -70,43 +68,51 @@ func ReadNativeXAPBasePrefix(r io.Reader, maxBytes int) (NativeXAPBasePrefix, er
 	if !context.regtest() {
 		return zero, ErrInvalidNativeXAPFrame
 	}
-	buf := binarySerializer.Borrow()
-	defer binarySerializer.Return(buf)
-	count, err := ReadVarIntBuf(limit, 0, buf)
-	if err != nil || count == 0 || count > uint64(limit.N/nativeXAPInputSize) {
+	inputs, err := xwire.ReadTxInputs(limit, true)
+	if err != nil || len(inputs) == 0 {
 		return zero, ErrInvalidNativeXAPFrame
 	}
-	// Do not allocate a full input array based only on a declared count.
-	for i := uint64(0); i < count; i++ {
-		n, err := ReadVarIntBuf(limit, 0, buf)
-		if err != nil || n != nativeXAPOutPointSize {
-			return zero, ErrInvalidNativeXAPFrame
-		}
-		in := new(TxIn)
-		if err := readOutPointBuf(limit, 0, 0, &in.PreviousOutPoint, buf); err != nil {
-			return zero, err
-		}
-		ascend := isNativeXAPAscendInput(in)
-		if ascend {
-			if count != 1 || limit.N < 1+nativeXAPAscendScriptSize+4 {
+	for _, in := range inputs {
+		if in.IsAnchor() {
+			if _, known := nativeXAPAscendScriptFamily(in.SignatureScript); !known {
 				return zero, ErrInvalidNativeXAPFrame
 			}
-			script, err := ReadVarBytesBuf(limit, 0, buf, nativeXAPAscendScriptSize, "native XAP ASCEND script")
-			if _, known := nativeXAPAscendScriptFamily(script); err != nil || !known {
-				return zero, ErrInvalidNativeXAPFrame
-			}
-			in.SignatureScript = script
 		}
-		if _, err := io.ReadFull(limit, buf[:4]); err != nil {
-			return zero, err
-		}
-		in.Sequence = littleEndian.Uint32(buf[:4])
-		if ascend && in.Sequence != AnchorTxOutIndex {
-			return zero, ErrInvalidNativeXAPFrame
-		}
-		prefix.Inputs = append(prefix.Inputs, in)
 	}
+	prefix.Inputs = nativeXAPInputs(inputs)
 	return prefix, nil
+}
+
+// Native inputs retain the historical host hash type at the API boundary.
+// All XAP serialization uses the shared input model.
+func nativeXAPInputs(inputs []*xwire.TxIn) []*TxIn {
+	out := make([]*TxIn, len(inputs))
+	for i, in := range inputs {
+		if in != nil {
+			out[i] = &TxIn{
+				PreviousOutPoint: OutPoint{Hash: chainhash.Hash(in.PreviousOutPoint.Hash), Index: in.PreviousOutPoint.Index},
+				SignatureScript:  in.SignatureScript,
+				Witness:          in.Witness,
+				Sequence:         in.Sequence,
+			}
+		}
+	}
+	return out
+}
+
+func sharedNativeXAPInputs(inputs []*TxIn) []*xwire.TxIn {
+	out := make([]*xwire.TxIn, len(inputs))
+	for i, in := range inputs {
+		if in != nil {
+			out[i] = &xwire.TxIn{
+				PreviousOutPoint: xwire.OutPoint{Hash: xwire.TxID(in.PreviousOutPoint.Hash), Index: in.PreviousOutPoint.Index},
+				SignatureScript:  in.SignatureScript,
+				Witness:          in.Witness,
+				Sequence:         in.Sequence,
+			}
+		}
+	}
+	return out
 }
 
 func isNativeXAPAscendInput(in *TxIn) bool {
@@ -123,15 +129,11 @@ func isNativeXAPPureAscend(inputs []*TxIn) bool {
 // five-push envelope and the two supported regtest source tags. The family
 // selects the detached codec shape, not the asset protocol or authenticity.
 func nativeXAPAscendScriptFamily(script []byte) (byte, bool) {
-	const hStart = 1 + 2
-	const hEnd = hStart + chainhash.HashSize
-	if len(script) != nativeXAPAscendScriptSize || script[0] != nativeXAPOriginSize ||
-		script[2] != nativeXAPRegtest || ([chainhash.HashSize]byte)(script[hStart:hEnd]) == ([chainhash.HashSize]byte{}) ||
-		([4]byte)(script[hEnd:]) != ([4]byte{}) {
+	tag, err := xwire.AnchorSourceTag(script)
+	if err != nil || byte(tag) != nativeXAPRegtest {
 		return 0, false
 	}
-	family := script[1]
-	return family, family == nativeXAPBitcoin || family == nativeXAPEthereum
+	return byte(tag >> 8), true
 }
 
 func isNativeXAPAscendScriptFor(script []byte, expectedFamily byte) bool {
@@ -163,45 +165,16 @@ func writeNativeXAPBasePrefix(w io.Writer, prefix NativeXAPBasePrefix, maxBytes 
 			return ErrInvalidNativeXAPFrame
 		}
 		if isNativeXAPAscendInput(in) {
-			_, known := nativeXAPAscendScriptFamily(in.SignatureScript)
-			if count != 1 || in.Sequence != AnchorTxOutIndex || len(in.Witness) != 0 || !known ||
-				maxBytes-overhead-nativeXAPInputSize < 1+nativeXAPAscendScriptSize {
+			if _, known := nativeXAPAscendScriptFamily(in.SignatureScript); !known {
 				return ErrInvalidNativeXAPFrame
 			}
-		} else if len(in.SignatureScript) != 0 {
-			return ErrInvalidNativeXAPFrame
 		}
 	}
 	context := NativeXAPContext{Universe: prefix.Universe, ExecChain: prefix.ExecChain}
 	if err := writeNativeXAPContext(w, context); err != nil {
 		return err
 	}
-	buf := binarySerializer.Borrow()
-	defer binarySerializer.Return(buf)
-	if err := WriteVarIntBuf(w, 0, uint64(count), buf); err != nil {
-		return err
-	}
-	for _, in := range prefix.Inputs {
-		if err := WriteVarIntBuf(w, 0, nativeXAPOutPointSize, buf); err != nil {
-			return err
-		}
-		if isNativeXAPAscendInput(in) {
-			// Reuse the stock input body including its script length and
-			// exact envelope, so the source H remains in the Base bytes.
-			if err := writeTxInBuf(w, 0, 0, in, buf); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := writeOutPointBuf(w, 0, 0, &in.PreviousOutPoint, buf); err != nil {
-			return err
-		}
-		littleEndian.PutUint32(buf[:4], in.Sequence)
-		if _, err := w.Write(buf[:4]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return xwire.WriteTxInputs(w, sharedNativeXAPInputs(prefix.Inputs), maxBytes-nativeXAPContextSize, true)
 }
 
 // Native ticker, Decimal, and transparent output rules are protocol-owned.
@@ -239,181 +212,211 @@ func (move *nativeXAPFullMoveSyntax) matchesPrefix(prefix NativeXAPBasePrefix) b
 		in.Sequence == MaxTxInSequenceNum && len(in.SignatureScript) == 0 && len(in.Witness) == 0
 }
 
-// readNativeXAPBaseVectors reads the common prefix and one flat output
-// vector. It validates framing, not source evidence or asset authorization.
-func readNativeXAPBaseVectors(limit *io.LimitedReader, pureAscend bool, syntax nativeXAPOutputSyntax) (NativeXAPBasePrefix, []*TxOut, *byte, error) {
-	var zero NativeXAPBasePrefix
-	if limit.N < nativeXAPMinPublicOutput {
-		return zero, nil, nil, ErrInvalidNativeXAPFrame
-	}
-	prefixBudget := int(limit.N)
-	if pureAscend {
-		prefixBudget = min(prefixBudget, nativeXAPPurePrefixSize)
-	} else if syntax.move != nil {
-		prefixBudget = min(prefixBudget, nativeXAPFullMovePrefixSize)
-	}
-	prefix, err := ReadNativeXAPBasePrefix(limit, prefixBudget)
-	if err != nil {
-		return zero, nil, nil, err
-	}
-	// Never reinterpret a stock ASCEND as a transparent spend, or a
-	// regular unsigned input as the witnessless Anchor exception.
-	if isNativeXAPPureAscend(prefix.Inputs) != pureAscend {
-		return zero, nil, nil, ErrNativeXAPWireDisabled
-	}
-	if syntax.move != nil && !syntax.move.matchesPrefix(prefix) {
-		return zero, nil, nil, ErrInvalidNativeXAPFrame
-	}
-	buf := binarySerializer.Borrow()
-	defer binarySerializer.Return(buf)
-	count, err := ReadVarIntBuf(limit, 0, buf)
-	if err != nil || count == 0 || count > nativeXAPMaxOutputs || count > uint64(limit.N/nativeXAPMinPublicOutput) {
-		return zero, nil, nil, ErrInvalidNativeXAPFrame
+// checkNativeXAPSpendShape preserves host profile restrictions after the
+// common core decoder. A private output decoding successfully is not
+// permission to spend it in the current node path.
+func checkNativeXAPSpendShape(prefix NativeXAPBasePrefix, outputs []*TxOut, syntax nativeXAPOutputSyntax) error {
+	context := NativeXAPContext{Universe: prefix.Universe, ExecChain: prefix.ExecChain}
+	if !context.regtest() || len(prefix.Inputs) == 0 || isNativeXAPPureAscend(prefix.Inputs) {
+		return ErrInvalidNativeXAPFrame
 	}
 	if syntax.move != nil {
-		if count != 1 || limit.N < nativeXAPFullMoveMinTail {
-			return zero, nil, nil, ErrInvalidNativeXAPFrame
+		if !syntax.move.matchesPrefix(prefix) || !isNativeXAPFullMoveOutput(outputs) {
+			return ErrInvalidNativeXAPFrame
 		}
-		// Leave enough room for the required nonempty TxData and LockTime
-		// before trusting the output length or allocating recovery.
-		output := &io.LimitedReader{R: limit, N: limit.N - nativeXAPFullMoveMinTail}
-		out, err := readNativeXAPFullLocalOutput(output, buf, syntax.move.slot, false)
-		if err != nil {
-			return zero, nil, nil, err
+		for _, out := range outputs {
+			if out.SAssets.SpendChain == uint32(syntax.move.slot) {
+				if _, err := xwire.ExtractNativeXAPFullLock(out.PkScript); err != nil {
+					return err
+				}
+			} else if _, _, err := xwire.ParseFullD3Script(out.PkScript); err != nil {
+				return err
+			}
 		}
-		return prefix, []*TxOut{out}, nil, nil
+		return nil
 	}
-	if pureAscend {
-		if count != 1 {
-			return zero, nil, nil, ErrInvalidNativeXAPFrame
-		}
-		// The prefix already checked the complete original source script.
-		switch prefix.Inputs[0].SignatureScript[1] {
-		case nativeXAPBitcoin:
-			out, semiSlot, err := readNativeXAPPureBTCInboundOutput(limit, buf, prefix.ExecChain, syntax)
-			if err != nil {
-				return zero, nil, nil, err
-			}
-			return prefix, []*TxOut{out}, semiSlot, nil
-		case nativeXAPEthereum:
-			if syntax.fullSlot != nil || syntax.semiSlot != nil {
-				return zero, nil, nil, ErrInvalidNativeXAPFrame
-			}
-			out, err := readNativeXAPTransparentOutput(limit, buf)
-			if err != nil || !isNativeXAPETHInboundTOutput(out) {
-				return zero, nil, nil, ErrInvalidNativeXAPFrame
-			}
-			return prefix, []*TxOut{out}, nil, nil
-		default:
-			return zero, nil, nil, ErrNativeXAPWireDisabled
-		}
-	}
-	var outputs []*TxOut
+	// Common native framing can carry mixed outputs. Whether the
+	// configured verifier supports the complete input/output relation is
+	// a consensus decision, not a reason to introduce another Base codec.
+	// Explicit T-only callers still reject all private outputs.
 	assetBearing := false
-	for i := uint64(0); i < count; i++ {
-		out, err := readNativeXAPTransparentOutput(limit, buf)
-		if err != nil {
-			return zero, nil, nil, err
+	for _, out := range outputs {
+		if out == nil {
+			return ErrInvalidNativeXAPFrame
 		}
-		outputs = append(outputs, out)
+		if out.SAssets != nil {
+			if !syntax.stock {
+				return ErrInvalidNativeXAPFrame
+			}
+			switch out.SAssets.Mode {
+			case PrivacyModeSemi:
+				if !nativeXAPSlottedMEnabled {
+					return ErrNativeXAPWireDisabled
+				}
+			case PrivacyModeFull:
+				if !nativeXAPFullMoveEnabled {
+					return ErrNativeXAPWireDisabled
+				}
+			default:
+				return ErrInvalidNativeXAPFrame
+			}
+			assetBearing = true
+			continue
+		}
 		assetBearing = assetBearing || len(out.Assets) != 0
 	}
 	if !assetBearing {
-		return zero, nil, nil, ErrInvalidNativeXAPFrame
+		return ErrInvalidNativeXAPFrame
 	}
-	return prefix, outputs, nil, nil
+	return nil
+}
+
+// Named T and explicitly slotted M/F Anchor profiles use the canonical
+// common core. Keep source, output mode and verified slot checks at the
+// host boundary; codec success is not source authentication.
+func checkNativeXAPCommonAnchor(prefix NativeXAPBasePrefix, outputs []*TxOut, syntax nativeXAPOutputSyntax) error {
+	context := NativeXAPContext{Universe: prefix.Universe, ExecChain: prefix.ExecChain}
+	if !context.regtest() || !isNativeXAPPureAscend(prefix.Inputs) || syntax.move != nil ||
+		len(prefix.Inputs[0].Witness) != 0 || len(outputs) == 0 {
+		return ErrInvalidNativeXAPFrame
+	}
+	family, known := nativeXAPAscendScriptFamily(prefix.Inputs[0].SignatureScript)
+	if !known {
+		return ErrInvalidNativeXAPFrame
+	}
+	if syntax.basketSlot != nil || family == nativeXAPBitcoin && syntax.stock {
+		if family != nativeXAPBitcoin {
+			return ErrInvalidNativeXAPFrame
+		}
+		return checkBTCBasketAnchorOuts(outputs, syntax.basketSlot)
+	}
+	if (family == nativeXAPBitcoin || family == nativeXAPEthereum) && syntax.semiSlot == nil && syntax.fullSlot == nil &&
+		(syntax.tAnchor || syntax.stock && outputs[0] != nil && outputs[0].SAssets == nil) {
+		local := len(outputs)
+		if family == nativeXAPBitcoin {
+			local = BTCETHD3Start(outputs)
+			if local == 0 {
+				return ErrInvalidNativeXAPFrame
+			}
+		}
+		for i, out := range outputs[:local] {
+			if !isNativeXAPETHInboundTOutput(out) {
+				if family == nativeXAPEthereum && i > 0 && i == len(outputs)-1 && IsEmptyBTCXAPD3(out) {
+					return nil
+				}
+				return ErrInvalidNativeXAPFrame
+			}
+		}
+		return nil
+	}
+	if family == nativeXAPBitcoin && !syntax.tAnchor && outputs[0] != nil && outputs[0].SAssets != nil &&
+		outputs[0].SAssets.Mode == PrivacyModeSemi {
+		local := BTCETHD3Start(outputs)
+		if local > 0 && local < len(outputs) {
+			if !nativeXAPSlottedMEnabled || syntax.fullSlot != nil || !syntax.stock && syntax.semiSlot == nil {
+				return ErrInvalidNativeXAPFrame
+			}
+			slot := outputs[0].SAssets.SpendChain
+			if slot > 255 || syntax.semiSlot != nil && slot != uint32(*syntax.semiSlot) {
+				return ErrInvalidNativeXAPFrame
+			}
+			for _, out := range outputs[:local] {
+				if out == nil || out.Value != 0 || out.SAssets == nil || out.SAssets.Mode != PrivacyModeSemi ||
+					out.SAssets.SpendChain != slot || len(out.Assets) != 0 || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+					return ErrInvalidNativeXAPFrame
+				}
+			}
+			return nil
+		}
+	}
+	fullMarkers := BTCETHFullD3Start(outputs)
+	if family == nativeXAPBitcoin && !syntax.tAnchor && syntax.semiSlot == nil && (syntax.stock || syntax.fullSlot != nil) &&
+		len(outputs) == 4 && fullMarkers != 0 && fullMarkers != len(outputs) {
+		if outputs[0] == nil || outputs[0].SAssets == nil {
+			return ErrInvalidNativeXAPFrame
+		}
+		slot := outputs[0].SAssets.SpendChain
+		if slot > 255 || syntax.fullSlot != nil && slot != uint32(*syntax.fullSlot) {
+			return ErrInvalidNativeXAPFrame
+		}
+		for _, out := range outputs[:fullMarkers] {
+			if out == nil || out.Value != 0 || out.SAssets == nil || out.SAssets.Mode != PrivacyModeFull ||
+				out.SAssets.SpendChain != slot || len(out.Assets) != 0 {
+				return ErrInvalidNativeXAPFrame
+			}
+			if _, err := xwire.ExtractNativeXAPFullLock(out.PkScript); err != nil {
+				return ErrInvalidNativeXAPFrame
+			}
+		}
+		return nil
+	}
+	if outputs[0] == nil || len(outputs) != 1 &&
+		(!hasNativeETHBTCTail(outputs, family) || outputs[0].SAssets == nil) {
+		return ErrInvalidNativeXAPFrame
+	}
+	// Stock framing uses the same explicit-slot output codec as named
+	// profiles. A decoded slot is syntax only; admission must authenticate it.
+	// Never select the retired implicit-slot grammar from the output length.
+	if syntax.stock && syntax.semiSlot == nil && syntax.fullSlot == nil {
+		out := outputs[0].SAssets
+		if family != nativeXAPBitcoin && family != nativeXAPEthereum || out == nil || out.SpendChain > 255 {
+			return ErrInvalidNativeXAPFrame
+		}
+		switch out.Mode {
+		case PrivacyModeSemi:
+			if nativeXAPSlottedMEnabled && xwire.IsNativeXAPP2TRScript(outputs[0].PkScript) {
+				return nil
+			}
+		case PrivacyModeFull:
+			if _, err := xwire.ExtractNativeXAPFullLock(outputs[0].PkScript); err == nil {
+				return nil
+			}
+		}
+		return ErrInvalidNativeXAPFrame
+	}
+	if syntax.tAnchor {
+		return ErrInvalidNativeXAPFrame
+	}
+	if family != nativeXAPBitcoin && family != nativeXAPEthereum || outputs[0].SAssets == nil {
+		return ErrInvalidNativeXAPFrame
+	}
+	out := outputs[0].SAssets
+	switch {
+	case syntax.semiSlot != nil && syntax.fullSlot == nil && nativeXAPSlottedMEnabled:
+		if out.Mode == PrivacyModeSemi && out.SpendChain == uint32(*syntax.semiSlot) &&
+			xwire.IsNativeXAPP2TRScript(outputs[0].PkScript) {
+			return nil
+		}
+	case syntax.fullSlot != nil && syntax.semiSlot == nil:
+		if out.Mode == PrivacyModeFull && out.SpendChain == uint32(*syntax.fullSlot) {
+			_, err := xwire.ExtractNativeXAPFullLock(outputs[0].PkScript)
+			return err
+		}
+	}
+	return ErrInvalidNativeXAPFrame
+}
+
+func hasNativeETHBTCTail(outputs []*TxOut, family byte) bool {
+	return family == nativeXAPEthereum && len(outputs) == 2 && IsEmptyBTCXAPD3(outputs[1])
 }
 
 func readNativeXAPTransparentOutput(r *io.LimitedReader, buf []byte) (*TxOut, error) {
 	return xwire.ReadNativeXAPTransparentOutput(r, buf)
 }
 
-func readNativeXAPTransparentOutputAfterTag(r *io.LimitedReader, buf []byte) (*TxOut, error) {
-	return xwire.ReadNativeXAPTransparentOutputAfterTag(r, buf)
-}
-
-// writeNativeXAPBaseVectors writes the common prefix and output vector.
-// The byte budget includes any bytes already in raw.
-func writeNativeXAPBaseVectors(raw *bytes.Buffer, prefix NativeXAPBasePrefix, outputs []*TxOut, maxBytes int,
-	pureAscend bool, syntax nativeXAPOutputSyntax) error {
-
-	if maxBytes < raw.Len() {
-		return ErrInvalidNativeXAPFrame
-	}
-	if isNativeXAPPureAscend(prefix.Inputs) != pureAscend {
-		return ErrNativeXAPWireDisabled
-	}
-	if syntax.move != nil && !syntax.move.matchesPrefix(prefix) {
-		return ErrInvalidNativeXAPFrame
-	}
-	if err := writeNativeXAPBasePrefix(raw, prefix, maxBytes-raw.Len(), true); err != nil {
-		return err
-	}
-	if syntax.move != nil {
-		if len(outputs) != 1 || raw.Len() >= maxBytes {
-			return ErrInvalidNativeXAPFrame
-		}
-		raw.WriteByte(1) // canonical CompactSize of the sole actual output
-		return writeNativeXAPFullLocalOutput(raw, outputs[0], &syntax.move.slot, maxBytes-raw.Len())
-	}
-	if pureAscend {
-		if len(outputs) != 1 || raw.Len() >= maxBytes {
-			return ErrInvalidNativeXAPFrame
-		}
-		// The prefix writer already checked the complete source script.
-		switch prefix.Inputs[0].SignatureScript[1] {
-		case nativeXAPBitcoin:
-			out := outputs[0]
-			if out == nil ||
-				(syntax.fullSlot != nil && (out.SAssets == nil || out.SAssets.Mode != PrivacyModeFull)) ||
-				(syntax.semiSlot != nil && (out.SAssets == nil || out.SAssets.Mode != PrivacyModeSemi)) {
-				return ErrInvalidNativeXAPFrame
-			}
-			if out.SAssets == nil {
-				if !isNativeXAPETHInboundTOutput(out) {
-					return ErrInvalidNativeXAPFrame
-				}
-				return writeNativeXAPTransparentOutputs(raw, outputs, maxBytes)
-			}
-			raw.WriteByte(1) // canonical CompactSize of the sole actual output
-			switch out.SAssets.Mode {
-			case PrivacyModeSemi:
-				return writeNativeXAPBTCInboundMOutput(raw, out, maxBytes-raw.Len(), prefix.ExecChain, syntax.semiSlot)
-			case PrivacyModeFull:
-				if syntax.fullSlot != nil || (syntax.stock && len(out.PkScript) == nativeXAPFullLockSize) {
-					return writeNativeXAPFullLocalOutput(raw, out, syntax.fullSlot, maxBytes-raw.Len())
-				}
-				return writeNativeXAPBTCFullOutput(raw, out, maxBytes-raw.Len(), prefix.ExecChain)
-			default:
-				return ErrInvalidNativeXAPFrame
-			}
-		case nativeXAPEthereum:
-			if syntax.fullSlot != nil || syntax.semiSlot != nil || !isNativeXAPETHInboundTOutput(outputs[0]) {
-				return ErrInvalidNativeXAPFrame
-			}
-		default:
-			return ErrNativeXAPWireDisabled
-		}
-	}
-	return writeNativeXAPTransparentOutputs(raw, outputs, maxBytes)
-}
-
-// WriteNativeXAPOutputs writes the exact ordered transparent output vector
-// (CompactSize count and typed output frames), without selecting any signing
-// mode or authenticating asset definitions. Legacy or unsupported shapes fail.
+// WriteNativeXAPOutputs writes the canonical ordered output vector, including
+// mixed T/M/F and sats-only outputs. It commits to the actual output indexes.
+// This codec does not select a proof profile or authorize an asset transfer;
+// current proof-free callers must separately enforce their T-only rules.
 func (msg *MsgTx) WriteNativeXAPOutputs(w io.Writer, maxBytes int) error {
-	if w == nil || !msg.IsNativeXAP() || isNativeXAPPureAscend(msg.TxIn) {
+	if w == nil || !msg.IsNativeXAP() || len(msg.TxOut) == 0 || isNativeXAPPureAscend(msg.TxIn) {
 		return ErrInvalidNativeXAPFrame
 	}
 	var raw bytes.Buffer
-	if err := writeNativeXAPTransparentOutputs(&raw, msg.TxOut, maxBytes); err != nil {
+	if err := xwire.WriteTxOutputs(&raw, msg.TxOut, maxBytes); err != nil {
 		return err
 	}
 	return writeNativeXAPProjection(w, raw.Bytes())
-}
-
-func writeNativeXAPTransparentOutputs(raw *bytes.Buffer, outputs []*TxOut, maxBytes int) error {
-	return xwire.WriteNativeXAPTransparentOutputs(raw, outputs, maxBytes)
 }
 
 func writeNativeXAPTransparentOutput(w *bytes.Buffer, out *TxOut, maxBytes int, buf []byte) error {

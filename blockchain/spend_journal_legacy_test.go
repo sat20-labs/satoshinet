@@ -104,7 +104,7 @@ func TestLegacySpendJournalReopenAndDisconnect(t *testing.T) {
 		t.Fatalf("legacy journal assets were not recovered: %+v", stxos)
 	}
 	view := NewUtxoViewpoint()
-	if err := view.disconnectTransactions(db, block, stxos); err != nil {
+	if err := view.disconnectTransactions(db, block, stxos, nil); err != nil {
 		t.Fatal(err)
 	}
 	outpoint := block.MsgBlock().Transactions[1].TxIn[0].PreviousOutPoint

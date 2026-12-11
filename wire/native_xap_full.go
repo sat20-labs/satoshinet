@@ -9,11 +9,26 @@ func ParseNativeXAPTransparentFull(raw []byte, expected NativeXAPContext, expect
 	return parseNativeXAPTypedFrame(raw, expected, expectedVersion, NativeXAPFullForm, maxBytes, false)
 }
 
+// ParseNativeXAPSpendFull reads one complete mixed native spend. The
+// transaction proof is never considered verified merely because it parses.
+func ParseNativeXAPSpendFull(raw []byte, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*MsgTx, *NativeXAPFrame, error) {
+	return parseNativeXAPTypedFrameWithOutputSyntax(raw, expected, expectedVersion, NativeXAPFullForm,
+		min(maxBytes, MaxBlockPayload), false, nativeXAPOutputSyntax{stock: true})
+}
+
 func decodeNativeXAPFullWitness(tx *MsgTx, frame *NativeXAPFrame, allowSemiSpend bool) error {
 	rawWitness := frame.WitnessBytes()
 	witness := bytes.NewReader(rawWitness)
 	if err := readNativeXAPInputWitnesses(witness, tx); err != nil {
 		return err
+	}
+	if tx.IsNativeXAPFullMove() {
+		if tx.Version != TxVersion || tx.LockTime != 0 || len(tx.nativeXAP.txData) == 0 ||
+			tx.TxIn[0].Sequence != MaxTxInSequenceNum || !validNativeXAPFullMovePrevious(tx.TxIn[0].PreviousOutPoint) ||
+			witness.Len() != 0 {
+			return ErrInvalidNativeXAPFrame
+		}
+		return checkNativeXAPFullMoveStack(tx)
 	}
 	if witness.Len() != 0 {
 		// ReadNativeXAPFrame already bounded this witness to WLen. The
@@ -56,4 +71,39 @@ func EncodeNativeXAPTransparentFull(tx *MsgTx, expected NativeXAPContext, expect
 		return nil, errSuperfluousWitnessRecord
 	}
 	return encodeNativeXAPTypedFrame(tx, expectedVersion, maxBytes, witness, false)
+}
+
+// EncodeNativeXAPSpendFull writes the common ordered stacks on a native
+// spend. Existing enrolled F->F and M->T proof formats retain their exact
+// syntax. Other mixed output shapes use the ordinary per-input stacks;
+// actual supported proof relations are selected by authenticated prevouts.
+func EncodeNativeXAPSpendFull(tx *MsgTx, expected NativeXAPContext, expectedVersion int32, maxBytes int) (*NativeXAPFrame, error) {
+	if !tx.IsNativeXAP() || !expected.regtest() || tx.nativeXAP.context != expected ||
+		tx.Version != expectedVersion || maxBytes <= nativeXAPBaseHeaderSize+1 || isNativeXAPPureAscend(tx.TxIn) {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	if tx.IsNativeXAPSemiSpend() {
+		witness, err := encodeNativeXAPSemiSpendWitness(tx, tx.nativeXAP.semiSpendProof[:], maxBytes-nativeXAPBaseHeaderSize-1)
+		if err != nil {
+			return nil, err
+		}
+		return encodeNativeXAPTypedFrameWithOutputSyntax(tx, expectedVersion, maxBytes, witness, false, nativeXAPOutputSyntax{stock: true})
+	}
+	if tx.IsNativeXAPFullMove() {
+		if tx.Version != TxVersion || tx.LockTime != 0 || len(tx.nativeXAP.txData) == 0 ||
+			tx.TxIn[0].Sequence != MaxTxInSequenceNum || !validNativeXAPFullMovePrevious(tx.TxIn[0].PreviousOutPoint) {
+			return nil, ErrInvalidNativeXAPFrame
+		}
+		if err := checkNativeXAPFullMoveStack(tx); err != nil {
+			return nil, err
+		}
+	}
+	witness, err := encodeNativeXAPInputWitnesses(tx, maxBytes-nativeXAPBaseHeaderSize-1)
+	if err != nil {
+		return nil, err
+	}
+	if !tx.HasWitness() {
+		return nil, errSuperfluousWitnessRecord
+	}
+	return encodeNativeXAPTypedFrameWithOutputSyntax(tx, expectedVersion, maxBytes, witness, false, nativeXAPOutputSyntax{stock: true})
 }

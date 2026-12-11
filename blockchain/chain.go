@@ -604,12 +604,12 @@ func (b *BlockChain) connectBlockWithMToT(node *blockNode, block *btcutil.Block,
 func (b *BlockChain) connectBlockWithDevSpends(node *blockNode, block *btcutil.Block,
 	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock, mToT *devMToTCommit, td3 *devTD3Commit) error {
 
-	return b.connectBlockWithTypedSpends(node, block, stxos, anchorTxInfos, xap, mToT, td3, nil)
+	return b.connectBlockWithTypedSpends(node, block, stxos, anchorTxInfos, xap, mToT, td3, nil, nil)
 }
 
 func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil.Block,
 	stxos []SpentTxOut, anchorTxInfos []AnchorTxInfo, xap *devXAPCombinedBlock, mToT *devMToTCommit, td3 *devTD3Commit,
-	ethLocal *devETHNativeTLocalCommit) error {
+	ethLocal *devETHNativeTLocalCommit, registrationView *UtxoViewpoint) error {
 
 	// Make sure it's extending the end of the best chain.
 	prevHash := &block.MsgBlock().Header.PrevBlock
@@ -623,10 +623,15 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 	if xap != nil && (xap.hash != node.hash || xap.parent != *prevHash) {
 		return b.posStorageError(node.height, AssertError("development XAP admission does not match block commit"))
 	}
+	if registrationView != nil && (!xap.hasNativeEffects() || mToT != nil || td3 != nil || ethLocal != nil ||
+		!b.chainParams.POSV2Active(node.height)) {
+		return AssertError("invalid native registration execution view")
+	}
 	if ethLocal != nil {
 		member, err := devETHNativeTLocalMember(block)
 		if !b.isDevETHNativeTLocalBlock(block) || td3 != nil || mToT != nil || xap != nil ||
 			len(anchorTxInfos) != 0 || node.height != devETHNativeTLocalHeight || ethLocal.view == nil ||
+			b.devBTCNativeM == nil ||
 			ethLocal.record.scope != b.devBTCNativeM.scope || *ethLocal.view.BestHash() != node.hash ||
 			err != nil || !ethLocal.record.matchesBlock(block, member) {
 			return AssertError("native ETH T local spend scratch does not match the exact commit")
@@ -638,6 +643,7 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 	} else if td3 != nil {
 		member, err := devTD3Member(block)
 		if mToT != nil || xap != nil || len(anchorTxInfos) != 0 || node.height != devTD3Height || td3.view == nil ||
+			b.devBTCNativeM == nil ||
 			td3.record.block != node.hash || td3.record.parent != *prevHash || *td3.view.BestHash() != node.hash ||
 			err != nil || !td3.record.matchesBlock(block, member) || len(stxos) != 1 || !stxos[0].NativeT {
 			return AssertError("native T D3 scratch does not match the exact commit")
@@ -651,13 +657,48 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 			return AssertError("native T D3 scratch and typed undo differ")
 		}
 	} else if mToT != nil {
+		member, err := devMToTMember(block)
 		if xap != nil || len(anchorTxInfos) != 0 || node.height != devMToTHeight || mToT.view == nil ||
+			b.devBTCNativeM == nil || mToT.record.scope != b.devBTCNativeM.scope ||
 			mToT.record.block != node.hash || mToT.record.parent != *prevHash || *mToT.view.BestHash() != node.hash ||
-			!hasDevMToTBlock(block.MsgBlock()) {
+			err != nil || mToT.record.spend != *member.Hash() || mToT.record.witness != *member.WitnessHash() ||
+			mToT.record.registration != member.MsgTx().TxIn[0].PreviousOutPoint.Hash {
 			return AssertError("native M to T scratch does not match the exact commit")
+		}
+		raw, err := block.Bytes()
+		if err != nil || chainhash.HashH(raw) != mToT.record.rawHash {
+			return AssertError("native M to T block bytes differ from the checked commit")
+		}
+		undo, err := serializeSpendJournalEntryWithNativeM(stxos, b.devBTCNativeM.encodeStoredNativeM)
+		if err != nil || chainhash.HashH(undo) != mToT.record.journalHash {
+			return AssertError("native M to T scratch and typed undo differ")
+		}
+		out, err := serializeStoredNativeT(member.MsgTx().TxOut[0], node.height, false)
+		if err != nil || chainhash.HashH(out) != mToT.record.outputHash {
+			return AssertError("native M to T output differs from the checked commit")
 		}
 	} else if xap == nil {
 		if err := b.checkDevXAPPlanBinding(node, block, nil); err != nil {
+			return err
+		}
+	}
+
+	// Bind the entire state delta, not just the proof's member and the
+	// serialized journal. All current direct native-spend commit paths
+	// must persist exactly the outputs and input debits they validated.
+	var nativeView *UtxoViewpoint
+	switch {
+	case mToT != nil:
+		nativeView = mToT.view
+	case td3 != nil:
+		nativeView = td3.view
+	case ethLocal != nil:
+		nativeView = ethLocal.view
+	case registrationView != nil:
+		nativeView = registrationView
+	}
+	if nativeView != nil {
+		if err := checkNativeXAPSpendCommitView(block, nativeView, stxos, xap); err != nil {
 			return err
 		}
 	}
@@ -761,7 +802,21 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 			return err
 		}
 		if mToT != nil {
-			if err := mToT.put(dbTx, b.devBTCNativeM); err != nil {
+			// The legacy M-to-T storage scope binds its output to this
+			// record, so install the record before storing the UTXO.
+			if err := mToT.putRecord(dbTx); err != nil {
+				return err
+			}
+		}
+		// The parent cache has been flushed. All checked native effects
+		// now use one durable UTXO write; receipt and journal metadata
+		// remain in the same database transaction.
+		if nativeView != nil {
+			var storage *devBTCNativeMContext
+			if registrationView != nil || mToT != nil {
+				storage = b.devBTCNativeM
+			}
+			if err := dbPutUtxoViewScoped(dbTx, nativeView, storage); err != nil {
 				return err
 			}
 		}
@@ -936,6 +991,10 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 	state := newBestState(prevNode, blockSize, blockWeight, numTxns,
 		newTotalTxns, CalcPastMedianTime(prevNode))
 	local := b.isDevETHNativeTLocalBlock(block)
+	// Ordinary native spends and arrivals also restore typed UTXOs and
+	// receipts atomically. In particular the legacy asset indexer may stop
+	// the node after a reorg, so the canonical undo must already be durable.
+	nativeUndo := local || hasNativeXAPBlockTxs(block.MsgBlock())
 	if node.height == devTD3Height {
 		// Stop exact-block projection before the durable detach, even if the
 		// detach fails. The asset index writer is serialized by the manager.
@@ -980,7 +1039,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 		} else if err := b.dbDisconnectDevBTCNativeM(dbTx, node, block); err != nil {
 			return err
 		}
-		if !local && hasDevTD3Block(block.MsgBlock()) {
+		if !local && b.devBTCNativeM.hasDevTD3Block(block) {
 			var err error
 			td3, err = devTD3Member(block)
 			if err != nil {
@@ -1069,6 +1128,15 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 			if tx.MsgTx().IsNativeXAP() {
 				continue // its exact owned receipt and R:0 were handled above
 			}
+			if h, found := scommon.DevETHBTCCombinedHost(tx.MsgTx()); found {
+				if !b.indexedETHBTCEnabled() {
+					return ErrDevXAPCombinedDisabled
+				}
+				if err := dbDisconnectStockCombined(dbTx, block, i, h, true); err != nil {
+					return err
+				}
+				continue
+			}
 			if h, found := scommon.DevBTCXAPAscendHint(tx.MsgTx()); b.devXAPCombined != nil &&
 				found && scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) {
 				if b.DevBTCETHFullCombinedEnabled() {
@@ -1107,14 +1175,16 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 		return nil
 	})
 	if err != nil {
-		if local {
+		if nativeUndo {
 			return b.posStorageError(node.height, err)
 		}
 		return err
 	}
-	// Publish the named local spend's undo only after its marker, restored
-	// inputs and new best state are durable, just as on that lane's connect.
-	if local {
+	// Publish native undo only after the restored typed inputs, removed
+	// successors, receipt/journal changes and new best state are durable.
+	// This mirrors the POS v2 connect boundary and preserves the existing
+	// operator-handled legacy indexer reorg policy.
+	if nativeUndo {
 		if err := database.Sync(b.db); err != nil {
 			return b.posStorageError(node.height, err)
 		}
@@ -1210,7 +1280,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		// Update the view to unspend all of the spent txos and remove
 		// the utxos created by the block.
 		err = view.disconnectTransactions(
-			b.db, block, detachSpentTxOuts[i],
+			b.db, block, detachSpentTxOuts[i], b.devBTCNativeM,
 		)
 		if err != nil {
 			return err
@@ -1372,17 +1442,13 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// any outputs of the current block as in-flight predecessors.
 		var stxos []SpentTxOut
 		err = b.db.View(func(dbTx database.Tx) error {
-			if b.DevBTCETHFullCombinedEnabled() && n.height == devBTCETHFullRegHeight {
-				if _, err := b.dbCanonicalDevBTCETHFull(dbTx, n, block); err != nil {
-					return err
-				}
-			}
-			if b.DevBTCETHFullCombinedEnabled() && n.height == devBTCETHFullChildHeight {
-				if err := checkDevBTCETHFullBlockPhase(block.MsgBlock(), n.height); err != nil {
-					return err
-				}
-				if err := b.checkDevBTCETHFullApproval(block, n.height); err != nil {
-					return err
+			if b.DevBTCETHFullCombinedEnabled() {
+				for slot, msg := range block.MsgBlock().Transactions {
+					if h, ok := DevBTCETHFullStockMember(msg); ok {
+						if _, err := b.dbCanonicalDevBTCETHFull(dbTx, n, block, uint32(slot), h); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			if _, err := b.dbCommittedDevNativeAt(dbTx, n, block, true, view); err != nil {
@@ -1403,7 +1469,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		detachBlocks = append(detachBlocks, block)
 		detachSpentTxOuts = append(detachSpentTxOuts, stxos)
 
-		err = view.disconnectTransactions(b.db, block, stxos)
+		err = view.disconnectTransactions(b.db, block, stxos, b.devBTCNativeM)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1503,7 +1569,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block,
-	flags BehaviorFlags, validatedXAP *devXAPCombinedBlock) (bool, error) {
+	flags BehaviorFlags, validatedXAP *devXAPCombinedBlock, registrationView *UtxoViewpoint) (bool, error) {
 
 	// Only the same call to full validation may supply these XAP rows.
 	// Neither a KnownValid status nor BFFastAdd can supply them.
@@ -1574,18 +1640,36 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block,
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		anchorTxInfos := make([]AnchorTxInfo, 0, countSpentOutputs(block))
 
-		err := b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()), validatedXAP)
-		if err != nil {
-			if validatedXAP.hasNativeM() {
-				// The complete scratch/preflight already passed. Stop on
-				// unexpected failures rather than reusing a dirty POS cache.
-				return false, b.posStorageError(node.height, err)
+		var err error
+		if validatedXAP.hasNativeEffects() {
+			// Both live acceptance and stored POS recovery provide the
+			// freshly verified view. A KnownValid flag is not sufficient.
+			if registrationView == nil || registrationView.nativeBlock == nil {
+				return false, errDevBTCNativeMUnavailable
 			}
-			return false, err
+			stxos = registrationView.nativeBlock.journal
+			for i, tx := range block.Transactions() {
+				if validatedXAP.nativeMAt(i) != nil || validatedXAP.contains(i) ||
+					!IsAnchorTx(tx.MsgTx()) {
+					continue
+				}
+				// The ordinary anchor metadata path does not consume a
+				// local UTXO. Reuse it without replaying the block.
+				if err := b.utxoCache.addTxIns(tx, nil, &anchorTxInfos, b.chainParams.POSV2Active(block.Height())); err != nil {
+					return false, err
+				}
+			}
+			err = b.connectBlockWithTypedSpends(node, block, stxos, anchorTxInfos, validatedXAP, nil, nil, nil, registrationView)
+		} else {
+			if registrationView != nil {
+				return false, AssertError("unexpected native registration view")
+			}
+			err = b.utxoCache.connectTransactions(block, &stxos, &anchorTxInfos, b.chainParams.POSV2Active(block.Height()), validatedXAP)
+			if err != nil {
+				return false, err
+			}
+			err = b.connectBlock(node, block, stxos, anchorTxInfos, validatedXAP)
 		}
-
-		// Connect the block to the main chain.
-		err = b.connectBlock(node, block, stxos, anchorTxInfos, validatedXAP)
 		if err != nil {
 			// If we got hit with a rule error, then we'll mark
 			// that status of the block as invalid and flush the
@@ -2636,8 +2720,17 @@ func New(config *Config) (*BlockChain, error) {
 	}
 
 	params := config.ChainParams
-	if config.DevBTCNativeM != nil && (config.DevXAPCombinedRegistration != nil || config.Prune != 0) {
+	indexedETH := config.DevBTCNativeM != nil && config.DevBTCNativeM.ArrivalMode == DevETHNativeArrivalT &&
+		config.DevBTCNativeM.IndexerEndpoint != ""
+	if config.DevBTCNativeM != nil && (config.Prune != 0 ||
+		config.DevXAPCombinedRegistration != nil && (!indexedETH || config.DevXAPCombinedRegistration.BTCETHFull != nil)) {
 		return nil, fmt.Errorf("native M development requires its own unpruned database and admission profile")
+	}
+	if indexedETH && config.DevXAPCombinedRegistration != nil {
+		a, c := config.DevBTCNativeM, config.DevXAPCombinedRegistration
+		if a.Instance != c.Instance || a.Universe != c.Universe || a.BitcoinGenesis != c.BitcoinGenesis {
+			return nil, fmt.Errorf("ETH inbound and BTC registration require the same XAP instance")
+		}
 	}
 	if config.DevXAPCombinedRegistration != nil && config.DevXAPCombinedRegistration.BTCETHFull != nil && config.Prune != 0 {
 		return nil, fmt.Errorf("BTC to ETH combined F development requires an unpruned database")
@@ -2650,10 +2743,14 @@ func New(config *Config) (*BlockChain, error) {
 	if err != nil {
 		return nil, err
 	}
-	if devM != nil && devM.mode == devETHNativeTMode {
-		// The general conflict check above stays intact. Only the named
-		// paired mode derives this existing combined route internally.
-		devXAP, err = newDevETHNativeTPairCombined(config.DevBTCNativeM, devM, params)
+	if indexedETH && config.DevXAPCombinedRegistration != nil {
+		cfg := config.DevBTCNativeM
+		source := DevBTCNativeMConfig{
+			ArrivalMode: DevBTCNativeArrivalT, Socket: config.DevXAPCombinedRegistration.Socket,
+			Instance: cfg.Instance, BitcoinGenesis: cfg.BitcoinGenesis, Universe: cfg.Universe,
+			TxVersion: cfg.TxVersion, FirstHeight: cfg.FirstHeight,
+		}
+		devM.source, err = openDevBTCNativeMSource(source)
 		if err != nil {
 			return nil, err
 		}
@@ -2730,8 +2827,7 @@ func New(config *Config) (*BlockChain, error) {
 	}
 	if b.DevBTCETHFullCombinedEnabled() {
 		if err := b.db.View(func(dbTx database.Tx) error {
-			_, _, err := b.dbDevBTCETHFullHistory(dbTx, b.bestChain.Tip())
-			return err
+			return b.checkDevBTCETHFullHistory(dbTx, b.bestChain.Tip())
 		}); err != nil {
 			return nil, err
 		}

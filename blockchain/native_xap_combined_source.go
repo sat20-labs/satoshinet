@@ -55,25 +55,24 @@ func openDevXAPCombinedSource(cfg DevXAPCombinedRegistrationConfig) (devXAPCombi
 				!slices.Equal(fence.Chains, source.reply.Fence.Chains) {
 				return ErrDevXAPCombinedUnavailable
 			}
-			// The private source verifies only this BTC-prefix projection
-			// (no inherited non-BTC maturity reference). An unexpected
-			// cross-chain dependency must not be treated as evidence for
-			// this SatoshiNet parent. Other fence rows do not authorize R.
+			// A returned asset can retain upstream cross-chain maturity.
+			// Use the validated source's fence only at this exact parent.
 			for _, dependency := range source.reply.Dependencies {
-				if dependency.Chain != devASCENDBTC {
-					return ErrDevXAPCombinedUnavailable
+				if dependency.Chain == devASCENDBTC {
+					continue
 				}
-			}
-			// Authentication has selected XAP, not STP. All source outputs
-			// in this development slice carry solely the registered BTC Gas.
-			for _, out := range source.reply.Outputs {
-				if len(out.Assets) != 1 || out.Assets[0].Ticker != "gas" {
-					return rejectDevXAPCombined("only transparent BTC Gas is supported")
+				if !slices.ContainsFunc(fence.Chains, func(v devASCENDChainView) bool {
+					return v.Chain == devASCENDSN && v.Live.Height == int64(slot.receipt.regHeight)-1 && v.Live.Hash == slot.parent.String()
+				}) || !slices.ContainsFunc(fence.Chains, func(v devASCENDChainView) bool {
+					return v.Chain == dependency.Chain && v.Mature.Height >= int64(dependency.Height) &&
+						(v.Mature.Height != int64(dependency.Height) || v.Mature.Hash == dependency.BlockHash)
+				}) {
+					return ErrDevXAPCombinedUnavailable
 				}
 			}
 			original, err := matchDevBTCETHCombinedPair(target, slot.tx, 0, 0, source)
 			if err != nil {
-				return rejectDevXAPCombined("D3 does not match the original transparent BTC-to-ETH XAP route")
+				return rejectDevXAPCombined("D3 does not match the original BTC-to-ETH XAP route")
 			}
 			selected := &source.reply.Outputs[original.outpoint.Index]
 			slot.receipt.originHost = original.hostTxID

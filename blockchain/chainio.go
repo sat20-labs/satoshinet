@@ -356,6 +356,11 @@ func decodeSpentTxOut(serialized []byte, stxo *SpentTxOut) (int, error) {
 
 func decodeSpentTxOutWithNativeM(serialized []byte, stxo *SpentTxOut,
 	decodeM func([]byte) (*wire.TxOut, int32, int, error)) (int, error) {
+	return decodeSpentTxOutWithNativeOutputs(serialized, stxo, decodeM, false)
+}
+
+func decodeSpentTxOutWithNativeOutputs(serialized []byte, stxo *SpentTxOut,
+	decodeM func([]byte) (*wire.TxOut, int32, int, error), allowT bool) (int, error) {
 
 	// Ensure there are bytes to decode.
 	if len(serialized) == 0 {
@@ -368,9 +373,24 @@ func decodeSpentTxOutWithNativeM(serialized []byte, stxo *SpentTxOut,
 		return offset, err
 	}
 	if code == storedNativeMCode {
+		if isStoredNativeTRecord(serialized) {
+			if !allowT {
+				return offset, errDeserialize("native T spend requires its scoped journal")
+			}
+			out, height, n, err := decodeStoredNativeTOutputPrefix(serialized)
+			if err != nil {
+				return offset, err
+			}
+			*stxo = SpentTxOut{NativeT: true, Amount: out.Value, Assets: out.Assets, PkScript: out.PkScript, Height: height}
+			return n, nil
+		}
 		out, height, n, err := decodeM(serialized)
 		if err != nil {
 			return offset, err
+		}
+		if out == nil || out.SAssets == nil || out.Value != 0 || len(out.Assets) != 0 || height <= 0 ||
+			n <= 0 || n > len(serialized) {
+			return offset, errDeserialize("invalid scoped private spend journal row")
 		}
 		*stxo = SpentTxOut{SAssets: out.SAssets, PkScript: out.PkScript, Height: height}
 		return n, nil
@@ -430,6 +450,11 @@ func deserializeSpendJournalEntryForDB(serialized []byte, txns []*wire.MsgTx, mo
 
 func deserializeSpendJournalEntryWithNativeM(serialized []byte, txns []*wire.MsgTx, modern bool,
 	decodeM func([]byte) (*wire.TxOut, int32, int, error)) ([]SpentTxOut, error) {
+	return deserializeSpendJournalEntryWithNativeOutputs(serialized, txns, modern, decodeM, false)
+}
+
+func deserializeSpendJournalEntryWithNativeOutputs(serialized []byte, txns []*wire.MsgTx, modern bool,
+	decodeM func([]byte) (*wire.TxOut, int32, int, error), allowT bool) ([]SpentTxOut, error) {
 
 	// Calculate the total number of stxos using the same transaction
 	// classification as connect and disconnect.
@@ -473,15 +498,26 @@ func deserializeSpendJournalEntryWithNativeM(serialized []byte, txns []*wire.Msg
 			stxo := &stxos[stxoIdx]
 			stxoIdx--
 
-			n, err := decodeSpentTxOutWithNativeM(serialized[offset:], stxo, decodeM)
+			n, err := decodeSpentTxOutWithNativeOutputs(serialized[offset:], stxo, decodeM, allowT && modern)
 			offset += n
 			if err != nil {
 				return nil, errDeserialize(fmt.Sprintf("unable "+
 					"to decode stxo for %v: %v",
 					txIn.PreviousOutPoint, err))
 			}
-			if !modern && stxo.SAssets != nil {
-				return nil, errDeserialize("native M spend requires the complete-assets journal marker")
+			if !modern && (stxo.SAssets != nil || stxo.NativeT) {
+				return nil, errDeserialize("native spend requires the complete-assets journal marker")
+			}
+			if (stxo.SAssets != nil || stxo.NativeT) && !validNativeOutputKey(txIn.PreviousOutPoint) {
+				return nil, errDeserialize("invalid native spend journal outpoint")
+			}
+			// The journal describes the actual predecessor, not the
+			// output tier or witness alternative of its consuming tx.
+			// Scope-specific codecs above authenticate the storage grammar;
+			// route-specific rollback checks still validate the exact rows.
+			// Never attach native custody to a legacy transaction.
+			if (stxo.SAssets != nil || stxo.NativeT) && !tx.IsNativeXAP() {
+				return nil, errDeserialize("native undo attached to non-native spend")
 			}
 		}
 	}
@@ -513,6 +549,11 @@ func serializeSpendJournalEntryChecked(stxos []SpentTxOut) ([]byte, error) {
 
 func serializeSpendJournalEntryWithNativeM(stxos []SpentTxOut,
 	encodeM func(*wire.TxOut, int32, bool) ([]byte, error)) ([]byte, error) {
+	return serializeSpendJournalEntryWithNativeOutputs(stxos, encodeM, false)
+}
+
+func serializeSpendJournalEntryWithNativeOutputs(stxos []SpentTxOut,
+	encodeM func(*wire.TxOut, int32, bool) ([]byte, error), allowT bool) ([]byte, error) {
 
 	if len(stxos) == 0 {
 		return nil, nil
@@ -523,22 +564,26 @@ func serializeSpendJournalEntryWithNativeM(stxos []SpentTxOut,
 	var native map[int][]byte
 	for i := range stxos {
 		stxo := &stxos[i]
-		if stxo.NativeT {
-			return nil, AssertError("native T requires an exact scoped spend journal")
-		}
 		var n int
-		if stxo.SAssets == nil {
-			n = spentTxOutSerializeSize(stxo)
-		} else {
-			raw, err := encodeM(&wire.TxOut{Value: stxo.Amount, Assets: stxo.Assets,
+		if stxo.NativeT || stxo.SAssets != nil {
+			encode := encodeM
+			if stxo.NativeT {
+				if !allowT || stxo.SAssets != nil {
+					return nil, AssertError("native T requires an exact scoped spend journal")
+				}
+				encode = serializeStoredNativeTOutput
+			}
+			raw, err := encode(&wire.TxOut{Value: stxo.Amount, Assets: stxo.Assets,
 				PkScript: stxo.PkScript, SAssets: stxo.SAssets}, stxo.Height, stxo.IsCoinBase)
 			if err != nil {
-				return nil, fmt.Errorf("serialize native M spent output %d: %w", i, err)
+				return nil, fmt.Errorf("serialize native spent output %d: %w", i, err)
 			}
 			if native == nil {
 				native = make(map[int][]byte)
 			}
 			native[i], n = raw, len(raw)
+		} else {
+			n = spentTxOutSerializeSize(stxo)
 		}
 		if n < 0 || n > math.MaxInt-size {
 			return nil, AssertError("spend journal size overflow")
@@ -579,7 +624,7 @@ func dbFetchSpendJournalEntryScoped(dbTx database.Tx, block *btcutil.Block, m *d
 		_, ethPair := dbDevETHNativeTLocalScope(dbTx)
 		typedETHLocal = ethPair || dbTx.Metadata().Bucket(devETHNativeTLocalBucket) != nil
 	}
-	typedD3 := !typedETHLocal && hasDevTD3Block(block.MsgBlock())
+	typedD3 := !typedETHLocal && m.hasDevTD3Block(block) && (m != nil || dbHasDevTD3Record(dbTx))
 	if typedETHLocal && spendBucket == nil {
 		return nil, devBTCNativeMCorruption("missing native ETH T local spend journal bucket")
 	}
@@ -601,19 +646,21 @@ func dbFetchSpendJournalEntryScoped(dbTx database.Tx, block *btcutil.Block, m *d
 		return dbReadDevTD3Undo(dbTx, block, serialized, modern)
 	}
 	decodeM := decodeStoredNativeM
-	if m.hasDevBTCNativeMStorage() {
+	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
 		decodeM = func(raw []byte) (*wire.TxOut, int32, int, error) {
 			if !modern {
-				return nil, 0, 0, errDeserialize("native M spend requires the complete-assets journal marker")
+				return nil, 0, 0, errDeserialize("native private spend requires the complete-assets journal marker")
 			}
-			s, err := m.nativeMStorageForDB(dbTx)
+			slot, err := m.nativeXAPStorageSlot(dbTx)
 			if err != nil {
 				return nil, 0, 0, err
 			}
-			return s.decodeSTXO(raw)
+			return decodeStoredNativePrivateForSlot(raw, slot)
 		}
 	}
-	stxos, err := deserializeSpendJournalEntryWithNativeM(serialized, blockTxns, modern, decodeM)
+	// Decode each actual input row using the pinned storage scope and its
+	// stored tier. Exact historical D3/ETH-local readers remain above.
+	stxos, err := deserializeSpendJournalEntryWithNativeOutputs(serialized, blockTxns, modern, decodeM, nativeXAPAllowsTStorage(dbTx, m))
 	if err != nil {
 		// Ensure any deserialization errors are returned as database
 		// corruption errors.
@@ -643,12 +690,16 @@ func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos [
 func dbPutSpendJournalEntryScoped(dbTx database.Tx, blockHash *chainhash.Hash, stxos []SpentTxOut, m *devBTCNativeMContext) error {
 	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
 	encodeM := serializeStoredNativeM
-	if m.hasDevBTCNativeMStorage() {
+	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
 		encodeM = func(out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
-			return m.encodeStoredNativeMInDB(dbTx, out, height, coinbase)
+			slot, err := m.nativeXAPStorageSlot(dbTx)
+			if err != nil {
+				return nil, err
+			}
+			return encodeStoredNativePrivateForSlot(out, height, coinbase, slot)
 		}
 	}
-	serialized, err := serializeSpendJournalEntryWithNativeM(stxos, encodeM)
+	serialized, err := serializeSpendJournalEntryWithNativeOutputs(stxos, encodeM, nativeXAPAllowsTStorage(dbTx, m))
 	if err != nil {
 		return err
 	}
@@ -835,30 +886,19 @@ func serializeUtxoEntryForNative(dbTx database.Tx, entry *UtxoEntry, m *devBTCNa
 		return nil, nil
 	}
 	if entry.IsNativeXAPTransparent() {
-		if (m != nil && m.fManifest != nil) || !dbDevBTCNativeTStorage(dbTx) {
+		if !nativeXAPAllowsTStorage(dbTx, m) {
 			return nil, AssertError("native T UTXO requires its pinned storage profile")
 		}
-		return serializeStoredNativeT(&wire.TxOut{Value: entry.amount, Assets: entry.txAssets,
+		return serializeStoredNativeTOutput(&wire.TxOut{Value: entry.amount, Assets: entry.txAssets,
 			PkScript: entry.pkScript, SAssets: entry.sAssets}, entry.blockHeight, entry.IsCoinBase())
 	}
 	if entry.sAssets != nil {
+		slot, err := m.nativeXAPStorageSlot(dbTx)
+		if err != nil {
+			return nil, err
+		}
 		out := &wire.TxOut{Value: entry.amount, Assets: entry.txAssets, PkScript: entry.pkScript, SAssets: entry.sAssets}
-		if m.hasDevBTCNativeMStorage() {
-			return m.encodeStoredNativeMInDB(dbTx, out, entry.blockHeight, entry.IsCoinBase())
-		}
-		if m != nil && m.fManifest != nil {
-			if err := m.requireDevBTCNativeFManifestStorage(dbTx); err != nil {
-				return nil, err
-			}
-			return serializeStoredNativeFForManifest(out, entry.blockHeight, entry.IsCoinBase(), m.fManifest)
-		}
-		if dbDevBTCNativeTStorage(dbTx) {
-			return nil, AssertError("private native UTXO is not supported in the native T storage profile")
-		}
-		if dbDevBTCNativeFStorage(dbTx) {
-			return serializeStoredNativeF(out, entry.blockHeight, entry.IsCoinBase())
-		}
-		return serializeStoredNativeM(out, entry.blockHeight, entry.IsCoinBase())
+		return encodeStoredNativePrivateForSlot(out, entry.blockHeight, entry.IsCoinBase(), slot)
 	}
 
 	// Encode the header code.
@@ -899,48 +939,38 @@ func deserializeUtxoEntryForNative(dbTx database.Tx, serialized []byte, m *devBT
 		return nil, err
 	}
 	if code == storedNativeMCode {
-		mStore, err := m.nativeMStorageForDB(dbTx)
-		if err != nil {
-			return nil, err
-		}
-		if m != nil && m.fManifest != nil {
-			if err := m.requireDevBTCNativeFManifestStorage(dbTx); err != nil {
-				return nil, err
-			}
-			out, height, err := decodeStoredNativeFForManifest(serialized, m.fManifest)
+		privateScope := m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil)
+		var slot byte
+		if privateScope {
+			slot, err = m.nativeXAPStorageSlot(dbTx)
 			if err != nil {
 				return nil, err
 			}
-			return &UtxoEntry{sAssets: out.SAssets, pkScript: out.PkScript, blockHeight: height}, nil
 		}
-		if dbDevBTCNativeTStorage(dbTx) || dbDevMToTStorage(dbTx, serialized) {
-			out, height, err := decodeStoredNativeT(serialized)
+		if isStoredNativeTRecord(serialized) {
+			decodeT := decodeStoredNativeTOutput
+			if !nativeXAPAllowsTStorage(dbTx, m) {
+				if !dbDevMToTStorage(dbTx, serialized) {
+					return nil, errDeserialize("native T UTXO requires its pinned storage profile")
+				}
+				decodeT = decodeStoredNativeT
+			}
+			out, height, err := decodeT(serialized)
 			if err != nil {
 				return nil, err
 			}
 			return &UtxoEntry{amount: out.Value, txAssets: out.Assets, pkScript: out.PkScript,
 				blockHeight: height, packedFlags: tfNativeXAPTransparent}, nil
 		}
-		if mStore != nil {
-			out, height, err := mStore.decodeUTXO(serialized)
-			if err != nil {
-				return nil, err
-			}
-			return &UtxoEntry{sAssets: out.SAssets, pkScript: out.PkScript, blockHeight: height}, nil
+		if !privateScope {
+			return nil, errDeserialize("private native UTXO requires its verified slot profile")
 		}
-		if dbDevBTCNativeFStorage(dbTx) {
-			out, height, err := decodeStoredNativeF(serialized)
-			if err != nil {
-				return nil, err
-			}
-			return &UtxoEntry{sAssets: out.SAssets, pkScript: out.PkScript, blockHeight: height}, nil
-		}
-		out, height, n, err := decodeStoredNativeM(serialized)
+		out, height, n, err := decodeStoredNativePrivateForSlot(serialized, slot)
 		if err != nil {
 			return nil, err
 		}
 		if n != len(serialized) {
-			return nil, errDeserialize("trailing bytes after native M utxo")
+			return nil, errDeserialize("trailing bytes after native private UTXO")
 		}
 		return &UtxoEntry{sAssets: out.SAssets, pkScript: out.PkScript, blockHeight: height}, nil
 	}
@@ -1012,14 +1042,19 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 	if err != nil {
 		return nil, err
 	}
-	// A v3 row is only valid at the exact canonical R || VLQ(0) key.
-	if entry.IsNativeXAPTransparent() && (*hash == (chainhash.Hash{}) ||
-		len(cursorKey) != chainhash.HashSize+1 || cursorKey[chainhash.HashSize] != 0) {
-		return nil, errDeserialize("invalid native T UTXO key")
-	}
-	if entry.IsNativeXAPTransparent() && !dbDevBTCNativeTStorage(dbTx) {
-		if err := dbCheckDevMToTUTXO(dbTx, wire.OutPoint{Hash: *hash}, cursor.Value()); err != nil {
-			return nil, err
+	if entry.IsNativeXAPTransparent() {
+		keyIndex, n, err := deserializeVLQChecked(cursorKey[chainhash.HashSize:])
+		if err != nil || n != len(cursorKey)-chainhash.HashSize || keyIndex > math.MaxUint32 {
+			return nil, errDeserialize("invalid native T UTXO key")
+		}
+		id := wire.OutPoint{Hash: *hash, Index: uint32(keyIndex)}
+		if !validNativeOutputKey(id) {
+			return nil, errDeserialize("invalid native T UTXO key")
+		}
+		if !dbDevBTCNativeTStorage(dbTx) {
+			if err := dbCheckDevMToTUTXO(dbTx, id, cursor.Value()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return entry, nil
@@ -1057,14 +1092,14 @@ func dbFetchUtxoEntryForNative(dbTx database.Tx, utxoBucket database.Bucket,
 
 	// Deserialize the utxo entry and return it.
 	entry, err := deserializeUtxoEntryForNative(dbTx, serializedUtxo, m)
-	if err == nil && m != nil && m.fManifest != nil && entry.sAssets != nil && !validStoredNativeFKey(outpoint) {
-		err = errDeserialize("invalid manifest-bound native F UTXO key")
+	if err == nil && entry.sAssets != nil && !validNativeOutputKey(outpoint) {
+		err = errDeserialize("invalid native private UTXO key")
 	}
 	if err == nil && entry.IsNativeXAPTransparent() {
-		if !validStoredNativeTKey(outpoint) {
+		if !validNativeOutputKey(outpoint) {
 			err = errDeserialize("invalid native T UTXO key")
-		} else if !dbDevBTCNativeTStorage(dbTx) {
-			err = dbCheckDevMToTUTXO(dbTx, outpoint, serializedUtxo)
+		} else {
+			err = checkNativeTStorageOrigin(dbTx, m, outpoint, serializedUtxo)
 		}
 	}
 	if err != nil {
@@ -1097,12 +1132,8 @@ func dbPutUtxoViewScoped(dbTx database.Tx, view *UtxoViewpoint, m *devBTCNativeM
 	if view == nil {
 		return nil
 	}
-	// Direct disconnect writes previously used the unpinned F/T dispatch.
-	// Only an explicit M facet changes that.
-	if !m.hasDevBTCNativeMStorage() {
-		m = nil
-	}
-
+	// Preserve the actual private-output profile on direct commits and
+	// disconnects. In particular F has a verified manifest, not mStorage.
 	utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
 	for outpoint, entry := range view.entries {
 		// No need to update the database if the entry was not modified.
@@ -1156,15 +1187,15 @@ func dbPutUtxoEntryForNative(dbTx database.Tx, utxoBucket database.Bucket, outpo
 		return AssertError("trying to store nil or spent entry")
 	}
 
-	manifestF := m != nil && m.fManifest != nil
-	if manifestF && entry.sAssets != nil && !validStoredNativeFKey(outpoint) {
-		return AssertError("invalid manifest-bound native F UTXO key")
+	privateScope := m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil)
+	if entry.sAssets != nil && !validNativeOutputKey(outpoint) {
+		return AssertError("invalid native private UTXO key")
 	}
-	if entry.IsNativeXAPTransparent() && !validStoredNativeTKey(outpoint) {
+	if entry.IsNativeXAPTransparent() && !validNativeOutputKey(outpoint) {
 		return AssertError("invalid native T UTXO key")
 	}
-	if entry.IsNativeXAPTransparent() && m.hasDevBTCNativeMStorage() {
-		if _, err := m.nativeMStorageForDB(dbTx); err != nil {
+	if entry.IsNativeXAPTransparent() && privateScope {
+		if _, err := m.nativeXAPStorageSlot(dbTx); err != nil {
 			return err
 		}
 	}
@@ -1172,14 +1203,14 @@ func dbPutUtxoEntryForNative(dbTx database.Tx, utxoBucket database.Bucket, outpo
 	// Serialize and store the utxo entry.
 	var serialized []byte
 	var err error
-	if !manifestF && entry.IsNativeXAPTransparent() && !dbDevBTCNativeTStorage(dbTx) {
+	if !privateScope && entry.IsNativeXAPTransparent() && !nativeXAPAllowsTStorage(dbTx, m) {
 		serialized, err = serializeStoredNativeT(&wire.TxOut{Value: entry.amount, Assets: entry.txAssets,
 			PkScript: entry.pkScript, SAssets: entry.sAssets}, entry.blockHeight, entry.IsCoinBase())
-		if err == nil {
-			err = dbCheckDevMToTUTXO(dbTx, outpoint, serialized)
-		}
 	} else {
 		serialized, err = serializeUtxoEntryForNative(dbTx, entry, m)
+	}
+	if err == nil && entry.IsNativeXAPTransparent() {
+		err = checkNativeTStorageOrigin(dbTx, m, outpoint, serialized)
 	}
 	if err != nil {
 		return err

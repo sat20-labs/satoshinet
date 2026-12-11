@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 
-	btcscript "github.com/btcsuite/btcd/txscript"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -27,7 +26,7 @@ func readNativeXAPBTCDescendTarget(script []byte, destination uint16) (common.BT
 	}
 	target, err := common.ParseBTCDescendD3TM(raw)
 	if err != nil || target.Destination != destination ||
-		target.OutPoint.Hash == (chainhash.Hash{}) || btcscript.IsUnspendable(target.PayScript) {
+		target.OutPoint.Hash == (chainhash.Hash{}) {
 		return common.BTCDescendD3Target{}, common.ErrInvalidDescendD3
 	}
 	return target, nil
@@ -45,7 +44,7 @@ func readNativeXAPBTCDescendTarget(script []byte, destination uint16) (common.BT
 func preflightNativeXAPTransparentBTCDescendOutputs(parent *blockNode, tx *wire.MsgTx,
 	prepared *nativeXAPPreparedInputs) ([]nativeXAPTransparentBTCDescendOutput, error) {
 
-	candidates, native, err := common.ClassifyNativeXAPDescends(tx)
+	candidates, native, err := common.ClassifyNativeXAPDescends(tx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +65,6 @@ func preflightNativeXAPTransparentBTCDescendOutputs(parent *blockNode, tx *wire.
 			return nil, fmt.Errorf("native XAP vout %d has an invalid Bitcoin target or payment script: %w",
 				candidate.Vout, err)
 		}
-		target.PayScript = bytes.Clone(target.PayScript)
 		outputs = append(outputs, nativeXAPTransparentBTCDescendOutput{vout: candidate.Vout, target: target})
 	}
 	if len(outputs) == 0 {
@@ -76,9 +74,17 @@ func preflightNativeXAPTransparentBTCDescendOutputs(parent *blockNode, tx *wire.
 	notReady := func(cause error) ([]nativeXAPTransparentBTCDescendOutput, error) {
 		return nil, nativeXAPParentNotReady(parent, cause)
 	}
-	if parent == nil || parent.height < 0 || prepared == nil || len(prepared.ordered) != len(tx.TxIn) ||
-		len(prepared.byID) != len(tx.TxIn) {
+	if parent == nil || parent.height < 0 || prepared == nil ||
+		prepared.parentHash != parent.hash || prepared.parentHeight != parent.height ||
+		len(prepared.ordered) != len(tx.TxIn) || len(prepared.byID) != len(tx.TxIn) {
 		return notReady(fmt.Errorf("missing prepared parent inputs for native XAP BTC D3"))
+	}
+	var context bytes.Buffer
+	if err := tx.WriteNativeXAPContext(&context); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(context.Bytes(), append(prepared.context.Universe[:], prepared.context.ExecChain[:]...)) {
+		return notReady(fmt.Errorf("native XAP BTC D3 context differs from the prepared parent inputs"))
 	}
 	registered := make(map[wire.AssetName]nativeXAPDeploymentRef)
 	precisions := make(map[string]uint8)

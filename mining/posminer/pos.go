@@ -14,7 +14,7 @@ import (
 
 func (vm *ValidatorManager) generatePOSBlock() error {
 	vm.posCandidateMutex.Lock()
-	devXAP := vm.cfg.Chain.DevXAPCombinedEnabled()
+	devXAP := vm.cfg.Chain.DevXAPCombinedEnabled() || vm.cfg.Chain.IndexedNativeSpendEnabled() || vm.cfg.Chain.PrivateBTCAnchorEnabled()
 	if devXAP {
 		if vm.posCandidateBusy {
 			vm.posCandidateMutex.Unlock()
@@ -60,7 +60,7 @@ func (vm *ValidatorManager) generatePOSBlock() error {
 	if vm.localValidatorId == bootstrap {
 		_, err := vm.cfg.Chain.ApprovePOSBlock(block, vm.localValidatorId, vm.Sign)
 		if blockchain.IsDevXAPCombinedValidationError(err) {
-			if vm.cfg.Chain.BestSnapshot().Hash == best.Hash {
+			if blockchain.ShouldDiscardDevXAPCombined(err) && vm.cfg.Chain.BestSnapshot().Hash == best.Hash {
 				vm.cfg.PosMiner.g.DiscardDevXAPTemplateRegistrations(block)
 			}
 			vm.posCandidate = nil
