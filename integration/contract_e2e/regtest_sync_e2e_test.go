@@ -45,7 +45,7 @@ func TestNetworkRegtestIPv6HistoricalSync(t *testing.T) {
 		utxos[point] = &indexercommon.AssetsInUtxo{OutPoint: point, Value: 200000,
 			PkScript: lockedScript, Assets: []*indexercommon.DisplayAsset{testDisplayAsset(gas, "100000")}}
 	}
-	fakeL1 := startFakeL1Indexer(t, bootstrapPub, utxos)
+	fakeL1 := startFakeL1IndexerWithOrdinaryFunding(t, bootstrapPub, utxos)
 
 	// Reuse the existing wallet-enabled build and harness, with a private
 	// regtest config. All wallet service endpoints stay on loopback too.

@@ -20,17 +20,20 @@ rpclisten=127.0.0.1:9527
 notls=1
 txindex=1
 btcluckymining=BTC_LUCKY
+btcluckyrewardaddr=SATOSHINET_PAYOUT_ADDRESS
 btcluckyminingjobs=WORKER_COUNT
 btcluckymininglowpriority=false
 ```
 
 All targets include BTC lucky mining capability; `generate` controls the additional SatoshiNet PoS functionality. Apply the selected role:
 
-- **`ordinary`:** `generate=false`. With BTC mining, use the operator's supplied public key and the selected service/co-signing key for `serverpubkey`. A synchronization-only node can omit mining identity fields. No signing plugin or `conf.yaml` is needed by the plain build.
+- **`ordinary`:** Set `generate=false` and omit `miningpubkey` and `serverpubkey`. The plain build runs without a signing plugin or `conf.yaml`.
 - **`miner`:** retain ordinary-node capabilities, including BTC lucky mining, and add staking/PoS with `generate=true`, a public key matching the unlocked wallet/stake, and `serverpubkey=UPSTREAM_CORE_PUBLIC_KEY`. Install `wallet.so` beside the executable.
 - **`core`:** retain all miner capabilities and add private-channel access and channel-contract services. Use `generate=true`, a public key matching the unlocked wallet/stake, and an **empty** `serverpubkey` (`serverpubkey=`). Install `stpd.so` in the application working directory. This selects the current core startup branch and its operator/bootstrap channel address.
 
 `BTC_LUCKY` controls the shared BTC mining capability independently of the role: the existing deployment defaults are `true` for `ordinary` and `false` for `miner`/`core` unless requested. The operator can explicitly enable or disable it for any target. When enabled, `WORKER_COUNT` defaults to all available logical CPUs, with normal priority. `synctoheight=0` keeps the node running after synchronization.
+
+Use `btcluckyrewardaddr` on builds that implement public-channel settlement. Set it to the operator's SatoshiNet payout address on the configured network. When BTC Lucky mining is disabled, omit the address. The template provider determines the Bitcoin coinbase destination from its Core–Bootstrap public channel. `miningpubkey`, `miningaddr`, and `serverpubkey` keep their PoS and node role meanings.
 
 Use the selected provider's L1 scheme/host/proxy; for example, `https`, `apiprd.ordx.market`, `btc/mainnet` form the public market URL. This is only valid when that provider meets the chosen role's identity requirements. Use published mainnet P2P peers, not STP HTTP URLs. If ports are occupied, adapt the instance's node/indexer configuration and all corresponding local endpoints consistently.
 

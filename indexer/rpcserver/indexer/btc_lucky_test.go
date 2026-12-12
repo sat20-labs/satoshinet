@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sat20-labs/satoshinet/btcec"
+	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/indexer/common"
 	share "github.com/sat20-labs/satoshinet/indexer/share/indexer"
 	"github.com/stretchr/testify/require"
@@ -15,12 +17,14 @@ import (
 
 type luckyListIndexer struct {
 	share.Indexer
-	pubkey string
-	err    error
+	address string
+	err     error
 }
 
-func (i *luckyListIndexer) GetBTCLuckyBlocks(pubkey string, start, limit int) (*common.BTCLuckyBlocks, error) {
-	i.pubkey = pubkey
+func (i *luckyListIndexer) GetChainParam() *chaincfg.Params { return &chaincfg.MainNetParams }
+
+func (i *luckyListIndexer) GetBTCLuckyBlocks(address string, start, limit int) (*common.BTCLuckyBlocks, error) {
+	i.address = address
 	return &common.BTCLuckyBlocks{Start: start, Limit: limit, Items: []common.BTCLuckyBlock{}}, i.err
 }
 func TestBTCLuckyBlocksHTTP(t *testing.T) {
@@ -28,14 +32,19 @@ func TestBTCLuckyBlocksHTTP(t *testing.T) {
 	index := &luckyListIndexer{}
 	router := gin.New()
 	NewService(index).InitRouter(router, "/mainnet")
-	pubkey := "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+	winner, _ := btcec.PrivKeyFromBytes([]byte{72})
+	pub := winner.PubKey().SerializeCompressed()
+	address, err := common.PubKeyBytesToP2TRAddress(pub, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	testAddress, err := common.PubKeyBytesToP2TRAddress(pub, &chaincfg.TestNetParams)
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		query  string
 		status int
 	}{
-		{"", 200}, {"?pubkey=" + strings.ToUpper(pubkey) + "&start=2&limit=1", 200},
+		{"", 200}, {"?address=" + strings.ToUpper(address) + "&start=2&limit=1", 200},
 		{"?start=-1", 400}, {"?start=no", 400}, {"?limit=0", 400}, {"?limit=1001", 400}, {"?limit=no", 400},
-		{"?pubkey=abcd", 400}, {"?pubkey=" + strings.Repeat("ff", 33), 400},
+		{"?address=abcd", 400}, {"?address=" + testAddress, 400}, {"?pubkey=obsolete", 400},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			resp := httptest.NewRecorder()
@@ -52,7 +61,7 @@ func TestBTCLuckyBlocksHTTP(t *testing.T) {
 			}
 		})
 	}
-	require.Equal(t, pubkey, index.pubkey)
+	require.Equal(t, address, index.address)
 	index.err = fmt.Errorf("database unavailable")
 	resp := httptest.NewRecorder()
 	router.ServeHTTP(resp, httptest.NewRequest("GET", "/mainnet/v3/btc/lucky/blocks", nil))

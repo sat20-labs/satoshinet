@@ -42,7 +42,7 @@ type Indexer interface {
 	GetTxOutputWithUtxo(utxo string) *common.TxOutput
 	GetTxOutputWithUtxoV3(utxo string) *indexer.AssetsInUtxo
 	GetAscendData(fundingUtxo string) (*common.AscendData, error)
-	GetBTCLuckyBlocks(pubkey string, start, limit int) (*common.BTCLuckyBlocks, error)
+	GetBTCLuckyBlocks(address string, start, limit int) (*common.BTCLuckyBlocks, error)
 	GetDescendData(nullDataUtxo string) *common.DescendData
 	GetChannelLedger(channel string) ([]*common.ChannelLedgerEntry, error)
 	GetChannelStateEvents(channel string) []*common.ChannelStateEvent

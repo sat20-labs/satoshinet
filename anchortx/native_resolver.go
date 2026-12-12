@@ -16,6 +16,54 @@ import (
 
 type indexerBitcoinResolver struct{ client *httpclient.IndexerClient }
 
+// nativeAnchorSourceResolver retains the exact mined transaction used by
+// nativeproof.Validate. Only this validation's public funding is captured.
+type nativeAnchorSourceResolver struct {
+	consignment.BitcoinResolver
+	source [32]byte
+	raw    []byte
+}
+
+func captureNativeAnchorSource(resolver consignment.BitcoinResolver, funding string) (*nativeAnchorSourceResolver, error) {
+	point, err := btcwire.NewOutPointFromString(funding)
+	if err != nil || point.String() != funding {
+		return nil, fmt.Errorf("noncanonical native source outpoint")
+	}
+	return &nativeAnchorSourceResolver{BitcoinResolver: resolver, source: [32]byte(point.Hash)}, nil
+}
+
+func (r *nativeAnchorSourceResolver) CheckRGB11ChainNet(value strict_types.Value) error {
+	checker, ok := r.BitcoinResolver.(consignment.ChainNetResolver)
+	if !ok {
+		return consignment.ErrChainNetUnverified
+	}
+	return checker.CheckRGB11ChainNet(value)
+}
+
+func (r *nativeAnchorSourceResolver) ResolveRGB11Witness(txid [32]byte) (consignment.WitnessEvidence, error) {
+	evidence, err := r.BitcoinResolver.ResolveRGB11Witness(txid)
+	if err == nil && txid == r.source && evidence.State == consignment.WitnessMined {
+		// Use the same immutable bytes for the RGB proof and Lucky check.
+		evidence.RawTx = bytes.Clone(evidence.RawTx)
+		r.raw = evidence.RawTx
+	}
+	return evidence, err
+}
+
+func (r *nativeAnchorSourceResolver) rejectLuckyFunding(pkScript []byte) error {
+	if len(r.raw) == 0 {
+		return fmt.Errorf("missing verified native Bitcoin funding")
+	}
+	miner, _, err := btcLuckySourceRewardBytes(chainhash.Hash(r.source).String(), r.raw, pkScript)
+	if err != nil {
+		return err
+	}
+	if miner != nil {
+		return fmt.Errorf("BTC lucky reward must use the public settlement Anchor")
+	}
+	return nil
+}
+
 func (r *indexerBitcoinResolver) CheckRGB11ChainNet(value strict_types.Value) error {
 	if r == nil || r.client == nil {
 		return consignment.ErrChainNetUnverified

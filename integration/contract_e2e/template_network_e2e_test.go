@@ -1020,7 +1020,7 @@ func newTemplateNetworkFixture(t *testing.T, assets map[string]int64, bindings .
 		}
 	}
 
-	fakeL1 := startFakeL1Indexer(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), utxos)
+	fakeL1 := startFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(bootstrapKey.PubKey().SerializeCompressed()), utxos)
 	bootstrapNode, coreNode := startSatoshiNetNetwork(t, fakeL1)
 	nodes := []*rpctest.Harness{bootstrapNode, coreNode}
 

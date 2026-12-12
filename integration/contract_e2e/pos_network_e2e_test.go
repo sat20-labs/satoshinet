@@ -73,7 +73,7 @@ func TestNetworkPOSV2ActivationApprovalAndRestart(t *testing.T) {
 	_, lockedScript, err := anchortx.GetP2WSHscript(key.PubKey().SerializeCompressed(), coreKey.PubKey().SerializeCompressed())
 	require.NoError(t, err)
 	locked := templateLockedOutPoint("gas", 0)
-	fake := startFakeL1Indexer(t, hex.EncodeToString(key.PubKey().SerializeCompressed()), map[string]*indexercommon.AssetsInUtxo{
+	fake := startFakeL1IndexerWithOrdinaryFunding(t, hex.EncodeToString(key.PubKey().SerializeCompressed()), map[string]*indexercommon.AssetsInUtxo{
 		locked: {OutPoint: locked, Value: 200000, PkScript: lockedScript, Assets: []*indexercommon.DisplayAsset{testDisplayAsset(gasAsset, "100000000")}},
 	})
 	observer := startSatoshiNetNode(t, fake, "observer", coreMnemonic)

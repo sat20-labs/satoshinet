@@ -2,7 +2,6 @@ package base
 
 import (
 	"encoding/hex"
-	indexer "github.com/sat20-labs/indexer/common"
 	"testing"
 
 	dbcodec "github.com/sat20-labs/indexer/indexer/db"
@@ -22,14 +21,26 @@ func TestBTCLuckyIndexedInvoiceBindsBlockIdentity(t *testing.T) {
 	winner, _ := btcec.PrivKeyFromBytes([]byte{72})
 	require.True(t, anchortx.StartAnchorManager(&anchortx.AnchorConfig{ChainParams: &chaincfg.TestNetParams, IndexerHost: "unused.invalid", IndexerProxy: "testnet"}))
 	t.Cleanup(anchortx.Stop)
-	witness, script, err := anchortx.GetP2WSHscript(core.PubKey().SerializeCompressed(), winner.PubKey().SerializeCompressed())
+	bootstrap := anchortx.GetBootstrapPubKey()
+	witness, _, err := anchortx.GetP2WSHscript(core.PubKey().SerializeCompressed(), bootstrap)
 	require.NoError(t, err)
 	const funding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0"
 	unsigned, err := common.StandardAnchorScriptWithSig(funding, witness, 2000, nil, nil)
 	require.NoError(t, err)
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Index: wire.AnchorTxOutIndex}, Sequence: wire.AnchorTxOutIndex, SignatureScript: unsigned})
-	tx.AddTxOut(wire.NewTxOut(2000, nil, script))
+	winnerAddress, err := common.PubKeyBytesToP2TRAddress(winner.PubKey().SerializeCompressed(), &chaincfg.TestNetParams)
+	require.NoError(t, err)
+	winnerScript, err := common.BTCLuckyPaymentScript(winnerAddress, &chaincfg.TestNetParams)
+	require.NoError(t, err)
+	outputs, err := common.BTCLuckyPayoutOutputs(2000, winnerScript, core.PubKey().SerializeCompressed(), bootstrap, &chaincfg.TestNetParams)
+	require.NoError(t, err)
+	for _, output := range outputs {
+		tx.AddTxOut(output)
+	}
+	ascending, err := common.NullDataScript(common.CONTENT_TYPE_ASCENDING, []byte("::-0-0-1"))
+	require.NoError(t, err)
+	tx.AddTxOut(wire.NewTxOut(0, nil, ascending))
 	metadata := common.BTCLuckyMetadata{Version: 1, BlockHeight: 23, BlockHash: chainhash.Hash{1}}
 	marker, err := metadata.Script()
 	require.NoError(t, err)
@@ -43,10 +54,13 @@ func TestBTCLuckyIndexedInvoiceBindsBlockIdentity(t *testing.T) {
 	b := &BaseIndexer{chaincfgParam: &params, coreNodeMap: map[string]*common.CoreNodeInfo{hex.EncodeToString(core.PubKey().SerializeCompressed()): {}}}
 	ascend, err := b.genAscendFromAnchorTx(tx, 1)
 	require.NoError(t, err)
-	require.Equal(t, &metadata, ascend.BTCLucky)
-	require.Equal(t, winner.PubKey().SerializeCompressed(), ascend.PubB)
+	require.Equal(t, metadata.BlockHash, ascend.BTCLucky.BlockHash)
+	require.Equal(t, winnerAddress, ascend.BTCLucky.RewardAddress)
+	require.EqualValues(t, 1700, ascend.BTCLucky.MinerRewardSats)
+	require.Equal(t, core.PubKey().SerializeCompressed(), ascend.PubA)
+	require.Equal(t, bootstrap, ascend.PubB)
 	metadata.BlockHash[0]++
-	tx.TxOut[1].PkScript, err = metadata.Script()
+	tx.TxOut[len(tx.TxOut)-1].PkScript, err = metadata.Script()
 	require.NoError(t, err)
 	_, err = b.genAscendFromAnchorTx(tx, 1)
 	require.ErrorContains(t, err, "VerifyMessage failed")
@@ -57,7 +71,9 @@ func TestBTCLuckyListUsesAscendSnapshotAndDurableRecords(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, database.Close()) })
 	metadata := &common.BTCLuckyMetadata{Version: 1, BlockHeight: 23, BlockHash: chainhash.Hash{1}}
 	makeRecord := func(key string, height int, value int64) *common.AscendData {
-		return &common.AscendData{FundingUtxo: key, Height: height, AnchorTxId: key + "-anchor", Value: value, PubA: []byte{2}, PubB: []byte{3}, BTCLucky: metadata}
+		lucky := *metadata
+		lucky.RewardAddress, lucky.MinerRewardSats = "satsnet-recipient", value-value/10-value/20
+		return &common.AscendData{FundingUtxo: key, Height: height, AnchorTxId: key + "-anchor", Value: value, PubA: []byte{2}, PubB: []byte{3}, BTCLucky: &lucky}
 	}
 	persisted := makeRecord("a:0", 4, 100)
 	batch := database.NewWriteBatch()
@@ -71,15 +87,21 @@ func TestBTCLuckyListUsesAscendSnapshotAndDurableRecords(t *testing.T) {
 	view.utxoIndex.AscendMap["b:0"] = makeRecord("b:0", 6, 300)
 	view.utxoIndex.AscendMap["ordinary:0"] = &common.AscendData{Height: 1, Value: 999}
 	view.utxoIndex.AscendMap["future:0"] = makeRecord("future:0", 7, 999)
+	view.utxoIndex.AscendMap["pending:0"] = makeRecord("pending:0", 6, 999)
+	view.utxoIndex.AscendMap["pending:0"].AnchorTxId = ""
 	result, err := view.GetBTCLuckyBlocks("", 0, 1)
 	require.NoError(t, err)
 	require.Equal(t, 6, result.IndexedHeight)
 	require.Equal(t, 2, result.Total)
 	require.Equal(t, 1, result.MinedBlockCount)
 	require.EqualValues(t, 500, result.TotalRewardSats)
+	require.EqualValues(t, 425, result.TotalMinerRewardSats)
 	require.Len(t, result.Items, 1)
 	require.Equal(t, "b:0", result.Items[0].FundingUtxo)
-	result, err = view.GetBTCLuckyBlocks(hex.EncodeToString([]byte{3}), 9, 20)
+	require.Equal(t, "satsnet-recipient", result.Items[0].RewardAddress)
+	require.EqualValues(t, 255, result.Items[0].MinerRewardSats)
+	require.Equal(t, "02", result.Items[0].ServicePubKey)
+	result, err = view.GetBTCLuckyBlocks("satsnet-recipient", 9, 20)
 	require.NoError(t, err)
 	require.Equal(t, 2, result.Total)
 	require.Empty(t, result.Items)
@@ -101,20 +123,6 @@ func TestBTCLuckyListUsesAscendSnapshotAndDurableRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, result.Total)
 	require.EqualValues(t, 100, result.TotalRewardSats)
-	require.Equal(t, metadata, persisted.BTCLucky)
+	require.Equal(t, metadata.BlockHash, persisted.BTCLucky.BlockHash)
 	require.EqualValues(t, 23, result.Items[0].BTCHeight)
-}
-
-func TestBTCLuckyCoreServiceIsMinerNotBootstrapSigner(t *testing.T) {
-	database := dbcodec.NewKVDB(t.TempDir())
-	t.Cleanup(func() { require.NoError(t, database.Close()) })
-	bootstrap, err := hex.DecodeString(indexer.GetBootstrapPubKey())
-	require.NoError(t, err)
-	miner := []byte{2, 3}
-	view := &RpcIndexer{BaseIndexer: BaseIndexer{db: database, lastHeight: 2, utxoIndex: common.NewUTXOIndex()}}
-	view.utxoIndex.AscendMap["core:0"] = &common.AscendData{FundingUtxo: "core:0", Height: 1, Value: 5000, PubA: bootstrap, PubB: miner, BTCLucky: &common.BTCLuckyMetadata{Version: 1, BlockHeight: 1, BlockHash: chainhash.Hash{1}}}
-	result, err := view.GetBTCLuckyBlocks("", 0, 20)
-	require.NoError(t, err)
-	require.Len(t, result.Items, 1)
-	require.Equal(t, hex.EncodeToString(miner), result.Items[0].ServicePubKey)
 }
