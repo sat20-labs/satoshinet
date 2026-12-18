@@ -2,18 +2,21 @@
 
 The public contract registry retains the complete RGB11 ContractID. Public
 Transcend uses `rgb11:f:<normalized_ticker>@<contract_id_suffix>` in its signed
-deployment content, contract path, and SatoshiNet deposit Anchor. The suffix is
-the last four characters of the canonical 64-character lowercase hexadecimal
-ContractID. Leading zeros are retained. Where a name is required, the Bitcoin
-RGB wallet uses the same short format. Proofs and public contract lookup
-retain the full ContractID separately.
+deployment content, contract path, and SatoshiNet deposit Anchor. The suffix
+takes the last four ASCII letters or digits in the official RGB ContractID
+payload, preserving case and order. The scan excludes the `rgb:` prefix,
+group separators, `_`, and `~`. A payload with fewer than four eligible
+characters remains a valid RGB identifier and cannot receive a new SAT20
+short name. The Bitcoin RGB wallet, Core registration and Anchor verification
+share one function for the complete `AssetName`. Proofs and public contract
+lookup retain the full ContractID separately.
 
 ## DKVS records
 
 | Path | Value |
 | --- | --- |
 | `/contract/rgb11/<contract_id>` | Version byte `1` and a CompactSize-prefixed standard public RGB contract file. |
-| `/contract/rgb11-name/<normalized_ticker>/<contract_id_suffix>` | Version byte `1` and the 32-byte full ContractID. |
+| `/contract/rgb11-name/<normalized_ticker>/<hex_encoded_suffix>` | Version byte `1` and the 32-byte full ContractID. |
 | `/contract/evm/source/<contract_address>` | EVM source record managed by the EVM source verifier. |
 
 The Core authority signs the RGB records. The storage envelope has `TTL=0`,
@@ -24,6 +27,10 @@ back the matching claim from the same registry, Core signs and publishes
 with the same value can complete a previously committed claim. Two full
 ContractIDs producing the same short ticker conflict at the immutable key.
 Generic wallet DKVS writes and deletes cannot alter either record.
+
+The short-name key encodes the four suffix bytes as eight lowercase
+hexadecimal digits. Previous public records can be verified under their
+original signed key for registry reads. New claims use the encoded key.
 
 ## Registration and deployment
 
@@ -44,9 +51,10 @@ public Anchor credits zero sats on SatoshiNet.
 SatoshiNet ticker, holder, and named UTXO queries take the canonical short
 asset name. The `/v3/tick/info/:ticker` response exposes the on-chain name in
 `name` and `displayname`. It includes a separate `contract_id` when the node
-can verify the signed DKVS name binding. Raw transaction history is unchanged.
+can verify the signed DKVS name binding. Clients use this returned name and
+the full ContractID for identity checks.
 
 For `TRGB241`, the full ContractID
 `8650c89a895329747b8140166be3296432e8c0205a2ac838e097d154c53f0e8a`
-yields `rgb11:f:trgb241@0e8a`. A full hexadecimal ID is not accepted in the
-ticker field.
+yields `rgb11:f:trgb241@UDoo` and key suffix `55446f6f`. The ticker field
+requires the short asset name.
