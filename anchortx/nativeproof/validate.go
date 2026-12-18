@@ -44,8 +44,8 @@ type Source struct {
 	VerifyName     func(*wire.DKVSRecord, string) (string, error)
 }
 
-// Result contains the full ContractID separately from Asset.Name, which always
-// uses the canonical short ticker. A local proof derives the name from genesis
+// Result contains the full ContractID separately from Asset.Name. A local
+// proof derives the name from genesis
 // without proving public registration. The amount is the full source amount
 // with its genesis precision, and BindingSat is always zero. Only Mode Current
 // establishes current source ownership; no mode authorizes replay by itself.
@@ -102,15 +102,15 @@ func Validate(raw []byte, source Source, resolver consignment.BitcoinResolver, m
 	if err != nil {
 		return nil, err
 	}
-	ticker := RGB11ShortTicker(metadata.Ticker, contractID)
-	if ticker[0] == '@' || claim.Name.Ticker != ticker {
+	name := RGB11AssetName(metadata.Ticker, indexer.ASSET_TYPE_FT, contractID)
+	if claim.Name != name {
 		return nil, fmt.Errorf("native asset identity does not match the canonical RGB11 name")
 	}
 	if source.VerifyName != nil {
 		if proof.NameRecord == nil {
 			return nil, fmt.Errorf("RGB11 name binding is required")
 		}
-		registeredID, err := source.VerifyName(proof.NameRecord, ticker)
+		registeredID, err := source.VerifyName(proof.NameRecord, name.Ticker)
 		if err != nil || registeredID != hex.EncodeToString(contractID[:]) || source.Value != 0 {
 			return nil, fmt.Errorf("invalid public RGB11 name binding or Anchor value")
 		}
@@ -196,9 +196,36 @@ func Validate(raw []byte, source Source, resolver consignment.BitcoinResolver, m
 
 const RGB11SuffixLen = 4
 
-// RGB11ShortTicker uses the last four hexadecimal digits of the Contract ID.
+// RGB11AssetName builds the complete SAT20 name from verified RGB11 genesis
+// metadata, the allocation type and full Contract ID. A sparse ID has no name.
+func RGB11AssetName(ticker, assetType string, id [32]byte) indexer.AssetName {
+	base := RGB11BaseTicker(ticker)
+	if base == "" {
+		return indexer.AssetName{}
+	}
+	text := strings.TrimPrefix(consensus.ContractID(id).String(), "rgb:")
+	var suffix [RGB11SuffixLen]byte
+	remaining := len(suffix)
+	for i := len(text) - 1; i >= 0; i-- {
+		if !RGB11NameChar(text[i]) {
+			continue
+		}
+		remaining--
+		suffix[remaining] = text[i]
+		if remaining == 0 {
+			return indexer.AssetName{Protocol: ProtocolRGB11, Type: assetType, Ticker: base + "@" + string(suffix[:])}
+		}
+	}
+	return indexer.AssetName{}
+}
+
+func RGB11NameChar(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// RGB11ShortTicker returns only the ticker component of RGB11AssetName.
 func RGB11ShortTicker(ticker string, id [32]byte) string {
-	return RGB11BaseTicker(ticker) + "@" + hex.EncodeToString(id[len(id)-RGB11SuffixLen/2:])
+	return RGB11AssetName(ticker, indexer.ASSET_TYPE_FT, id).Ticker
 }
 
 // RGB11BaseTicker canonicalizes the human-readable part of a chain name.

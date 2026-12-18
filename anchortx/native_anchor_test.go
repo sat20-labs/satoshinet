@@ -2,6 +2,7 @@ package anchortx
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -15,7 +16,9 @@ import (
 	btcscript "github.com/btcsuite/btcd/txscript"
 	btcwire "github.com/btcsuite/btcd/wire"
 	indexer "github.com/sat20-labs/indexer/common"
+	indexerdb "github.com/sat20-labs/indexer/indexer/db"
 	indexerwire "github.com/sat20-labs/indexer/rpcserver/wire"
+	"github.com/sat20-labs/rgb11/baid64"
 	"github.com/sat20-labs/rgb11/consensus"
 	"github.com/sat20-labs/rgb11/consignment"
 	"github.com/sat20-labs/rgb11/issuance"
@@ -23,6 +26,7 @@ import (
 	"github.com/sat20-labs/rgb11/seals"
 	"github.com/sat20-labs/rgb11/strict_types"
 	"github.com/sat20-labs/satoshinet/anchortx/nativeproof"
+	"github.com/sat20-labs/satoshinet/btcec"
 	"github.com/sat20-labs/satoshinet/btcec/ecdsa"
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -66,10 +70,22 @@ func nativeAnchor(t *testing.T, named, legacy bool) (*wire.MsgTx, *nativeAnchorF
 	return nativeAnchorWithFunding(t, named, legacy, false, nil)
 }
 
+func fixtureRegistryCore(t *testing.T) *btcec.PrivateKey {
+	t.Helper()
+	return testAnchorKeyFromMnemonic(t, "uniform bulb body vital later special era tourist build chief devote annual", 0)
+}
+
+func withTestnetRegistry(t *testing.T) {
+	t.Helper()
+	chain, testing := indexer.CHAIN, indexer.ENABLE_TESTING
+	indexer.CHAIN, indexer.ENABLE_TESTING = "testnet", false
+	t.Cleanup(func() { indexer.CHAIN, indexer.ENABLE_TESTING = chain, testing })
+}
+
 func nativeAnchorWithFunding(t *testing.T, named, legacy, public bool, coinbaseScript []byte) (*wire.MsgTx, *nativeAnchorFacts) {
 	t.Helper()
 	core, peer := testAnchorKeys(t)
-	registryCore := testAnchorKeyFromMnemonic(t, "uniform bulb body vital later special era tourist build chief devote annual", 0)
+	registryCore := fixtureRegistryCore(t)
 	if public {
 		peer = registryCore
 	}
@@ -97,7 +113,7 @@ func nativeAnchorWithFunding(t *testing.T, named, legacy, public bool, coinbaseS
 	ticker, err := dkvs.RGB11NameTicker("NAT", fullID)
 	require.NoError(t, err)
 	if !public && coinbaseScript == nil {
-		require.Equal(t, "nat@fabd", ticker)
+		require.Equal(t, nativeproof.RGB11AssetName("NAT", indexer.ASSET_TYPE_FT, id).Ticker, ticker)
 	}
 	assetTicker := ticker
 	if legacy {
@@ -172,6 +188,7 @@ func TestNativeAnchorAdmissionAndHistoricalReplay(t *testing.T) {
 	info, err := CheckAnchorTxValid(tx, true, false)
 	require.NoError(t, err)
 	require.Equal(t, tx.TxOut[0].Assets, info.TxAssets)
+	require.Zero(t, info.TxAssets[0].Amount.Cmp(indexer.NewDecimalWithScale(12_345, 2)))
 	require.Zero(t, info.Value, "the BTC carrier remains on L1 for a native asset-only mapping")
 	_, err = CheckAnchorPkScript(tx.TxIn[0].SignatureScript, false, tx.TxOut, true)
 	require.ErrorContains(t, err, "complete native anchor proof")
@@ -188,6 +205,94 @@ func TestNativeAnchorAdmissionAndHistoricalReplay(t *testing.T) {
 	facts.archived = true
 	_, err = CheckAnchorTxValid(tx, false, false)
 	require.Error(t, err)
+}
+
+func TestRGB11StoredNameUsesOriginalSignedKey(t *testing.T) {
+	withTestnetRegistry(t)
+	core := fixtureRegistryCore(t)
+	id := [32]byte{29: 0x31, 30: 0x0e, 31: 0x53}
+	fullID := hex.EncodeToString(id[:])
+	value, err := dkvs.RGB11NameValue(fullID)
+	require.NoError(t, err)
+	old, err := dkvs.NewRecord("/contract/rgb11-name/qan17t9/0e53", value, core.PubKey().SerializeCompressed(),
+		dkvs.RecordOptions{Seq: dkvs.RGB11NameProofSeq, IssueHeight: 10})
+	require.NoError(t, err)
+	hash := dkvs.SigningHash(old)
+	old.Signature = ecdsa.Sign(core, hash[:]).Serialize()
+	name, ok := dkvs.StoredRGB11NameFromKey(old.Key)
+	require.True(t, ok)
+	require.Equal(t, "qan17t9@0e53", name)
+	read, err := dkvs.VerifyStoredRGB11Name(old, name)
+	require.NoError(t, err)
+	require.Equal(t, fullID, read)
+	_, err = dkvs.VerifyRGB11NameRecord(old, name)
+	require.Error(t, err)
+	current, err := dkvs.RGB11NameTicker("QAN17T9", fullID)
+	require.NoError(t, err)
+	rekeyed := *old
+	rekeyed.Key, err = dkvs.RGB11NameKey(current)
+	require.NoError(t, err)
+	_, err = dkvs.VerifyStoredRGB11Name(&rekeyed, current)
+	require.Error(t, err)
+	indexer.CHAIN = "mainnet"
+	_, err = dkvs.VerifyStoredRGB11Name(old, name)
+	require.ErrorIs(t, err, dkvs.ErrInvalidRecord)
+}
+
+func TestRGB11FilteredNameRegistrationIsImmutable(t *testing.T) {
+	withTestnetRegistry(t)
+	core := fixtureRegistryCore(t)
+	pubkey := core.PubKey().SerializeCompressed()
+	encoding := base64.NewEncoding(baid64.Alphabet).WithPadding(base64.NoPadding)
+	database := indexerdb.NewKVDB(t.TempDir())
+	t.Cleanup(func() { _ = database.Close() })
+	store := dkvs.New(database, dkvs.Config{
+		EndpointID: "rgb11-collision-fixture", CurrentHeight: func() uint64 { return 10 },
+		SystemVerifier: dkvs.StaticSystemVerifier{Keys: [][]byte{pubkey}},
+	})
+	record := func(tail string, seq uint64) (*wire.DKVSRecord, string) {
+		t.Helper()
+		raw, err := encoding.Strict().DecodeString(strings.Repeat("Z", 43-len(tail)) + tail)
+		require.NoError(t, err)
+		id := hex.EncodeToString(raw)
+		name, err := dkvs.RGB11NameTicker("TWIN", id)
+		require.NoError(t, err)
+		require.Equal(t, "twin@A1bE", name)
+		key, err := dkvs.RGB11NameKey(name)
+		require.NoError(t, err)
+		value, err := dkvs.RGB11NameValue(id)
+		require.NoError(t, err)
+		signed, err := dkvs.NewRecord(key, value, pubkey, dkvs.RecordOptions{Seq: seq, IssueHeight: 10})
+		require.NoError(t, err)
+		digest := dkvs.SigningHash(signed)
+		signed.Signature = ecdsa.Sign(core, digest[:]).Serialize()
+		verified, err := dkvs.VerifyRGB11NameRecord(signed, name)
+		require.NoError(t, err)
+		require.Equal(t, id, verified)
+		return signed, id
+	}
+	claim, first := record("A1_~bE", dkvs.RGB11NameClaimSeq)
+	changed, err := store.PutInternalContract(claim)
+	require.NoError(t, err)
+	require.True(t, changed)
+	proof, _ := record("A1_~bE", dkvs.RGB11NameProofSeq)
+	changed, err = store.PutInternalContract(proof)
+	require.NoError(t, err)
+	require.True(t, changed)
+	changed, err = store.PutInternalContract(proof)
+	require.NoError(t, err)
+	require.False(t, changed)
+	other, second := record("WZA1bE", dkvs.RGB11NameClaimSeq)
+	require.NotEqual(t, first, second)
+	require.Equal(t, proof.Key, other.Key)
+	changed, err = store.PutInternalContract(other)
+	require.ErrorIs(t, err, dkvs.ErrWriteConflict)
+	require.False(t, changed)
+	stored, err := store.Get(proof.Key)
+	require.NoError(t, err)
+	id, err := dkvs.VerifyRGB11Name(stored, "twin@A1bE")
+	require.NoError(t, err)
+	require.Equal(t, first, id)
 }
 
 func TestPublicNativeAnchorUsesVerifiedBitcoinSource(t *testing.T) {
