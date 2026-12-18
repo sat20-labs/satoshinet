@@ -203,7 +203,7 @@ func checkNativeXAPTransparentFeeVectors(tx *wire.MsgTx, previous []*wire.TxOut,
 		if !matches(baskets.outputs[i], out) {
 			return 0, nil, ruleError(ErrBadFees, "native XAP fee output basket mismatch")
 		}
-		if txscript.IsUnspendable(out.PkScript) && !exportT {
+		if txscript.IsUnspendable(out.PkScript) && !exportT && !(i == 0 && txscript.NativeTBurn(tx)) {
 			if len(baskets.outputs[i]) != 0 || len(out.Assets) != 0 || out.SAssets != nil {
 				return 0, nil, ruleError(ErrBadFees, "ordinary native XAP transfer cannot export or burn assets")
 			}

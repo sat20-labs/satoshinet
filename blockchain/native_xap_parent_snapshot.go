@@ -1,6 +1,7 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
@@ -214,6 +215,23 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 				!slices.Equal(arrival.deployments, record.deployments) {
 				return fail("native XAP Anchor predecessor lacks matching mature source evidence")
 			}
+			// Plan A records the individual virtual outpoint. The actual
+			// R:0, script and canonical birth above must match that owner.
+			if b.plan.supportsItem(msg) {
+				if arrival.planKey == "" || id.Index != 0 {
+					return fail("native T registration lacks a source outpoint")
+				}
+				info, err := dbFetchAnchorTxInfo(dbTx, arrival.planKey)
+				if err != nil {
+					return nil, err
+				}
+				if info == nil || info.AnchorTxid != id.Hash.String() || !bytes.Equal(info.WitnessScript, msg.TxIn[0].SignatureScript) {
+					return fail("native T registration differs from its source owner")
+				}
+				delete(arrivals, id)
+				records = append(records, record)
+				continue
+			}
 			// The supplied mature source record is not a substitute for the
 			// node's own committed registration and bonded-input ownership.
 			plan, found := receiptPlans[owner.hash]
@@ -236,6 +254,9 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 		} else {
 			if registered {
 				return fail("native XAP local predecessor cannot use an Anchor receipt")
+			}
+			if out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeFull {
+				record.fullBirth = msg
 			}
 			shape, err := checkNativeSpendShape(birth, slots)
 			if err != nil || !shape.local[id.Index] {

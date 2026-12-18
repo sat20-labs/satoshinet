@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // NativeXAPSemiSpendProofSize is the existing compact BN254 proof width
@@ -166,13 +167,58 @@ func nativeXAPSemiSpendFramedSize(witnessLen int) int {
 	return witnessLen + VarIntSerializeSize(uint64(witnessLen))
 }
 
+// IsNativeFAllocation identifies a local payment from ordinary P2TR
+// inputs. Its T/C/M prefix (including change) precedes every F receipt.
+// A possible sat refund comes last. Unsigned Base is used while signing.
+func (tx *MsgTx) IsNativeFAllocation() bool {
+	if !xwire.NativeFEnabled || tx == nil || !tx.IsNativeXAP() || tx.LockTime != 0 || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 || len(tx.TxIn) == 1 && len(tx.TxOut) == 1 {
+		return false
+	}
+	for _, in := range tx.TxIn {
+		if in == nil || in.Sequence != MaxTxInSequenceNum || len(in.SignatureScript) != 0 || len(in.Witness) > 0 && !isNativeXAPSemiSpendStack(in.Witness) {
+			return false
+		}
+	}
+	full := false
+	for i, out := range tx.TxOut {
+		if out == nil {
+			return false
+		}
+		if out.Value != 0 {
+			if !full || out.Value < 0 || i != len(tx.TxOut)-1 || out.SAssets != nil || len(out.Assets) != 0 || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+				return false
+			}
+			continue
+		}
+		if h := out.SAssets; h != nil && h.Mode == PrivacyModeFull {
+			if _, err := ExtractNativeXAPFullLock(out.PkScript); err != nil || len(out.Assets) != 0 || out.IsFCExitReturn() {
+				return false
+			}
+			full = true
+			continue
+		}
+		if full || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
+			return false
+		}
+		if h := out.SAssets; h != nil {
+			if len(out.Assets) > 0 || h.Mode != PrivacyModeSemi || h.IsProofAnchor() || h.IsSemiReturn() {
+				return false
+			}
+		} else if len(out.Assets) == 0 {
+			return false
+		}
+	}
+	return full
+}
+
 func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) bool {
 	if !tx.IsNativeXAP() || tx.nativeXAP.context != expected || len(tx.TxIn) != count {
 		return false
 	}
+	allocation := tx.IsNativeFAllocation()
 	for i, out := range tx.TxOut {
-		if out == nil || out.SAssets != nil && out.SAssets.Mode != PrivacyModeSemi &&
-			!(i == 0 && nativeFundedFOutputs(tx)) {
+		if out == nil || out.SAssets != nil && out.SAssets.Mode != PrivacyModeSemi && !allocation &&
+			!((i < len(tx.TxOut)-1 || len(tx.TxOut) == 1) && nativeFundedFOutputs(tx)) && !(i == 1 && nativeFExitChange(tx)) {
 			return false
 		}
 	}
@@ -189,9 +235,92 @@ func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) b
 	return true
 }
 
+// An F to T, C or M departure can have a single local F return. Only a
+// full authorization tag may use this ordering in the semi-spend frame.
+func nativeFExitChange(tx *MsgTx) bool {
+	if !xwire.NativeFEnabled || len(tx.TxIn) != 1 || len(tx.TxOut) != 2 {
+		return false
+	}
+	pay, back := tx.TxOut[0], tx.TxOut[1]
+	if pay == nil || pay.Value != 0 ||
+		back == nil || back.Value != 0 || len(back.Assets) != 0 || back.SAssets == nil || back.SAssets.Mode != PrivacyModeFull {
+		return false
+	}
+	parse := xwire.ParsePaymentD3Script
+	if pay.SAssets != nil {
+		if len(pay.Assets) != 0 || pay.SAssets.Mode != PrivacyModeSemi {
+			return false
+		}
+		if pay.SAssets.NativeTicker() != "" {
+			if len(pay.SAssets.Recovery) != 64 || !back.IsFCExitReturn() {
+				return false
+			}
+			_, _, err := parse(pay.PkScript)
+			return err == nil
+		}
+		parse = xwire.ParseSemiD3Script
+	} else if len(pay.Assets) != 1 {
+		return false
+	}
+	if _, _, err := parse(pay.PkScript); err != nil || back.IsFCExitReturn() {
+		return false
+	}
+	_, err := ExtractNativeXAPFullLock(back.PkScript)
+	return err == nil
+}
+
 func nativeFundedFOutputs(tx *MsgTx) bool {
-	return len(tx.TxIn) == 2 && len(tx.TxOut) == 2 && tx.TxOut[0] != nil && tx.TxOut[1] != nil &&
-		tx.TxOut[0].SAssets != nil && tx.TxOut[0].SAssets.Mode == PrivacyModeFull && tx.TxOut[1].SAssets == nil
+	if xwire.NativeFEnabled && len(tx.TxIn) == 2 && len(tx.TxOut) == 1 {
+		out := tx.TxOut[0]
+		if out == nil || out.Value != 0 || len(out.Assets) != 0 || out.SAssets == nil || out.SAssets.Mode != PrivacyModeFull {
+			return false
+		}
+		_, err := ExtractNativeXAPFullLock(out.PkScript)
+		return err == nil
+	}
+	if len(tx.TxIn) == 2 && xwire.HasPaidFChange(tx.TxOut) {
+		return true
+	}
+	n := len(tx.TxOut)
+	if xwire.NativeFEnabled && (n == len(tx.TxIn)+1 || n == 2 && len(tx.TxIn) == 2) && (n == 2 || n == 3) {
+		back, pay := tx.TxOut[0], tx.TxOut[1]
+		if back == nil || back.SAssets == nil || back.SAssets.Mode != PrivacyModeFull || pay == nil ||
+			n == 3 && (tx.TxOut[2] == nil || tx.TxOut[2].SAssets != nil) {
+			return false
+		}
+		if pay.SAssets == nil || pay.SAssets.Mode == PrivacyModeSemi {
+			return pay.Value == 0 && xwire.IsNativeXAPP2TRScript(pay.PkScript) &&
+				(pay.SAssets == nil && len(pay.Assets) > 0 || pay.SAssets != nil && !pay.SAssets.IsProofAnchor() && len(pay.Assets) == 0)
+		}
+	}
+	if len(tx.TxIn) != 2 || n != 2 && !(xwire.NativeFEnabled && n == 3) || tx.TxOut[n-1] == nil || tx.TxOut[n-1].SAssets != nil {
+		return false
+	}
+	for _, out := range tx.TxOut[:n-1] {
+		if out == nil || out.SAssets == nil || out.SAssets.Mode != PrivacyModeFull {
+			return false
+		}
+	}
+	return true
+}
+
+// IsNativeFundedCreation recognizes the local F payment and T GAS
+// change, if present, for two signed T/C/M inputs. It also accepts unsigned Base
+// while preparing both signatures. The actual UTXOs select the proof.
+func (tx *MsgTx) IsNativeFundedCreation() bool {
+	if !xwire.NativeFEnabled || tx == nil || len(tx.TxIn) != 2 || len(tx.TxOut) > 2 && !xwire.HasPaidFChange(tx.TxOut) || !nativeFundedFOutputs(tx) {
+		return false
+	}
+	for _, in := range tx.TxIn {
+		if in == nil || len(in.Witness) > 0 && !isNativeXAPSemiSpendStack(in.Witness) {
+			return false
+		}
+	}
+	if len(tx.TxOut) == 1 || xwire.HasPaidFChange(tx.TxOut) {
+		return true
+	}
+	pay, back := tx.TxOut[0], tx.TxOut[1]
+	return pay.Value == 0 && len(pay.Assets) == 0 && back.Value == 0 && len(back.Assets) == 1 && back.Assets[0].Name.Ticker == "gas" && xwire.IsNativeXAPP2TRScript(back.PkScript)
 }
 
 func isNativeXAPSemiSpendStack(stack TxWitness) bool {
@@ -247,7 +376,12 @@ func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 			return ErrInvalidNativeXAPFrame
 		}
 	}
-	if fullTags > 1 || nativeFundedFOutputs(tx) && fullTags != 1 {
+	// All inputs for this layout carry ordinary signatures.
+	if tx.IsNativeFAllocation() {
+		return nil
+	}
+	// A funded F spend uses one tag. Ordinary creation uses signatures.
+	if fullTags > 1 || len(tx.TxIn) == 2 && len(tx.TxOut) == 1 && nativeFundedFOutputs(tx) && fullTags != 0 || nativeFExitChange(tx) && fullTags != 1 || nativeFundedFOutputs(tx) && fullTags == 0 && !tx.IsNativeFundedCreation() {
 		return ErrInvalidNativeXAPFrame
 	}
 	return nil

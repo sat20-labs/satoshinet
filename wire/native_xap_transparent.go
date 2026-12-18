@@ -284,6 +284,17 @@ func checkNativeXAPCommonAnchor(prefix NativeXAPBasePrefix, outputs []*TxOut, sy
 	if !known {
 		return ErrInvalidNativeXAPFrame
 	}
+	// An H:n F registration carries a reference, not a full basket lock.
+	// AnchorSourceTag above has validated the source and item ordinal.
+	if outputs[0].IsFAnchor() {
+		if len(outputs) != 1 || len(prefix.Inputs[0].SignatureScript) <= nativeXAPAscendScriptSize ||
+			family != nativeXAPBitcoin && family != nativeXAPEthereum || syntax.basketSlot != nil ||
+			syntax.semiSlot != nil || syntax.tAnchor || !syntax.stock && syntax.fullSlot == nil ||
+			syntax.fullSlot != nil && outputs[0].SAssets.SpendChain != uint32(*syntax.fullSlot) {
+			return ErrInvalidNativeXAPFrame
+		}
+		return nil
+	}
 	if syntax.basketSlot != nil || family == nativeXAPBitcoin && syntax.stock {
 		if family != nativeXAPBitcoin {
 			return ErrInvalidNativeXAPFrame

@@ -46,6 +46,8 @@ type nativeXAPDeploymentRef struct {
 }
 
 type nativeXAPAcceptedPrevious struct {
+	fullBirth   *wire.MsgTx // in-memory reference to the verified archived F parent
+	planKey     string      // Only for a source-verified P:n on this native parent.
 	original    nativeXAPOriginal
 	output      wire.TxOut               // complete actual T/M/F SatoshiNet output
 	deployments []nativeXAPDeploymentRef // exact public basket order; private identities are proven, not exposed

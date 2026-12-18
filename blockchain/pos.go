@@ -137,9 +137,16 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 	if err := b.waitForDirectTipReadiness(block); err != nil {
 		return nil, err
 	}
-	xap, err := b.prepareDevXAPBlock(block, BFNoPoWCheck, true)
-	if err != nil {
-		return nil, err
+	// A canonical registration already consumed its source. Only the
+	// locked branch below may return it, after comparing witnessed bytes.
+	var xap *devXAPCombinedBlock
+	storedItem := b.plan.itemProposal(block.MsgBlock()) && b.MainChainHasBlock(block.Hash())
+	if !storedItem {
+		var err error
+		xap, err = b.prepareDevXAPBlock(block, BFNoPoWCheck, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
@@ -163,6 +170,9 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 			return nil, err
 		}
 		return stored, nil
+	}
+	if storedItem {
+		return nil, ErrDevXAPCombinedUnavailable
 	}
 	if !b.directTipReadinessLocked(block) {
 		return nil, fmt.Errorf("parent index changed during approval")
@@ -205,6 +215,10 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 			b.releaseContractPostState(block.Hash())
 			return nil, err
 		}
+		if err := b.plan.current(block.MsgBlock(), tip.height+1); err != nil {
+			b.releaseContractPostState(block.Hash())
+			return nil, err
+		}
 		sig, err := sign(scommon.POSApprovalMessage(b.chainParams.Net, block.Height(), *block.Hash()))
 		if err != nil {
 			b.releaseContractPostState(block.Hash())
@@ -213,6 +227,10 @@ func (b *BlockChain) ApprovePOSBlock(candidate *wire.MsgBlock, bootstrap string,
 		block.MsgBlock().Transactions[0].TxIn[0].Witness = append(block.MsgBlock().Transactions[0].TxIn[0].Witness[:1], sig)
 		// Use a fresh wrapper so cached witness bytes/weight from precheck are gone.
 		block = btcutil.NewBlock(block.MsgBlock())
+	}
+	if err := b.plan.current(block.MsgBlock(), tip.height+1); err != nil {
+		b.releaseContractPostState(block.Hash())
+		return nil, err
 	}
 	main, orphan, err := b.processBlockLocked(block, BFNone, xap)
 	if err != nil {

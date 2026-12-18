@@ -571,6 +571,10 @@ func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includ
 	// ensure the transaction is not a duplicate transaction (paying the
 	// same value to the same public key address would otherwise be an
 	// identical transaction for block version 1).
+	commitment, err := g.planOutput(best.Hash, nextBlockHeight)
+	if err != nil {
+		return nil, err
+	}
 	extraNonce := uint64(0)
 	coinbaseScript, err := g.standardCoinbaseScript(nextBlockHeight, extraNonce)
 	if err != nil {
@@ -581,6 +585,9 @@ func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includ
 	if err != nil {
 		return nil, err
 	}
+	if commitment != nil {
+		coinbaseTx.MsgTx().AddTxOut(commitment)
+	}
 	coinbaseSigOpCost := int64(blockchain.CountSigOps(coinbaseTx)) * blockchain.WitnessScaleFactor
 
 	// Get the current source transactions and create a priority queue to
@@ -590,7 +597,7 @@ func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includ
 	// choose the initial sort order for the priority queue based on whether
 	// or not there is an area allocated for high-priority transactions.
 	sourceTxns := g.txSource.MiningDescs()
-	if len(sourceTxns) == 0 {
+	if len(sourceTxns) == 0 && commitment == nil {
 		// No any tx in pool
 		err := fmt.Errorf("no any new tx in mempool")
 		return nil, err
@@ -604,7 +611,7 @@ func (g *BlkTmplGenerator) newBlockTemplate(payToAddress btcutil.Address, includ
 	// avoided.
 	blockTxns := make([]*btcutil.Tx, 0, len(sourceTxns))
 	blockTxns = append(blockTxns, coinbaseTx)
-	blockUtxos := blockchain.NewUtxoViewpoint()
+	blockUtxos := g.planView()
 	blockUtxos.SetBestHash(&best.Hash)
 
 	// dependers is used to track transactions which depend on another
@@ -637,6 +644,12 @@ mempoolLoop:
 		// A block can't have more than one coinbase or contain
 		// non-finalized transactions.
 		tx := txDesc.Tx
+		if planLocator(tx.MsgTx()) {
+			if includeDevXAP && g.chainParams.Net == wire.RegNet {
+				devXAPRegistrations = append(devXAPRegistrations, tx)
+			}
+			continue
+		}
 		_, ethAnchor := common.DevETHXAPAscendHint(tx.MsgTx())
 		_, btcAnchor := common.DevBTCXAPAscendHint(tx.MsgTx())
 		nativeAnchor := ethAnchor || btcAnchor && tx.MsgTx().IsNativeXAP()
@@ -1074,11 +1087,11 @@ mempoolLoop:
 		txSigOpCosts = append(txSigOpCosts, resultTxSigOps...)
 	}
 
-	// This development miner selects at most one R per template and
-	// bounds source retries. Individual failures leave no poisoned host
-	// entry in the local pool and do not block other candidates or normal
-	// work. Block validation below still checks the actual final slot.
+	// The account relay returns a conflict key per verified source P:n.
+	// Independent registrations can share a block. Keep the old host
+	// registration path separate, including its single-candidate policy.
 	var selectedDevXAP *btcutil.Tx
+	var selectedItems map[chainhash.Hash]bool
 	devProbes := 0
 	for _, tx := range devXAPRegistrations {
 		txWeight := uint32(blockchain.GetTransactionWeight(tx))
@@ -1088,16 +1101,23 @@ mempoolLoop:
 			blockSigOpCost+sigOpCost > blockchain.MaxBlockSigOpsCost {
 			continue
 		}
-		if devProbes == 2 {
-			break
+		item := planLocator(tx.MsgTx())
+		if !item {
+			if len(selectedItems) != 0 || devProbes == 2 {
+				continue
+			}
+			devProbes++
 		}
-		devProbes++
 		p, err := g.chain.PrepareDevXAPCombinedRelay(tx)
 		if g.chain.BestSnapshot().Hash != best.Hash {
 			return nil, blockchain.ErrDevXAPCombinedUnavailable
 		}
+		var key chainhash.Hash
 		if err == nil {
-			_, _, err = p.Check(tx)
+			key, _, err = p.Check(tx)
+			if err == nil && (planWaiting(p) || item && selectedItems[key]) {
+				continue
+			}
 		}
 		if err != nil {
 			if !blockchain.IsDevXAPCombinedValidationError(err) {
@@ -1132,10 +1152,16 @@ mempoolLoop:
 		blockSigOpCost += sigOpCost
 		txFees = slices.Insert(txFees, slot, 0)
 		txSigOpCosts = slices.Insert(txSigOpCosts, slot, sigOpCost)
-		break
+		if !item {
+			break
+		}
+		if selectedItems == nil {
+			selectedItems = make(map[chainhash.Hash]bool)
+		}
+		selectedItems[key] = true
 	}
 
-	if len(blockTxns) <= 1 {
+	if len(blockTxns) <= 1 && commitment == nil {
 		// No transactions fit
 		err := fmt.Errorf("no any new tx need to be mining")
 		return nil, err
@@ -1199,10 +1225,15 @@ mempoolLoop:
 	block := btcutil.NewBlock(&msgBlock)
 	block.SetHeight(nextBlockHeight)
 	if err := g.chain.CheckConnectBlockTemplate(block); err != nil {
-		if selectedDevXAP != nil && blockchain.ShouldDiscardDevXAPCombined(err) &&
+		// A block-level error cannot identify a stale member of a batch.
+		if selectedDevXAP != nil && len(selectedItems) <= 1 && blockchain.ShouldDiscardDevXAPCombined(err) &&
 			g.chain.BestSnapshot().Hash == best.Hash {
 			g.dropDevXAPTemplateTx(selectedDevXAP)
 		}
+		return nil, err
+	}
+
+	if err := g.checkPlan(&msgBlock); err != nil {
 		return nil, err
 	}
 
@@ -1237,7 +1268,7 @@ func (g *BlkTmplGenerator) DiscardDevXAPTemplateRegistrations(block *wire.MsgBlo
 	for _, tx := range block.Transactions {
 		_, ethAnchor := common.DevETHXAPAscendHint(tx)
 		_, btcAnchor := common.DevBTCXAPAscendHint(tx)
-		if ethAnchor || btcAnchor && tx.IsNativeXAP() || g.chain.DevXAPCombinedEnabled() &&
+		if planLocator(tx) || ethAnchor || btcAnchor && tx.IsNativeXAP() || g.chain.DevXAPCombinedEnabled() &&
 			(common.IsDevBTCETHCombinedMetadata(tx) || common.IsDevETHBTCCombinedMetadata(tx)) {
 			g.dropDevXAPTemplateTx(btcutil.NewTx(tx))
 			discarded = true

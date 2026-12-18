@@ -17,6 +17,8 @@ type devXAPPoolKey struct {
 	host   chainhash.Hash
 }
 
+const planItemFamily = 0xff
+
 func devPoolHost(tx *wire.MsgTx) (devXAPPoolKey, bool) {
 	if host, ok := scommon.DevETHXAPAscendHint(tx); ok {
 		return devXAPPoolKey{family: byte(scommon.DevXAPETHChain >> 8), host: host}, true
@@ -39,7 +41,7 @@ func (mp *TxPool) isDevXAPCombinedCandidate(tx *btcutil.Tx) bool {
 		return false
 	}
 	_, eth := scommon.DevETHXAPAscendHint(tx.MsgTx())
-	return eth || scommon.HasDevXAPCombinedHint(tx.MsgTx())
+	return eth || planLocator(tx.MsgTx()) || scommon.HasDevXAPCombinedHint(tx.MsgTx())
 }
 
 // checkOrAcceptDevXAPCombined uses the normal transaction pool and relay APIs,
@@ -73,10 +75,16 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 		return nil, nil, err
 	}
 	key, ok := devPoolHost(tx.MsgTx())
+	if planLocator(tx.MsgTx()) {
+		key, ok = devXAPPoolKey{family: planItemFamily, host: host}, true
+	}
 	if !ok || key.host != host {
 		return nil, nil, blockchain.ErrDevXAPCombinedUnavailable
 	}
 	if mp.haveTransaction(hash) || mp.devXAPByHost[key] != (chainhash.Hash{}) {
+		if key.family == planItemFamily {
+			return nil, nil, txRuleError(wire.RejectDuplicate, "source P:n already has a pending XAP registration")
+		}
 		return nil, nil, txRuleError(wire.RejectDuplicate, "host already has a pending XAP registration")
 	}
 	result := &MempoolAcceptResult{TxSize: GetTxVirtualSize(tx), bestHeight: height}
@@ -105,7 +113,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 // RemoveStaleDevXAPCombined removes only the pool occurrence a template
 // observed, not a newer source-checked admission with the same transaction ID.
 func (mp *TxPool) RemoveStaleDevXAPCombined(observed *wire.MsgTx) {
-	if _, ok := devPoolHost(observed); mp.cfg.PrepareDevXAPCombined == nil || !ok {
+	if _, ok := devPoolHost(observed); mp.cfg.PrepareDevXAPCombined == nil || !ok && !planLocator(observed) {
 		return
 	}
 	id := observed.TxHash()

@@ -377,6 +377,9 @@ func (b *BlockChain) checkDevBTCNativeMDBScope() error {
 		if bucket == nil {
 			return nil
 		}
+		if b.plan.matchesScope(bucket.Get(devBTCNativeMScopeKey)) {
+			return nil
+		}
 		if b.devBTCNativeM == nil || !bytes.Equal(bucket.Get(devBTCNativeMScopeKey), b.devBTCNativeM.dbScope()) {
 			return fmt.Errorf("native M database requires its pinned bonded-source profile; older receipts without a manifest cannot be activated")
 		}
@@ -552,6 +555,9 @@ func checkDevBTCNativeMSpendUnowned(bucket database.Bucket, universe [32]byte, m
 // The locked scratch check rejects before touching the live cache. The same
 // absence is asserted again in the DB transaction that commits the output.
 func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCombinedBlock) error {
+	if p.hasItems() {
+		return b.checkUnusedItems(p)
+	}
 	if !p.hasNativeM() {
 		return nil
 	}
@@ -626,6 +632,9 @@ func (b *BlockChain) checkDevBTCNativeMUniqueness(parent *blockNode, p *devXAPCo
 }
 
 func (b *BlockChain) dbConnectDevBTCNativeM(dbTx database.Tx, block *btcutil.Block, p *devXAPCombinedBlock) error {
+	if p.hasItems() {
+		return b.commitItems(dbTx, block, p)
+	}
 	if !p.hasNativeM() {
 		return nil
 	}

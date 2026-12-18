@@ -15,7 +15,7 @@ import (
 
 // NativeTToFPrevious projects the exact T basket and its authenticated deployments.
 func NativeTToFPrevious(ctx envelope.Context, id wire.OutPoint, prev NativeXAPPrevout) (txcore.FullNativePublicInput, error) {
-	if prev.Output == nil || len(prev.Output.Assets) != 2 {
+	if prev.Output == nil || !xwire.NativeFEnabled && len(prev.Output.Assets) != 2 {
 		return txcore.FullNativePublicInput{}, wire.ErrInvalidNativeXAPFrame
 	}
 	return nativeTransparentProofInput(ctx, id, prev)
@@ -42,13 +42,30 @@ func nativeTransparentProofInput(ctx envelope.Context, id wire.OutPoint, prev Na
 	return p, nil
 }
 
+// NativeTFPayment keeps the deployment belonging to the only asset
+// removed from the actual T predecessor after local change.
+func NativeTFPayment(ctx envelope.Context, id wire.OutPoint, prev NativeXAPPrevout, back *wire.TxOut, fee *big.Int) (txcore.FullNativePublicInput, error) {
+	p, err := nativeTransparentProofInput(ctx, id, prev)
+	if err != nil {
+		return txcore.FullNativePublicInput{}, err
+	}
+	return p.FPaymentFunding(back, fee)
+}
+
 func nativeToFSigning(tx *wire.MsgTx, ctx wire.NativeXAPContext, previous map[wire.OutPoint]NativeXAPPrevout,
 	limit int, slot byte) (*nativeXAPTaprootIngredients, error) {
-	if !tx.IsNativeXAPFullMove() || len(tx.TxOut) != 1 {
+	if !tx.IsNativeXAPFullMove() || len(tx.TxOut) != 1 && !xwire.HasFChange(tx.TxOut) {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	out := tx.TxOut[0]
-	if _, err := wire.EncodeNativeXAPFullLocalOutput(out, slot, limit); err != nil {
+	if dest, _, err := xwire.ParseFullD3Script(out.PkScript); err == nil && xwire.NativeFEnabled {
+		// The SDK constructs the D3 from its slot table. Verification
+		// checks that same mapping against the enrolled instance.
+		if ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} || byte(dest) != envelope.Regtest ||
+			out.SAssets.SpendChain == uint32(slot) || out.Value != 0 || len(out.Assets) != 0 {
+			return nil, wire.ErrInvalidNativeXAPFrame
+		}
+	} else if _, err := wire.EncodeNativeXAPFullLocalOutput(out, slot, limit); err != nil {
 		return nil, err
 	}
 	id := tx.TxIn[0].PreviousOutPoint
@@ -62,7 +79,23 @@ func nativeToFSigning(tx *wire.MsgTx, ctx wire.NativeXAPContext, previous map[wi
 		if prev.Output.SAssets.Mode != wire.PrivacyModeSemi || len(prev.Assets) != 0 {
 			return nil, wire.ErrInvalidNativeXAPFrame
 		}
+		if len(tx.TxOut) == 2 {
+			back := tx.TxOut[1]
+			if !xwire.HasFSChange(tx.TxOut) || !bytes.Equal(back.PkScript, prev.Output.PkScript) ||
+				back.SAssets.SpendChain != uint32(slot) || back.SAssets.IsNativeC() != prev.Output.SAssets.IsNativeC() {
+				return nil, wire.ErrInvalidNativeXAPFrame
+			}
+		}
 		semi = &slot
+	} else if len(tx.TxOut) == 2 {
+		_, data, _ := tx.NativeXAPFields()
+		fee, err := txcore.DecodeDevNativeFToFTxData(data)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := NativeTFPayment(envelope.Context{Universe: ctx.Universe, Chain: chain}, id, prev, tx.TxOut[1], fee); err != nil {
+			return nil, err
+		}
 	} else if _, err := NativeTToFPrevious(envelope.Context{Universe: ctx.Universe, Chain: chain}, id, prev); err != nil {
 		return nil, err
 	}
@@ -76,15 +109,15 @@ func VerifyNativeTToF(raw []byte, ctx wire.NativeXAPContext, id, witness chainha
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := NativeTToFPrevious(v.Context, outpoint, previous)
+	p, err := nativeTransparentProofInput(v.Context, outpoint, previous)
 	if err != nil {
 		return nil, nil, err
 	}
 	return verifier.VerifyNativeTToF(v, p, frame.BaseBytes(), slots, proof)
 }
 
-// VerifyNativeMToF verifies the signed Base and the independently pinned M
-// opening and F creation relation against the actual M predecessor.
+// VerifyNativeMToF checks the signed Base and F creation proof against
+// the local M or C commitment or the authenticated external C credit.
 func VerifyNativeMToF(raw []byte, ctx wire.NativeXAPContext, id, witness chainhash.Hash, v txcore.View,
 	previous NativeXAPPrevout, birth envelope.Context, ordinal uint32, slots map[byte]uint32,
 	verifier *txcore.FullNativeCreationProof, limit int) (*big.Int, *txcore.DevVerifiedNativeFOutput, error) {
@@ -92,8 +125,17 @@ func VerifyNativeMToF(raw []byte, ctx wire.NativeXAPContext, id, witness chainha
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := txcore.NativeSemiPrevious(envelope.OutPoint{Hash: envelope.TxID(outpoint.Hash), Index: outpoint.Index},
-		birth, ordinal, v.Context.Chain, slots, previous.Output, limit)
+	point := envelope.OutPoint{Hash: envelope.TxID(outpoint.Hash), Index: outpoint.Index}
+	var p txcore.SemiPrevious
+	if previous.Output.SAssets.IsProofAnchor() {
+		slot, e := xwire.ResolveChainSlot(slots, v.Context.Chain)
+		if e != nil || previous.MChain != birth.Chain || previous.MIndex != ordinal || birth.Universe != v.Context.Universe {
+			return nil, nil, wire.ErrInvalidNativeXAPFrame
+		}
+		p, err = previous.Credit.Previous(point, birth, ordinal, slot, previous.Output)
+	} else {
+		p, err = txcore.NativeSemiPrevious(point, birth, ordinal, v.Context.Chain, slots, previous.Output, limit)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,7 +163,9 @@ func verifyNativeCreateSig(raw []byte, ctx wire.NativeXAPContext, id, witness ch
 	}
 	if err := verifyNativeXAPTaprootInputs(parts); err != nil {
 		tier := "T"
-		if previous.Output.SAssets != nil {
+		if previous.Output.SAssets.IsNativeC() {
+			tier = "C"
+		} else if previous.Output.SAssets != nil {
 			tier = "M"
 		}
 		return zero, nil, nil, fmt.Errorf("native %s-to-F signature: %w", tier, err)

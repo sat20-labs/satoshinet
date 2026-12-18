@@ -7,6 +7,7 @@ import (
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/txcore"
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
@@ -43,8 +44,15 @@ type NativeXAPRegisteredAsset struct {
 // neither can be filled from the wallet's requested transaction or ticker
 // alone. An authenticated deployment identity is required for every XAP asset entry.
 type NativeXAPPrevout struct {
-	Output *wire.TxOut
-	Assets map[wire.AssetName]NativeXAPRegisteredAsset
+	// Only for a registered basket. The proof uses the signed source
+	// ordinal, while the key path still spends the physical R:0.
+	MChain, MIndex uint32
+	Credit         txcore.NativeCInput
+	Full           *txcore.NativeFSource // resolved from the accepted birth
+	// Only for a compact R:0, rebuilt from the authenticated external H:n.
+	ExpandedF *wire.TxOut
+	Output    *wire.TxOut
+	Assets    map[wire.AssetName]NativeXAPRegisteredAsset
 }
 
 type nativeXAPTaprootAsset struct {
@@ -144,7 +152,7 @@ func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.N
 	byDeployment := make(map[NativeXAPDeployment]wire.AssetName)
 	for i, in := range tx.TxIn {
 		p := previous[in.PreviousOutPoint]
-		if convertF && p.Output.SAssets != nil {
+		if convertF && p.Output.SAssets != nil && p.Output.SAssets.Mode == wire.PrivacyModeFull {
 			inputs[i] = nativeXAPTaprootInput{prevout: in.PreviousOutPoint, pkScript: bytes.Clone(p.Output.PkScript), value: p.Output.Value}
 			prevouts[in.PreviousOutPoint] = &wire.TxOut{PkScript: inputs[i].pkScript}
 			continue

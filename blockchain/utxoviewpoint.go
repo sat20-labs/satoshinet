@@ -226,6 +226,8 @@ func NewUtxoEntry(
 // The unspent outputs are needed by other transactions for things such as
 // script validation and double spend prevention.
 type UtxoViewpoint struct {
+	// Node-local tariff context for relay and mining, never serialized.
+	plan     planConfig
 	entries  map[wire.OutPoint]*UtxoEntry
 	bestHash chainhash.Hash
 	// Ephemeral verified native spends for this exact candidate parent.
@@ -917,6 +919,7 @@ func (b *BlockChain) FetchUtxoView(tx *btcutil.Tx) (*UtxoViewpoint, error) {
 	// Request the utxos from the point of view of the end of the main
 	// chain.
 	view := NewUtxoViewpoint()
+	view.plan = b.plan
 	b.chainLock.RLock()
 	err := view.fetchUtxosFromCache(b.utxoCache, needed)
 	if err == nil {

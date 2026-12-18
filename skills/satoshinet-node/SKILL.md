@@ -1,15 +1,15 @@
 ---
 name: satoshinet-node
-description: Deploy, upgrade, or build a SatoshiNet node on Linux or macOS. Ordinary nodes synchronize and support BTC lucky mining; miners add asset staking and SatoshiNet PoS mining; core nodes add private-channel access and channel-contract services. Prefer official GitHub releases or build the selected target from source.
+description: Build or deploy an individual ordinary, miner, or core SatoshiNet node on Linux or macOS. Covers release upgrades, source builds, BTC lucky mining and role-specific checks. Excludes bootstrap deployment.
 ---
 
 # Deploy or Build a SatoshiNet Node
 
-Use one workflow for three cumulative node roles: an ordinary node provides synchronization, validation, and BTC lucky mining; a miner includes all ordinary-node capabilities and adds asset staking and SatoshiNet PoS mining; a core includes all miner capabilities and adds private-channel access and channel-contract services. This skill does not deploy a bootstrap node. All instructions are public and operator-independent; no maintainer host, wallet, or development workspace is required.
+Use public releases or operator-selected source revisions. This workflow needs no maintainer host or private development workspace. Bootstrap deployment is outside its scope.
 
 ## Select the target
 
-Choose the role from the operator's intent, installation method (`release` by default, or explicitly requested `source`), and whether BTC lucky mining is enabled. These are workflow choices, not additional node command-line flags. For a build-only request, collect only the target, OS/architecture, source revisions, and output directory, follow [Source builds](references/build.md), then stop at verified artifacts. The wallet, network, and service inputs below apply to deployment.
+For a **build-only** request, select the role, target OS and architecture, source revisions and output directory. Follow [Source builds](references/build.md) and stop at verified artifacts. Leave wallet, network, service and live deployment settings untouched.
 
 | Target | Purpose | Current build output | Go build tag | `generate` | Signing wallet |
 | --- | --- | --- | --- | --- | --- |
@@ -17,13 +17,13 @@ Choose the role from the operator's intent, installation method (`release` by de
 | `miner` | All ordinary-node capabilities, plus asset staking and SatoshiNet PoS mining | `satoshinet_miner` + `wallet.so` | `wallet_plugin` | `true` | Required |
 | `core` | All miner capabilities, plus private-channel access and channel-contract services | `satoshinet_core` + `stpd.so` | `stp_plugin` | `true` | Required |
 
-All three targets support BTC lucky mining. Its runtime switch is independent of the PoS `generate` flag; apply the operator's choice and the defaults in [Configuration](references/configuration.md). The operator can disable BTC mining for a synchronization-only node. Archive names may differ from the source output names above; use the selected release's packaging.
+For deployment, prefer an official release unless the operator requests source. Role and installation method are workflow choices, not CLI flags. Use the actual release layout. All roles support BTC lucky mining independently of PoS `generate`. Follow the operator's choice and [configuration defaults](references/configuration.md), including disabling BTC mining for synchronization only.
 
 ## Collect inputs and check prerequisites
 
 - Target Linux/macOS host, authorized connection method, deployment account, absolute application/data directories, and new installation or upgrade. Detect OS, architecture, resources, existing node instances, and occupied ports.
 - Release repository/version or compatible source revisions. Default public repository: [sat20-labs/satoshinet](https://github.com/sat20-labs/satoshinet).
-- For a build that supports public-channel BTC Lucky settlement, collect the operator's SatoshiNet payout address on the selected network. For `miner`/`core` PoS and staking, collect the 33-byte compressed public key that matches the actual unlocked wallet. Use the operator's own address and key.
+- For a build that supports public-channel BTC Lucky settlement, collect the operator's SatoshiNet payout address on the selected network. For `miner`/`core` PoS and staking, collect the 33-byte compressed public key that matches the actual unlocked wallet. Use the operator's own public address and public key.
 - Current mainnet P2P peers, bootstrap identity/STP endpoint, selected L1 indexer, and any upstream core identity/STP endpoint, taken from the release's published network configuration or an operator-verified provider. P2P and HTTP endpoints are different services.
 
 Public service examples are L1 `https://apiprd.ordx.market/btc/mainnet`, L2 queries `https://apiprd.ordx.market/satsnet/mainnet`, and core STP `https://apiprd.ordx.market/stp/mainnet`. They are replaceable services, not required deployment hosts. Verify reachability from the target, mainnet identity, and current provider keys. External hosts need public endpoints rather than inaccessible LAN examples.
@@ -69,7 +69,7 @@ Do not reboot unless requested. Report boot configuration verification separatel
 
 1. Record target, installation method, release/tag or source commits, exact asset URLs/hashes, platform, directories, public identities, and service startup status.
 2. Query authenticated local RPC `getmininginfo`: mainnet and the target's expected `generate` value. Compare local `/mainnet/bestheight` and a common-height block hash with a healthy peer, and check `/mainnet/health`.
-3. **`ordinary`:** confirm no signing-wallet or PoS startup is required. If BTC mining is enabled, perform the BTC checks below.
+3. **`ordinary`:** confirm no signing-wallet or PoS startup is required.
 4. **`miner`:** require successful L2 `/mainnet/v3/miner/check/PUBKEY` with `data=true`, inspect `info`, and find wallet readiness, `StartWalletMgr completed`, and `Start pos miner.` in complete startup logs. Confirm that no public channel service was added for this instance.
 5. **`core`:** require successful miner and core eligibility checks (`/mainnet/v3/miner/check/PUBKEY`, `/mainnet/v3/corenode/check/PUBKEY`) with `data=true`, signing-wallet readiness, `StartSTP completed`, and `Start pos miner.`. Confirm local STP `/health` on the configured public listener returns `ready=true`, and query node information through the actual public STP endpoint to verify reachability and identity. Verify private-channel access and read-only channel-contract queries through the supported protocol API; inspect existing channels' current state/balances and existing contracts' current state where available. New funded channels or contract deployment require explicit task authorization. PoS/BTC activity alone does not establish these service capabilities.
    If a market or PWA queries this core across origins, also run the [browser-origin contract query](references/configuration.md) against the public URL.

@@ -638,7 +638,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 	} else if conversion {
 		inputs, feeAssets, err = validateIndexedFConversion(full.Bytes(), tx, nativeCtx, parent, view, b.chainParams, accepted, slots, opening, gas, proofView, convert)
 	} else if semi {
-		inputs, sats, feeAssets, err = validateIndexedNativeSemiSpend(full.Bytes(), tx, nativeCtx, storage.version, parent, view, b.chainParams, accepted, slots, arrivals, proofView, gas, storage.semiVerifiers, budget)
+		inputs, sats, feeAssets, err = validateIndexedNativeSemiSpend(full.Bytes(), tx, nativeCtx, storage.version, parent, view, b.chainParams, accepted, slots, semiReceipts(arrivals).birthAt, nil, proofView, gas, storage.semiVerifiers, budget)
 	} else {
 		var checkedTx *wire.MsgTx
 		checkedTx, inputs, sats, feeAssets, err = validateNativeXAPTransparentSpend(full.Bytes(), nativeCtx, storage.version, budget.Bytes, *tx.Hash(), *tx.WitnessHash(), uint64(parentHeight)+1, b.chainParams, parent, view, accepted, gas)
@@ -1022,6 +1022,9 @@ func (b *BlockChain) IndexedNativeSpendEnabled() bool {
 // PrepareIndexedNativeSpend authenticates a candidate outside pool and miner locks.
 // The returned installer is bound to the exact parent, transaction and inputs.
 func (b *BlockChain) PrepareIndexedNativeSpend(tx *btcutil.Tx) (func(*UtxoViewpoint, int32) error, error) {
+	if tx != nil && b.plan.pays(tx.MsgTx()) {
+		return b.planSpendRelay(tx)
+	}
 	m := b.devBTCNativeM
 	if !m.indexedNativeSpendEnabled() || tx == nil || tx.MsgTx() == nil ||
 		!tx.MsgTx().IsNativeXAP() || IsAnchorTx(tx.MsgTx()) || (tx.MsgTx().IsNativeXAPSemiSpend() && m.semiVerifiers == nil) ||

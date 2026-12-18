@@ -99,6 +99,7 @@ func newBestState(node *blockNode, blockSize, blockWeight, numTxns,
 // follow all rules, orphan handling, checkpoint handling, and best chain
 // selection with reorganization.
 type BlockChain struct {
+	plan planConfig
 	// The following fields are set when the instance is created and can't
 	// be changed afterwards, so there is no need to protect them with a
 	// separate mutex.
@@ -624,7 +625,7 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 		return b.posStorageError(node.height, AssertError("development XAP admission does not match block commit"))
 	}
 	if registrationView != nil && (!xap.hasNativeEffects() || mToT != nil || td3 != nil || ethLocal != nil ||
-		!b.chainParams.POSV2Active(node.height)) {
+		!b.chainParams.POSV2Active(node.height) && !xap.hasItems()) {
 		return AssertError("invalid native registration execution view")
 	}
 	if ethLocal != nil {
@@ -785,7 +786,7 @@ func (b *BlockChain) connectBlockWithTypedSpends(node *blockNode, block *btcutil
 		}
 
 		// Update best block state.
-		if b.chainParams.POSV2Active(node.height) {
+		if b.chainParams.POSV2Active(node.height) || xap.hasItems() {
 			if err := b.utxoCache.flush(dbTx, FlushRequired, state); err != nil {
 				return err
 			}
@@ -2586,6 +2587,7 @@ type ContractStateManager interface {
 
 // Config is a descriptor which specifies the blockchain instance configuration.
 type Config struct {
+	planConfig
 	// DB defines the database which houses the blocks and will be used to
 	// store all metadata created by this package such as the utxo set.
 	//
@@ -2758,7 +2760,12 @@ func New(config *Config) (*BlockChain, error) {
 	targetTimespan := int64(params.TargetTimespan / time.Second)
 	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
 	adjustmentFactor := params.RetargetAdjustmentFactor
+	plan, err := config.planConfig.pin(params)
+	if err != nil {
+		return nil, err
+	}
 	b := BlockChain{
+		plan:                   plan,
 		checkpoints:            config.Checkpoints,
 		checkpointsByHeight:    checkpointsByHeight,
 		db:                     config.DB,
@@ -2812,6 +2819,9 @@ func New(config *Config) (*BlockChain, error) {
 	// does not yet contain any chain state, both it and the chain state
 	// will be initialized to contain only the genesis block.
 	if err := b.checkDevXAPCombinedDBScope(); err != nil {
+		return nil, err
+	}
+	if err := b.pinPlanM(); err != nil {
 		return nil, err
 	}
 	if err := b.checkDevBTCNativeMDBScope(); err != nil {

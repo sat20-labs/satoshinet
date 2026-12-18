@@ -646,7 +646,7 @@ func dbFetchSpendJournalEntryScoped(dbTx database.Tx, block *btcutil.Block, m *d
 		return dbReadDevTD3Undo(dbTx, block, serialized, modern)
 	}
 	decodeM := decodeStoredNativeM
-	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
+	if m.privateStorage(dbTx) {
 		decodeM = func(raw []byte) (*wire.TxOut, int32, int, error) {
 			if !modern {
 				return nil, 0, 0, errDeserialize("native private spend requires the complete-assets journal marker")
@@ -690,7 +690,7 @@ func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos [
 func dbPutSpendJournalEntryScoped(dbTx database.Tx, blockHash *chainhash.Hash, stxos []SpentTxOut, m *devBTCNativeMContext) error {
 	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
 	encodeM := serializeStoredNativeM
-	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
+	if m.privateStorage(dbTx) {
 		encodeM = func(out *wire.TxOut, height int32, coinbase bool) ([]byte, error) {
 			slot, err := m.nativeXAPStorageSlot(dbTx)
 			if err != nil {
@@ -939,7 +939,7 @@ func deserializeUtxoEntryForNative(dbTx database.Tx, serialized []byte, m *devBT
 		return nil, err
 	}
 	if code == storedNativeMCode {
-		privateScope := m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil)
+		privateScope := m.privateStorage(dbTx)
 		var slot byte
 		if privateScope {
 			slot, err = m.nativeXAPStorageSlot(dbTx)
@@ -1187,7 +1187,7 @@ func dbPutUtxoEntryForNative(dbTx database.Tx, utxoBucket database.Bucket, outpo
 		return AssertError("trying to store nil or spent entry")
 	}
 
-	privateScope := m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil)
+	privateScope := m.privateStorage(dbTx)
 	if entry.sAssets != nil && !validNativeOutputKey(outpoint) {
 		return AssertError("invalid native private UTXO key")
 	}
@@ -1536,6 +1536,15 @@ func (b *BlockChain) createChainState() error {
 		err = dbPutBestState(dbTx, b.stateSnapshot, node.workSum)
 		if err != nil {
 			return err
+		}
+
+		// Plan M pins the storage profile before genesis. Commit its
+		// empty UTXO set and consistency marker at the same cut. Reopen
+		// must still reject a missing marker on an existing chain.
+		if _, ok := planMSlot(dbTx); ok {
+			if err := dbPutUtxoStateConsistency(dbTx, &node.hash); err != nil {
+				return err
+			}
 		}
 
 		// Store the genesis block into the database.

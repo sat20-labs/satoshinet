@@ -1,6 +1,7 @@
 package txscript
 
 import (
+	"bytes"
 	"fmt"
 	"math/big"
 
@@ -10,8 +11,80 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/amount"
 	"github.com/sat20-labs/xaplib/asset"
+	"github.com/sat20-labs/xaplib/envelope"
+	"github.com/sat20-labs/xaplib/txcore"
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
+
+// NativeBurnScript marks one explicit destruction basket. The signed
+// physical output has no destination and can never enter the UTXO set.
+func NativeBurnScript() []byte {
+	return []byte{OP_RETURN, OP_DATA_1, byte(envelope.Burn)}
+}
+
+// NativePrivateBurn classifies an already verified C/M/F destruction.
+// Its signed recovery group at vout zero has no spendable successor.
+func NativePrivateBurn(tx *wire.MsgTx) bool {
+	if !xwire.NativeBurnEnabled || tx == nil || len(tx.TxOut) == 0 || tx.TxOut[0] == nil || tx.TxOut[0].SAssets == nil {
+		return false
+	}
+	ctx, data, native := tx.NativeXAPFields()
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+		return false
+	}
+	if _, burn := xwire.NativeBurnFee(data); !burn {
+		return false
+	}
+	if tx.TxOut[0].SAssets.Mode == wire.PrivacyModeFull {
+		return tx.IsNativeFullMerge()
+	}
+	return tx.IsNativeXAPSemiSpend() && !tx.IsNativeXAPFConversion() && tx.TxOut[0].SAssets.Mode == wire.PrivacyModeSemi
+}
+
+// NativePrivateFee does not extend ordinary transfer or exit decoding.
+func NativePrivateFee(tx *wire.MsgTx) (*big.Int, error) {
+	if tx == nil {
+		return nil, txcore.ErrProfile
+	}
+	_, data, _ := tx.NativeXAPFields()
+	if n, burn := xwire.NativeBurnFee(data); burn {
+		if !NativePrivateBurn(tx) {
+			return nil, txcore.ErrProfile
+		}
+		return n, nil
+	}
+	return txcore.DecodeNativeSemiFee(data)
+}
+
+// NativeTBurn recognizes only the local development profile. The balance
+// verifier also checks original ownership, positive units, fee and change.
+func NativeTBurn(tx *wire.MsgTx) bool {
+	if !xwire.NativeBurnEnabled || tx == nil || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 || len(tx.TxOut) > 3 ||
+		tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() || tx.LockTime != 0 {
+		return false
+	}
+	ctx, _, native := tx.NativeXAPFields()
+	o := tx.TxOut[0]
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} ||
+		o == nil || o.Value != 0 || o.SAssets != nil || len(o.Assets) == 0 || !bytes.Equal(o.PkScript, NativeBurnScript()) {
+		return false
+	}
+	// Optional T change followed by optional sat change, never a second
+	// destruction, registration or export.
+	for i, back := range tx.TxOut[1:] {
+		if back == nil || back.SAssets != nil || !IsPayToTaproot(back.PkScript) {
+			return false
+		}
+		if len(back.Assets) > 0 {
+			if i != 0 || back.Value != 0 {
+				return false
+			}
+		} else if back.Value <= 0 || i != len(tx.TxOut)-2 {
+			return false
+		}
+	}
+	return true
+}
 
 // NativeXAPNetworkTariff classifies the actual input and output vectors.
 // Source authentication and operation-specific fee exceptions stay with
@@ -42,6 +115,9 @@ func NativeXAPNetworkTariff(tx *wire.MsgTx, previous []*wire.TxOut, height uint6
 		}
 		switch out.SAssets.Mode {
 		case wire.PrivacyModeSemi:
+			if out.SAssets.IsNativeC() {
+				return amount.FeeAmountHidden, nil
+			}
 			return amount.FeeAssetHidden, nil
 		case wire.PrivacyModeFull:
 			return amount.FeeFullyHidden, nil
@@ -61,12 +137,12 @@ func NativeXAPNetworkTariff(tx *wire.MsgTx, previous []*wire.TxOut, height uint6
 			return zero, err
 		}
 	}
-	for _, out := range tx.TxOut {
+	for i, out := range tx.TxOut {
 		t, err := tier(out)
 		if err != nil {
 			return zero, err
 		}
-		if IsUnspendable(out.PkScript) {
+		if IsUnspendable(out.PkScript) && !(i == 0 && NativeTBurn(tx)) {
 			if len(out.Assets) != 0 || out.SAssets != nil {
 				return zero, fmt.Errorf("ordinary native XAP transfer cannot export or burn assets")
 			}
@@ -135,8 +211,25 @@ func NativeBTCExportTarget(network byte, out *wire.TxOut) (xwire.OutPoint, bool)
 	return id, err == nil
 }
 
-// NativeTransparentD3 reports whether every output is a transparent D3
-// payment. Each output carries its own destination. This checks shape only.
+// NativeTChange recognizes a single-asset D3 with one local return.
+// The balance check binds that return to every actual input lock.
+func NativeTChange(tx *wire.MsgTx) bool {
+	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) == 0 || tx.TxIn[0] == nil || len(tx.TxOut) != 2 ||
+		tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() {
+		return false
+	}
+	ctx, _, native := tx.NativeXAPFields()
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+		return false
+	}
+	pay, back := tx.TxOut[0], tx.TxOut[1]
+	_, _, ok := nativePaymentD3(ctx.ExecChain[1], pay)
+	return ok && len(pay.Assets) == 1 && back != nil && back.Value == 0 && back.SAssets == nil &&
+		len(back.Assets) > 0 && IsPayToTaproot(back.PkScript)
+}
+
+// NativeTransparentD3 checks the payment shape. The development profile
+// also allows a single local change output after the D3.
 func NativeTransparentD3(tx *wire.MsgTx) bool {
 	if tx == nil || len(tx.TxOut) == 0 || tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() {
 		return false
@@ -144,6 +237,9 @@ func NativeTransparentD3(tx *wire.MsgTx) bool {
 	ctx, _, native := tx.NativeXAPFields()
 	if !native || ctx.ExecChain[0] != xwire.SatoshiNet {
 		return false
+	}
+	if NativeTChange(tx) {
+		return true
 	}
 	for _, out := range tx.TxOut {
 		if _, _, ok := nativePaymentD3(ctx.ExecChain[1], out); !ok {
@@ -153,21 +249,187 @@ func NativeTransparentD3(tx *wire.MsgTx) bool {
 	return true
 }
 
-// NativeSemiD3 checks the output shape of a native M departure.
+// nativePrivateD3 is shared by the unsigned base and the signed form.
+// A single C or M receipt can be followed only by a local T return.
+func nativePrivateD3(tx *wire.MsgTx) bool {
+	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) != 1 || tx.TxIn[0] == nil ||
+		len(tx.TxOut) < 1 || len(tx.TxOut) > 2 {
+		return false
+	}
+	ctx, _, native := tx.NativeXAPFields()
+	pay := tx.TxOut[0]
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} ||
+		pay == nil || pay.Value != 0 || len(pay.Assets) != 0 || pay.SAssets == nil || pay.SAssets.Mode != wire.PrivacyModeSemi {
+		return false
+	}
+	s := pay.SAssets
+	parse := xwire.ParseSemiD3Script
+	if s.NativeTicker() != "" {
+		if len(s.Recovery) != 64 {
+			return false
+		}
+		parse = xwire.ParsePaymentD3Script
+	} else if len(s.Disclosure) != 33 || s.Disclosure[0] != 1 {
+		return false
+	}
+	dest, _, err := parse(pay.PkScript)
+	if err != nil || byte(dest) != ctx.ExecChain[1] {
+		return false
+	}
+	if len(tx.TxOut) == 1 {
+		return true
+	}
+	back := tx.TxOut[1]
+	return back != nil && back.Value == 0 && back.SAssets == nil && len(back.Assets) != 0 && IsPayToTaproot(back.PkScript)
+}
+
+// NativeTPrivateChange recognizes a C or M departure with a local T return.
+func NativeTPrivateChange(tx *wire.MsgTx) bool {
+	return tx != nil && tx.IsNativeXAPSemiSpend() && !tx.IsNativeXAPFConversion() && len(tx.TxOut) == 2 && nativePrivateD3(tx)
+}
+
+// NativeTPrivateInput checks the input and return lock for signing and
+// journal replay. The proof statement derives the exact net amount.
+func NativeTPrivateInput(tx *wire.MsgTx, prev *wire.TxOut) bool {
+	if !nativePrivateD3(tx) || prev == nil || prev.SAssets != nil || prev.Value != 0 ||
+		len(prev.Assets) == 0 || !IsPayToTaproot(prev.PkScript) {
+		return false
+	}
+	if len(tx.TxOut) == 1 && len(prev.Assets) != 1 ||
+		len(tx.TxOut) == 2 && !bytes.Equal(tx.TxOut[1].PkScript, prev.PkScript) {
+		return false
+	}
+	ticker := tx.TxOut[0].SAssets.NativeTicker()
+	for _, a := range prev.Assets {
+		if ticker == "" || a.Name.Ticker == ticker {
+			return true
+		}
+	}
+	return false
+}
+
+// NativeMChange recognizes one external M receipt. The authenticated
+// projection also checks the local return mode, lock and viewing key.
+func NativeMChange(tx *wire.MsgTx) bool {
+	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFConversion() ||
+		len(tx.TxIn) != 1 || len(tx.TxOut) != 2 || tx.TxIn[0] == nil {
+		return false
+	}
+	ctx, _, native := tx.NativeXAPFields()
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+		return false
+	}
+	for i, o := range tx.TxOut {
+		if o == nil || o.Value != 0 || len(o.Assets) != 0 || o.SAssets == nil || o.SAssets.Mode != wire.PrivacyModeSemi ||
+			o.SAssets.IsProofAnchor() || i == 0 && o.SAssets.NativeTicker() != "" {
+			return false
+		}
+	}
+	chain, _, err := xwire.ParseSemiD3Script(tx.TxOut[0].PkScript)
+	return err == nil && byte(chain) == ctx.ExecChain[1] && IsPayToTaproot(tx.TxOut[1].PkScript)
+}
+
+// NativePrivateToT recognizes a signed C/M/F departure to T. Each
+// relation binds the optional private return to the original owner.
+func NativePrivateToT(tx *wire.MsgTx) bool {
+	return nativePrivateExit(tx) && tx.TxOut[0].SAssets == nil
+}
+
+// NativeFToMExit requires the F tag, one private external item and
+// optionally one F return. The proof authenticates the actual input.
+func NativeFToMExit(tx *wire.MsgTx) bool {
+	return nativePrivateExit(tx) && tx.TxOut[0].SAssets != nil
+}
+
+func nativePrivateExit(tx *wire.MsgTx) bool {
+	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() ||
+		len(tx.TxIn) != 1 || tx.TxIn[0] == nil || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || tx.LockTime != 0 {
+		return false
+	}
+	ctx, data, native := tx.NativeXAPFields()
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} || !bytes.Equal(data, []byte{0, 0, 0}) {
+		return false
+	}
+	pay := tx.TxOut[0]
+	if pay == nil {
+		return false
+	}
+	if pay.SAssets != nil {
+		if !tx.IsNativeXAPFConversion() || pay.Value != 0 || len(pay.Assets) != 0 || pay.SAssets.Mode != wire.PrivacyModeSemi ||
+			len(pay.SAssets.Disclosure) != 33 || pay.SAssets.Disclosure[0] != 1 {
+			return false
+		}
+		dest, _, err := xwire.ParseSemiD3Script(pay.PkScript)
+		if err != nil || byte(dest) != ctx.ExecChain[1] {
+			return false
+		}
+	} else if _, _, ok := nativePaymentD3(ctx.ExecChain[1], pay); !ok || len(pay.Assets) != 1 {
+		return false
+	}
+	if len(tx.TxOut) == 1 {
+		return true
+	}
+	back := tx.TxOut[1]
+	if tx.IsNativeXAPFConversion() {
+		if !xwire.NativeFEnabled || back == nil || back.Value != 0 || len(back.Assets) != 0 || back.SAssets == nil || back.SAssets.Mode != wire.PrivacyModeFull {
+			return false
+		}
+		_, err := wire.ExtractNativeXAPFullLock(back.PkScript)
+		return err == nil
+	}
+	return back != nil && back.Value == 0 && len(back.Assets) == 0 && back.SAssets != nil &&
+		back.SAssets.Mode == wire.PrivacyModeSemi && !back.SAssets.IsProofAnchor() && IsPayToTaproot(back.PkScript)
+}
+
+// NativeCChange is the compact C, M or F return of a single C departure.
+// CheckCExit binds its physical UTXO to the authenticated input.
+func NativeCChange(tx *wire.MsgTx) bool {
+	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() ||
+		len(tx.TxIn) != 1 || tx.TxIn[0] == nil || len(tx.TxOut) != 2 {
+		return false
+	}
+	pay, back := tx.TxOut[0], tx.TxOut[1]
+	if pay == nil || pay.Value != 0 || len(pay.Assets) != 0 || pay.SAssets.NativeTicker() == "" || len(pay.SAssets.Recovery) != 64 ||
+		back == nil || back.Value != 0 || len(back.Assets) != 0 ||
+		tx.IsNativeXAPFConversion() != back.IsFCExitReturn() ||
+		!tx.IsNativeXAPFConversion() && (!back.SAssets.IsSemiReturn() || !IsPayToTaproot(back.PkScript)) {
+		return false
+	}
+	ctx, _, native := tx.NativeXAPFields()
+	dest, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
+	return native && ctx.ExecChain == [2]byte{xwire.SatoshiNet, xwire.Regtest} && err == nil && byte(dest) == ctx.ExecChain[1]
+}
+
+// NativeSemiD3 checks the output shape of a native C or M departure.
+// An F authorization tag is allowed for a single C, M or T destination.
 func NativeSemiD3(tx *wire.MsgTx) bool {
-	if tx == nil || !tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFConversion() || len(tx.TxOut) == 0 {
+	if tx == nil || !tx.IsNativeXAPSemiSpend() || len(tx.TxOut) == 0 {
+		return false
+	}
+	if nativePrivateExit(tx) || NativeCChange(tx) {
+		return true
+	}
+	if tx.IsNativeXAPFConversion() && (!xwire.NativeFEnabled || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 ||
+		tx.TxOut[0] == nil || tx.TxOut[0].SAssets.NativeTicker() == "" || len(tx.TxOut[0].SAssets.Recovery) != 64) {
 		return false
 	}
 	ctx, _, native := tx.NativeXAPFields()
 	if !native || ctx.ExecChain[0] != xwire.SatoshiNet {
 		return false
 	}
+	if NativeMChange(tx) || NativeTPrivateChange(tx) {
+		return true
+	}
 	semi := false
 	for _, out := range tx.TxOut {
 		if out == nil || out.Value != 0 {
 			return false
 		}
-		dest, _, err := xwire.ParsePaymentD3Script(out.PkScript)
+		parse := xwire.ParsePaymentD3Script
+		if out.SAssets != nil {
+			parse = xwire.ParseSemiD3Script
+		}
+		dest, _, err := parse(out.PkScript)
 		if err != nil || byte(dest) != ctx.ExecChain[1] {
 			return false
 		}
@@ -245,6 +507,30 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 		}
 	}
 	export := NativeTransparentD3(tx)
+	burn := NativeTBurn(tx)
+	if burn {
+		lock := ordered[0].PkScript
+		if !IsPayToTaproot(lock) {
+			return fail()
+		}
+		for _, p := range ordered {
+			if !bytes.Equal(lock, p.PkScript) || (len(p.Assets) == 0 && p.Value <= 0) || (len(p.Assets) != 0 && p.Value != 0) {
+				return fail()
+			}
+		}
+		for _, p := range tx.TxOut[1:] {
+			if !bytes.Equal(lock, p.PkScript) {
+				return fail()
+			}
+		}
+	}
+	if NativeTChange(tx) {
+		for _, out := range ordered {
+			if out.Value != 0 || len(out.Assets) == 0 || !bytes.Equal(out.PkScript, tx.TxOut[1].PkScript) {
+				return fail()
+			}
+		}
+	}
 	sums := make(map[NativeXAPDeployment]*big.Int)
 	project := func(out *wire.TxOut, input bool) error {
 		if out == nil || out.SAssets != nil {
@@ -253,7 +539,7 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 		if len(out.Assets) == 0 {
 			return nil
 		}
-		if IsUnspendable(out.PkScript) && (input || !export) {
+		if IsUnspendable(out.PkScript) && (input || !export && !(burn && out == tx.TxOut[0])) {
 			return wire.ErrInvalidNativeXAPFrame
 		}
 		if err := wire.CheckNativeXAPTransparentOutput(out, precisions); err != nil {

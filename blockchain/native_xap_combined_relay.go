@@ -15,6 +15,7 @@ import (
 // DevXAPCombinedRelay is an operation-local mempool preflight, deliberately
 // not an admission receipt or a replacement for checking an actual block slot.
 type DevXAPCombinedRelay struct {
+	planRelay
 	chain        *BlockChain
 	parentHash   chainhash.Hash
 	parentHeight int32
@@ -39,7 +40,7 @@ func (b *BlockChain) SupportsNativeRelay(tx *wire.MsgTx) bool {
 	if tx == nil {
 		return false
 	}
-	if !tx.IsNativeXAP() || b.IndexedNativeSpendEnabled() {
+	if !tx.IsNativeXAP() || b.IndexedNativeSpendEnabled() || b.plan.supportsItem(tx) {
 		return true
 	}
 	_, btc := sindexer.DevBTCXAPAscendHint(tx)
@@ -51,6 +52,9 @@ func (b *BlockChain) SupportsNativeRelay(tx *wire.MsgTx) bool {
 // binds that observation to the exact held transaction and current parent.
 func (b *BlockChain) PrepareDevXAPCombinedRelay(tx *btcutil.Tx) (*DevXAPCombinedRelay, error) {
 	if tx != nil {
+		if b.plan.supportsItem(tx.MsgTx()) {
+			return b.prepareItemRelay(tx)
+		}
 		if h, ok := sindexer.DevETHBTCCombinedHost(tx.MsgTx()); ok {
 			return b.prepareIndexedAnchorRelay(tx, h)
 		}
@@ -147,7 +151,11 @@ func (p *DevXAPCombinedRelay) Check(tx *btcutil.Tx) (chainhash.Hash, int32, erro
 		tx.MsgTx().WitnessHash() != p.wtxid || *tx.WitnessHash() != p.wtxid {
 		return chainhash.Hash{}, 0, ErrDevXAPCombinedUnavailable
 	}
-	if p.stockETH {
+	if p.isItem() {
+		if !p.itemCurrent() {
+			return chainhash.Hash{}, 0, ErrDevXAPCombinedUnavailable
+		}
+	} else if p.stockETH {
 		if h, found := sindexer.DevETHBTCCombinedHost(tx.MsgTx()); !found || h != p.host {
 			return chainhash.Hash{}, 0, ErrDevXAPCombinedUnavailable
 		}

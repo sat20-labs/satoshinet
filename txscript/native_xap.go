@@ -51,7 +51,7 @@ func checkNativeXAPPrevouts(tx *wire.MsgTx, expected wire.NativeXAPContext, prev
 			return fmt.Errorf("native XAP input %d has an unsupported physical prevout", i)
 		}
 		if out.SAssets != nil {
-			if convertF {
+			if convertF && out.SAssets.Mode == wire.PrivacyModeFull {
 				if slot == nil {
 					return wire.ErrInvalidNativeXAPFrame
 				}
@@ -250,13 +250,10 @@ func CheckNativeSemiSignatures(raw []byte, expected wire.NativeXAPContext,
 	if base.TxID() != baseID || len(stacks) != len(tx.TxIn) {
 		return wire.ErrInvalidNativeXAPFrame
 	}
-	if err := checkNativeSemiSpendShape(tx, previous, spendSlot); err != nil {
-		return err
-	}
 	for i, in := range tx.TxIn {
 		in.Witness = stacks[i]
 	}
-	parts, err := prepareNativeXAPTaprootIngredientsWithSemi(tx, expectedVersion, expected, previous, maxBytes, &spendSlot)
+	parts, err := nativePrivateParts(tx, expectedVersion, expected, previous, maxBytes, spendSlot)
 	if err != nil {
 		return err
 	}
@@ -333,14 +330,57 @@ func prepareNativeXAPSemiSigning(base []byte, expected wire.NativeXAPContext,
 	if frame.TxID() != approvedID || !bytes.Equal(frame.BaseBytes(), base) {
 		return nil, nil, wire.ErrInvalidNativeXAPFrame
 	}
-	if err := checkNativeSemiSpendShape(tx, previous, spendSlot); err != nil {
-		return nil, nil, err
-	}
-	parts, err := prepareNativeXAPTaprootIngredientsWithSemi(tx, expectedVersion, expected, previous, maxBytes, &spendSlot)
+	parts, err := nativePrivateParts(tx, expectedVersion, expected, previous, maxBytes, spendSlot)
 	if err != nil {
 		return nil, nil, err
 	}
 	return tx, parts, nil
+}
+
+// Both actual T/M inputs authorize a funded F creation using the
+// existing two-signature frame. No F spend tag is valid here.
+func nativeFundedCreate(tx *wire.MsgTx) bool {
+	if !tx.IsNativeFundedCreation() {
+		return false
+	}
+	if len(tx.TxOut) == 1 || xwire.HasPaidFChange(tx.TxOut) {
+		return true
+	}
+	// A funded creation does not spend an F basket. Its first
+	// output width selects a creation proof, not an F spend kind.
+	out := tx.TxOut[0]
+	if _, err := wire.ExtractNativeXAPFullLock(out.PkScript); err != nil {
+		return false
+	}
+	_, cipher, _, err := xwire.UnpackNativeXAPFullRecovery(out.SAssets.Recovery, wire.MaxBlockPayload)
+	if err != nil {
+		return false
+	}
+	n, ok := xwire.NativeXAPFRecoveryEntries(len(cipher))
+	return ok && n > 0
+}
+
+func nativePrivateParts(tx *wire.MsgTx, version int32, ctx wire.NativeXAPContext, prev map[wire.OutPoint]NativeXAPPrevout, limit int, slot byte) (*nativeXAPTaprootIngredients, error) {
+	if tx.IsNativeFAllocation() {
+		for _, o := range tx.TxOut {
+			if o.SAssets != nil && o.SAssets.Mode == wire.PrivacyModeFull {
+				if _, err := wire.EncodeNativeXAPFullLocalOutput(o, slot, limit); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return prepareNativeTaproot(tx, version, ctx, prev, limit, &slot, true, false)
+	}
+	if nativeFundedCreate(tx) {
+		if _, err := wire.EncodeNativeXAPFullLocalOutput(tx.TxOut[0], slot, limit); err != nil {
+			return nil, err
+		}
+		return prepareNativeTaproot(tx, version, ctx, prev, limit, &slot, true, false)
+	}
+	if err := checkNativeSemiSpendShape(tx, prev, slot); err != nil {
+		return nil, err
+	}
+	return prepareNativeXAPTaprootIngredientsWithSemi(tx, version, ctx, prev, limit, &slot)
 }
 
 // Native M signatures apply to spending an M prevout or creating an M
@@ -358,6 +398,11 @@ func checkNativeSemiSpendShape(tx *wire.MsgTx, previous map[wire.OutPoint]Native
 		hasM = hasM || out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeSemi
 	}
 	if hasM {
+		return nil
+	}
+	// A T input may fund one external C or M receipt.
+	if len(tx.TxIn) == 1 && NativeTPrivateInput(tx, previous[tx.TxIn[0].PreviousOutPoint].Output) &&
+		tx.TxOut[0].SAssets.SpendChain != uint32(spendSlot) {
 		return nil
 	}
 	for _, out := range tx.TxOut {

@@ -1300,7 +1300,7 @@ func (b *BaseIndexer) processBlock(block *common.Block, ordinaryBTCD3 bool) {
 			if nativeAnchor && (i >= receipts || tx.MsgTx.TxOut[i].SAssets != nil) {
 				continue // Foreign markers and private receipts have no legacy row.
 			}
-			if nativeExport || privateOutputs && tx.MsgTx.TxOut[i].SAssets != nil {
+			if nativeExport && omitNativeDeparture(tx.MsgTx, i) || privateOutputs && tx.MsgTx.TxOut[i].SAssets != nil {
 				continue // Omit foreign outputs and private zero-sat outputs from the legacy index.
 			}
 			if txIndex != 0 && common.IsOpReturn(output.Address.PkScript) {
@@ -1482,6 +1482,9 @@ func (b *BaseIndexer) nativeMLocalProjection(block *common.Block, slot int) bool
 	if msg == nil || !msg.IsNativeXAPSemiSpend() || len(msg.TxIn) != len(tx.Inputs) || len(msg.TxOut) != len(tx.Outputs) {
 		return false
 	}
+	if txscript.NativeMChange(msg) || txscript.NativeTPrivateChange(msg) || txscript.NativePrivateToT(msg) || txscript.NativeFToMExit(msg) {
+		return true
+	}
 	if msg.IsNativeXAPFConversion() {
 		return txscript.NativeFConversionKind(msg) != 0
 	}
@@ -1509,6 +1512,12 @@ func isLegacyPrivateM(out *wire.TxOut) bool {
 		out.Value == 0 && len(out.Assets) == 0
 }
 
+// Only a public return is a legacy UTXO, whether the remote
+// destination is T, C or M. Prefetch and block processing must agree.
+func omitNativeDeparture(tx *wire.MsgTx, i int) bool {
+	return i != 1 || !txscript.NativeTChange(tx) && !txscript.NativeTPrivateChange(tx)
+}
+
 func isNativeTD3Projection(tx *wire.MsgTx) bool {
 	if tx == nil || !tx.IsNativeXAP() || tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() {
 		return false
@@ -1527,7 +1536,7 @@ func isNativeTD3Projection(tx *wire.MsgTx) bool {
 // Its real transparent inputs must still be removed from the index.
 func (b *BaseIndexer) skipNativeTD3SatsProjection(block *common.Block, slot int, ordinaryBTCD3 bool) bool {
 	// The node already validated this block. These departures consume local
-	// prevouts and create outputs in another chain's asset index.
+	// prevouts. The output loops retain a local T return at its real vout.
 	if slot > 0 && b.chaincfgParam.Net == wire.RegNet {
 		msg := block.Transactions[slot].MsgTx
 		semiExit := txscript.NativeSemiD3(msg)
@@ -1832,7 +1841,7 @@ func (b *BaseIndexer) prefetchIndexesFromDB(block *common.Block, ordinaryBTCD3 b
 			}
 
 			for i, output := range tx.Outputs {
-				if nativeAnchor && i >= receipts || nativeExport || (nativeAnchor || privateOutputs) && tx.MsgTx.TxOut[i].SAssets != nil {
+				if nativeAnchor && i >= receipts || nativeExport && omitNativeDeparture(tx.MsgTx, i) || (nativeAnchor || privateOutputs) && tx.MsgTx.TxOut[i].SAssets != nil {
 					continue
 				}
 				// 包括op_return 和unknown这两种地址

@@ -118,6 +118,7 @@ type devXAPCombinedCandidate struct {
 }
 
 type devXAPCombinedBlock struct {
+	planItems
 	parent, hash chainhash.Hash
 	height       int32
 	validUntil   time.Time
@@ -142,7 +143,7 @@ func (p *devXAPCombinedBlock) contains(i int) bool {
 		return false
 	}
 	_, found := p.bySlot[uint32(i)]
-	return found
+	return found || p.itemAt(i) && p.nativeMAt(i) == nil
 }
 
 func (p *devXAPCombinedBlock) hasETHBTC() bool {
@@ -293,14 +294,15 @@ func (b *BlockChain) checkDevXAPCombinedBinding(node *blockNode, block *btcutil.
 // The proposed coinbase may lack the subsequently attached approval, but
 // the nonce and witnessed non-coinbase slots must equal canonical bytes.
 func (b *BlockChain) CheckDevXAPStoredProposal(stored, proposed *wire.MsgBlock) error {
-	if !b.DevXAPCombinedEnabled() && b.devBTCNativeM == nil {
+	item := b.plan.itemProposal(stored) || b.plan.itemProposal(proposed)
+	if !item && !b.DevXAPCombinedEnabled() && b.devBTCNativeM == nil {
 		return nil
 	}
 	mismatch := rejectDevXAPCombined("proposal does not match the witnessed canonical block")
 	if stored == nil || proposed == nil {
 		return mismatch
 	}
-	if !b.interceptDevXAPCombined(stored) && !b.interceptDevXAPCombined(proposed) &&
+	if !item && !b.interceptDevXAPCombined(stored) && !b.interceptDevXAPCombined(proposed) &&
 		!hasNativeXAPBlockTxs(stored) && !hasNativeXAPBlockTxs(proposed) {
 		return nil
 	}

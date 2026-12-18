@@ -22,8 +22,8 @@ import (
 // not the physical SatoshiNet outpoint.
 func validateIndexedNativeSemiSpend(raw []byte, tx *btcutil.Tx, ctx wire.NativeXAPContext,
 	version int32, parent *blockNode, view *UtxoViewpoint, params *chaincfg.Params,
-	accepted nativeXAPParentReader, slots map[byte]uint32, arrivals map[wire.OutPoint]devBTCNativeMReceipt,
-	proofView txcore.View, fixedGas *nativeXAPDeploymentRef, verifiers *txcore.SemiVerifiers,
+	accepted nativeXAPParentReader, slots map[byte]uint32, birthAt func(envelope.Context, wire.OutPoint) (envelope.Context, uint32),
+	credits map[wire.OutPoint]txcore.NativeCInput, proofView txcore.View, fixedGas *nativeXAPDeploymentRef, verifiers *txcore.SemiVerifiers,
 	budget txcore.Budget) (*nativeXAPPreparedInputs, int64, wire.TxAssets, error) {
 
 	if tx == nil || tx.MsgTx() == nil || parent == nil || parent.height < 0 || parent.height == 1<<31-1 ||
@@ -63,12 +63,17 @@ func validateIndexedNativeSemiSpend(raw []byte, tx *btcutil.Tx, ctx wire.NativeX
 		out := p.previous
 		physical[i] = out
 		id := envelope.OutPoint{Hash: envelope.TxID(p.id.Hash), Index: p.id.Index}
-		birth, num := nativeSemiBirth(proofView.Context, p.id, arrivals)
+		birth, num := birthAt(proofView.Context, p.id)
 		if out.SAssets != nil {
 			if p.original == nil || out.SAssets.Mode != wire.PrivacyModeSemi || len(p.deployments) != 0 {
 				return nil, 0, nil, wire.ErrInvalidNativeXAPFrame
 			}
-			prior, err := txcore.NativeSemiPrevious(id, birth, num, chain, slots, out, budget.Bytes)
+			var prior txcore.SemiPrevious
+			if out.SAssets.IsProofAnchor() {
+				prior, err = credits[p.id].Previous(id, birth, num, slot, out)
+			} else {
+				prior, err = txcore.NativeSemiPrevious(id, birth, num, chain, slots, out, budget.Bytes)
+			}
 			if err != nil {
 				return nil, 0, nil, err
 			}
@@ -120,8 +125,7 @@ func validateIndexedNativeSemiSpend(raw []byte, tx *btcutil.Tx, ctx wire.NativeX
 		}
 		return prepared, 0, nil, nil
 	}
-	_, data, _ := msg.NativeXAPFields()
-	debit, err := txcore.DecodeNativeMToTTxData(data)
+	debit, err := txscript.NativePrivateFee(msg)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -132,8 +136,17 @@ func validateIndexedNativeSemiSpend(raw []byte, tx *btcutil.Tx, ctx wire.NativeX
 	if err := amount.CheckNetworkFee(required, sats, debit, fixedGas.precision); err != nil {
 		return nil, 0, nil, ruleError(ErrBadFees, err.Error())
 	}
+	if debit.Sign() == 0 {
+		return prepared, sats, nil, nil
+	}
 	return prepared, sats, wire.TxAssets{{Name: fixedGas.name,
 		Amount: assetcommon.Decimal{Precision: int(fixedGas.precision), Value: debit}}}, nil
+}
+
+type semiReceipts map[wire.OutPoint]devBTCNativeMReceipt
+
+func (m semiReceipts) birthAt(ctx envelope.Context, id wire.OutPoint) (envelope.Context, uint32) {
+	return nativeSemiBirth(ctx, id, m)
 }
 
 func nativeSemiBirth(ctx envelope.Context, id wire.OutPoint, arrivals map[wire.OutPoint]devBTCNativeMReceipt) (envelope.Context, uint32) {

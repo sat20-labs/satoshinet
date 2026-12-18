@@ -647,9 +647,18 @@ func checkBlockSanityForNativeM(block *btcutil.Block, powLimit *big.Int, timeSou
 	// Do some preliminary checks on each transaction to ensure they are
 	// sane before continuing.
 	for i, tx := range transactions {
-		if len(prepared)==1 && prepared[0].nativeSpendAt(i)!=nil {
- if err:=checkIndexedNativeMember(tx,prepared[0].nativeSpendAt(i));err!=nil{return err};continue
- }
+		if len(prepared) == 1 && prepared[0].itemAt(i) {
+			if err := prepared[0].checkItem(i, tx); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(prepared) == 1 && prepared[0].nativeSpendAt(i) != nil {
+			if err := checkIndexedNativeMember(tx, prepared[0].nativeSpendAt(i)); err != nil {
+				return err
+			}
+			continue
+		}
 		if nativeM != nil && tx.MsgTx().IsNativeXAP() {
 			if _, err := nativeM.candidate(tx.MsgTx(), i); err != nil {
 				return err
@@ -720,7 +729,7 @@ func (b *BlockChain) checkBlockSanityForPrepared(block *btcutil.Block, flags Beh
 	if p.hasNativeM() {
 		nativeM = b.devBTCNativeM
 	}
-	return checkBlockSanityForNativeM(block, b.chainParams.PowLimit, b.timeSource, flags, nativeM,p)
+	return checkBlockSanityForNativeM(block, b.chainParams.PowLimit, b.timeSource, flags, nativeM, p)
 }
 
 // ExtractCoinbaseHeight attempts to extract the height of the block from the
@@ -937,6 +946,10 @@ func (b *BlockChain) checkBlockContextFor(block *btcutil.Block, prevNode *blockN
 		return err
 	}
 
+	if err := b.plan.historical(block.MsgBlock(), prevNode.height+1); err != nil {
+		return err
+	}
+
 	if b.chainParams.ContractsActive(prevNode.height + 1) {
 		if err := checkContractBlockOrder(block, b.chainParams); err != nil {
 			return err
@@ -1097,6 +1110,15 @@ func (b *BlockChain) checkBIP0030(node *blockNode, block *btcutil.Block, view *U
 // NOTE: The transaction MUST have already been sanity checked with the
 // CheckTransactionSanity function prior to calling this function.
 func CheckTransactionInputs(tx *btcutil.Tx, isNew bool, txHeight int32, utxoView *UtxoViewpoint, chainParams *chaincfg.Params) (int64, wire.TxAssets, error) {
+	var plan planConfig
+	if utxoView != nil {
+		plan = utxoView.plan
+	}
+	return plan.checkInputs(tx, isNew, txHeight, utxoView, chainParams, nil)
+}
+
+func (p planConfig) checkInputs(tx *btcutil.Tx, isNew bool, txHeight int32,
+	utxoView *UtxoViewpoint, chainParams *chaincfg.Params, ordinaryFees *int64) (int64, wire.TxAssets, error) {
 	// Coinbase transactions have no inputs.
 	msgTx := tx.MsgTx()
 	if msgTx.IsNativeXAP() {
@@ -1263,6 +1285,9 @@ func CheckTransactionInputs(tx *btcutil.Tx, isNew bool, txHeight int32, utxoView
 	// feeRanges 是totalInSatsRange减去所有的out后剩余的sats范围
 	feeTxAssets := totalInTxAssets
 	if err := checkContractBaseGasFee(msgTx, feeTxAssets, txHeight, chainParams); err != nil {
+		return 0, nil, err
+	}
+	if err := p.ordinaryFee(msgTx, txHeight, utxoView, chainParams, txFeeInSatoshi, ordinaryFees); err != nil {
 		return 0, nil, err
 	}
 	// rangeSize := RangesSize(feeRanges)
@@ -1597,9 +1622,15 @@ func (b *BlockChain) checkConnectBlockForPrepared(node *blockNode, block *btcuti
 	if err != nil {
 		return err
 	}
- if xap.hasNativeSpends(){
-  for i,tx:=range block.Transactions(){if checked:=xap.nativeSpendAt(i);checked!=nil{if err:=view.installCheckedNativeXAPSpend(tx,node.height,checked);err!=nil{return err}}}
- }
+	if xap.hasNativeSpends() {
+		for i, tx := range block.Transactions() {
+			if checked := xap.nativeSpendAt(i); checked != nil {
+				if err := view.installCheckedNativeXAPSpend(tx, node.height, checked); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if b.chainParams.ContractsActive(node.height) {
 		if err := b.validateContractBlockFor(block, view, branch); err != nil {
 			return err
@@ -1773,7 +1804,7 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 	// still relatively cheap as compared to running the scripts) checks
 	// against all the inputs when the signature operations are out of
 	// bounds.
-	var totalFees int64
+	var totalFees, ordinaryFees int64
 	totalFeeAssets := wire.TxAssets{}
 	nativeApplied := make(map[*btcutil.Tx]bool, len(nativeChecked))
 	// Native execution always retains its actual undo rows, even during
@@ -1806,8 +1837,8 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 			// above has no SatoshiNet input, balance, or network fee.
 			continue
 		}
-		txFee, feeAssets, err := CheckTransactionInputs(tx, false, node.height, view,
-			b.chainParams)
+		txFee, feeAssets, err := b.plan.checkInputs(tx, false, node.height, view,
+			b.chainParams, &ordinaryFees)
 		if err != nil {
 			return err
 		}
@@ -1852,6 +1883,18 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 	if err := checkCoinbaseFees(transactions[0].MsgTx(), expectedSatoshiOut,
 		totalFeeAssets); err != nil {
 		return err
+	}
+	if xap.hasItems() && xap.hasNativeSpends() && !planReward(transactions[0].MsgTx(), totalFeeAssets, expectedSatoshiOut) {
+		return ruleError(ErrBadCoinbaseValue, "coinbase must collect the actual native T fee")
+	}
+	if ordinaryFees > 0 {
+		// Other transaction classes keep their existing settlement rules.
+		for _, out := range transactions[0].MsgTx().TxOut {
+			ordinaryFees -= out.Value
+		}
+		if ordinaryFees > 0 {
+			return ruleError(ErrBadCoinbaseValue, "coinbase omits ordinary SatoshiNet fees")
+		}
 	}
 
 	// Don't run scripts if this node is before the latest known good

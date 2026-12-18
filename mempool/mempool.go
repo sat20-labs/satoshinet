@@ -494,7 +494,7 @@ func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 	txHash := tx.Hash()
 	if mp.cfg.PrepareDevXAPCombined != nil {
 		if desc := mp.pool[*txHash]; desc != nil {
-			if key, ok := devPoolHost(desc.Tx.MsgTx()); ok && mp.devXAPByHost[key] == *txHash {
+			if key, ok := mp.pendingHost(desc.Tx.MsgTx()); ok && mp.devXAPByHost[key] == *txHash {
 				delete(mp.devXAPByHost, key)
 				delete(mp.pool, *txHash)
 				atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
@@ -560,7 +560,7 @@ func (mp *TxPool) RemoveTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 func (mp *TxPool) RemoveDoubleSpends(tx *btcutil.Tx) {
 	// Protect concurrent access.
 	mp.mtx.Lock()
-	if key, ok := devPoolHost(tx.MsgTx()); mp.cfg.PrepareDevXAPCombined != nil && ok {
+	if key, ok := mp.pendingHost(tx.MsgTx()); mp.cfg.PrepareDevXAPCombined != nil && ok {
 		if pending := mp.pool[mp.devXAPByHost[key]]; pending != nil && *pending.Tx.Hash() != *tx.Hash() {
 			mp.removeTransaction(pending.Tx, false)
 		}

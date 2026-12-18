@@ -56,7 +56,11 @@ func checkNativeSpendShape(tx *btcutil.Tx, slots map[byte]uint32) (nativeSpendSh
 		if out == nil {
 			return nativeSpendShape{}, wire.ErrInvalidNativeXAPFrame
 		}
-		if foreign[uint32(i)] {
+		// Its script is the authenticated recovery lock, not a UTXO.
+		if i == 0 && txscript.NativePrivateBurn(msg) {
+			continue
+		}
+		if foreign[uint32(i)] || i == 0 && txscript.NativeTBurn(msg) {
 			if !txscript.IsUnspendable(out.PkScript) {
 				return nativeSpendShape{}, wire.ErrInvalidNativeXAPFrame
 			}
@@ -145,11 +149,11 @@ func equalNativeSpendOutput(a, b *wire.TxOut) bool {
 // Retain the actual verifier-selected output shapes after nativeSpends has
 // been consumed. It is neither a source-proof cache nor a persisted ledger.
 type nativeXAPBlockEffects struct {
-	block, parent chainhash.Hash
-	height int32
+	block, parent  chainhash.Hash
+	height         int32
 	ids, witnesses []chainhash.Hash
-	shapes map[chainhash.Hash]nativeSpendShape
-	journal []SpentTxOut
+	shapes         map[chainhash.Hash]nativeSpendShape
+	journal        []SpentTxOut
 }
 
 func checkedNativeXAPBlockEffects(block *btcutil.Block, shapes map[chainhash.Hash]nativeSpendShape, journal []SpentTxOut) *nativeXAPBlockEffects {
@@ -206,8 +210,8 @@ func checkNativeXAPBlockEffects(block *btcutil.Block, view *UtxoViewpoint,
 		return err
 	}
 	type effect struct {
-		out *wire.TxOut
-		height int32
+		out                      *wire.TxOut
+		height                   int32
 		coinbase, nativeT, spent bool
 	}
 	expected := make(map[wire.OutPoint]effect)

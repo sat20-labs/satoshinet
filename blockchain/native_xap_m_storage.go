@@ -60,7 +60,7 @@ func (cfg *DevBTCNativeMConfig) PreflightDevBTCNativeMIndexer(db database.DB, pa
 // Candidate and source reconstruction share the same wire grammar as each
 // other. The development binder also ties these to the stored-output codec.
 type devBTCSemiFrameCodec struct {
-	slot byte
+	slot    byte
 	parse   func([]byte, wire.NativeXAPContext, int32, int) (*wire.MsgTx, *wire.NativeXAPFrame, error)
 	rebuild func(wire.NativeXAPContext, int32, []byte, []byte, wire.NativeXAPBTCInboundMOutput, int) (*wire.MsgTx, *wire.NativeXAPFrame, error)
 	encode  devBTCSemiFrameEncoder
@@ -174,7 +174,20 @@ func decodeStoredNativeM(serialized []byte) (*wire.TxOut, int32, int, error) {
 
 // nativeXAPStorageSlot is resolved from the already verified instance and
 // exact durable scope. A stored output cannot select or change that slot.
+func (m *devBTCNativeMContext) privateStorage(dbTx database.Tx) bool {
+	if m != nil {
+		return m.hasDevBTCNativeMStorage() || m.fManifest != nil
+	}
+	_, ok := planMSlot(dbTx)
+	return ok
+}
+
 func (m *devBTCNativeMContext) nativeXAPStorageSlot(dbTx database.Tx) (byte, error) {
+	if m == nil {
+		if slot, ok := planMSlot(dbTx); ok {
+			return slot, nil
+		}
+	}
 	if m.hasDevBTCNativeMStorage() {
 		store, err := m.nativeMStorageForDB(dbTx)
 		if err != nil {
@@ -195,7 +208,7 @@ func (m *devBTCNativeMContext) nativeXAPStorageSlot(dbTx database.Tx) (byte, err
 // existing T-only scope. This is only a storage capability. The callers
 // must still commit the exact authenticated UTXO transition.
 func nativeXAPAllowsTStorage(dbTx database.Tx, m *devBTCNativeMContext) bool {
-	if m.hasDevBTCNativeMStorage() || (m != nil && m.fManifest != nil) {
+	if m.privateStorage(dbTx) {
 		_, err := m.nativeXAPStorageSlot(dbTx)
 		return err == nil
 	}

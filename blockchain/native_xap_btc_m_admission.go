@@ -629,6 +629,11 @@ func (m *devBTCNativeMContext) candidates(block *btcutil.Block) ([]devBTCNativeM
 // the exact approved raw block saved in ffldb, not another proposal sharing
 // its header or a KnownValid flag. Canonical retries never call the source.
 func (b *BlockChain) prepareDevXAPBlock(block *btcutil.Block, flags BehaviorFlags, allowUnsigned bool) (*devXAPCombinedBlock, error) {
+	// Only ProcessBlock receives a signed block. Templates and local PoS
+	// approval must never use incomplete settlement evidence.
+	if items, err := b.prepareItems(block.MsgBlock(), !allowUnsigned); items != nil || err != nil {
+		return items, err
+	}
 	m := b.devBTCNativeM
 	newNative := hasNativeXAPBlockTxs(block.MsgBlock())
 	ethBTC := ethBTCMember(block.MsgBlock())
@@ -873,6 +878,9 @@ func dbStoreDevBTCNativeMBlock(dbTx database.Tx, block *btcutil.Block) error {
 // parent and still-current operation. Cold replay uses a separate reader and
 // can never use this as admission authority.
 func (b *BlockChain) checkDevXAPPlanBinding(node *blockNode, block *btcutil.Block, p *devXAPCombinedBlock) error {
+	if p.hasItems() || b.plan.hasPlanMember(block.MsgBlock()) {
+		return b.checkItems(node, block, p)
+	}
 	if p.hasNativeSpends() || p.hasNativeM() && b.devBTCNativeM.indexedETHInbound() || p.hasETHBTC() {
 		return b.checkIndexedNativeSpendBinding(node, block, p)
 	}

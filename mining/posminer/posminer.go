@@ -152,6 +152,10 @@ func (m *POSMiner) submitBlock(block *btcutil.Block) bool {
 	}
 	// Process this block using the same rules as blocks coming from other
 	// nodes.  This will in turn relay it to the network like normal.
+	if err := m.checkPlan(msgBlock); err != nil {
+		utils.Log.Warnf("block view changed before submission: %v", err)
+		return false
+	}
 	isOrphan, err := m.cfg.ProcessBlock(block, blockchain.BFNone)
 	if err != nil {
 		// Anything other than a rule violation is an unexpected error,
@@ -645,6 +649,9 @@ func (m *POSMiner) GenerateNewBlock() (*wire.MsgBlock, error) {
 		// m.submitBlock(block)
 		// blockHash := block.Hash()
 		// utils.Log.Debugf("submitBlock %d", curHeight + 1)
+		if err := m.checkPlan(template.Block); err != nil {
+			return nil, err
+		}
 		return template.Block, nil
 	}
 
