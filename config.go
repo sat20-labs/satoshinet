@@ -110,6 +110,7 @@ func minUint32(a, b uint32) uint32 {
 //
 // See loadConfig for details on the configuration load process.
 type config struct {
+	PlanOptions
 	HomeDir                        string        `long:"homedir" description:"Directory to run satoshinet"`
 	AddCheckpoints                 []string      `long:"addcheckpoint" description:"Add a custom checkpoint.  Format: '<height>:<hash>'"`
 	AddPeers                       []string      `short:"a" long:"addpeer" description:"Add a peer to connect with at startup"`

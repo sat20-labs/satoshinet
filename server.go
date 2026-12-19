@@ -222,6 +222,7 @@ type server struct {
 	shutdown      int32
 	shutdownSched int32
 	startupTime   int64
+	planLink      planLink
 	dkvsState     dkvsp2p.NodeState
 
 	// Peer callbacks run outside wg; share this barrier with final DB closure.
@@ -4173,7 +4174,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		contractGasAssetNameForParams(s.chainParams))
 
 	// Create a new block chain instance with the appropriate configuration.
-	s.chain, err = blockchain.New(&blockchain.Config{
+	chainConfig := &blockchain.Config{
 		DB:                     s.db,
 		Interrupt:              interrupt,
 		ChainParams:            s.chainParams,
@@ -4191,7 +4192,11 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 
 		DevXAPCombinedRegistration: devXAP,
 		DevBTCNativeM:              devM,
-	})
+	}
+	if err = s.planLink.configure(chainConfig); err != nil {
+		return nil, err
+	}
+	s.chain, err = blockchain.New(chainConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -4253,7 +4258,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist, peers []string,
 		AddrIndex:          s.addrIndex,
 		FeeEstimator:       s.feeEstimator,
 	}
-	if devXAP != nil || devM != nil && devM.ArrivalMode == blockchain.DevETHNativeArrivalT || s.chain.PrivateBTCAnchorEnabled() {
+	if s.planLink.enabled() || devXAP != nil || devM != nil && devM.ArrivalMode == blockchain.DevETHNativeArrivalT || s.chain.PrivateBTCAnchorEnabled() {
 		txC.PrepareDevXAPCombined = s.chain.PrepareDevXAPCombinedRelay
 	}
 	s.txMemPool = mempool.New(&txC)

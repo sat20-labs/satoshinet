@@ -459,6 +459,13 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 	if len(localPubKey) != 0 && strings.EqualFold(hex.EncodeToString(localPubKey), server.miningPubKey) {
 		server.dkvsSign = stp.SignMsg
 	}
+	if server.planLink.enabled() {
+		stop, err := server.planLink.start(server)
+		if err != nil {
+			return err
+		}
+		defer func() { returnErr = errors.Join(returnErr, stop()) }()
+	}
 	server.Start()
 	if serverChan != nil {
 		serverChan <- server
@@ -473,6 +480,8 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 	select {
 	case <-interrupt:
 		return nil
+	case err := <-server.planLink.failure():
+		return err
 	case err := <-nativeMOutcome:
 		return err
 	}
