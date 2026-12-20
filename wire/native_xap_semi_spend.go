@@ -45,7 +45,9 @@ func (f *NativeXAPSemiSpendFull) ProofBytes() []byte {
 func (f *NativeXAPSemiSpendFull) InputWitnesses() []TxWitness {
 	stacks := make([]TxWitness, len(f.stacks))
 	for i, stack := range f.stacks {
-		stacks[i] = TxWitness{bytes.Clone(stack[0])} // precisely one item
+		if len(stack) > 0 {
+			stacks[i] = TxWitness{bytes.Clone(stack[0])}
+		}
 	}
 	return stacks
 }
@@ -71,6 +73,9 @@ func ParseNativeXAPSemiSpendFull(raw []byte, expected NativeXAPContext, expected
 		parsed, err := readNativeXAPBaseCoreWithOutputSyntax(core, version, len(raw)-nativeXAPBaseHeaderSize, false, nativeXAPOutputSyntax{stock: true})
 		if err != nil || !isNativeXAPSemiSpendBase(parsed, expected, count) {
 			return ErrInvalidNativeXAPFrame
+		}
+		if nativeJointFExit(parsed) {
+			minWitness = NativeXAPSemiSpendProofSize + count + 1 + nativeXAPFullMoveAuthSize
 		}
 		// The common core reader is unbuffered. Tighten the remaining
 		// budget before ReadNativeXAPFrame allocates the witness payload.
@@ -111,7 +116,11 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 	}
 	witnessLen := NativeXAPSemiSpendProofSize
 	fullTags := 0
-	for _, stack := range stacks {
+	for i, stack := range stacks {
+		if i > 0 && len(stack) == 0 && isNativeXAPFTag(stacks[0]) {
+			witnessLen++
+			continue
+		}
 		if isNativeXAPFTag(stack) {
 			fullTags++
 		} else if !isNativeXAPSemiSpendStack(stack) {
@@ -130,7 +139,9 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	for i, stack := range stacks {
-		tx.TxIn[i].Witness = TxWitness{bytes.Clone(stack[0])}
+		if len(stack) > 0 {
+			tx.TxIn[i].Witness = TxWitness{bytes.Clone(stack[0])}
+		}
 	}
 	witness, err := encodeNativeXAPSemiSpendWitness(tx, proof, witnessLen)
 	if err != nil || len(witness) != witnessLen {
@@ -156,8 +167,7 @@ func nativeXAPSemiSpendInputCount(raw []byte, marker byte, maxBytes int) int {
 		return 0
 	}
 	count, err := ReadVarInt(bytes.NewReader(raw[nativeXAPSemiSpendCountOffset:]), 0)
-	if err != nil || count == 0 || count > uint64(maxBytes/nativeXAPInputSize) ||
-		count > uint64(maxBytes/nativeXAPSemiSpendMinStack) {
+	if err != nil || count == 0 || count > uint64(maxBytes/nativeXAPInputSize) {
 		return 0
 	}
 	return int(count)
@@ -215,7 +225,7 @@ func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) b
 	if !tx.IsNativeXAP() || tx.nativeXAP.context != expected || len(tx.TxIn) != count {
 		return false
 	}
-	allocation := tx.IsNativeFAllocation()
+	allocation := tx.IsNativeFAllocation() || tx.IsJointFullExit()
 	for i, out := range tx.TxOut {
 		if out == nil || out.SAssets != nil && out.SAssets.Mode != PrivacyModeSemi && !allocation &&
 			!((i < len(tx.TxOut)-1 || len(tx.TxOut) == 1) && nativeFundedFOutputs(tx)) && !(i == 1 && nativeFExitChange(tx)) {
@@ -238,7 +248,7 @@ func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) b
 // An F to T, C or M departure can have a single local F return. Only a
 // full authorization tag may use this ordering in the semi-spend frame.
 func nativeFExitChange(tx *MsgTx) bool {
-	if !xwire.NativeFEnabled || len(tx.TxIn) != 1 || len(tx.TxOut) != 2 {
+	if !xwire.NativeFEnabled || len(tx.TxIn) == 0 || len(tx.TxOut) != 2 {
 		return false
 	}
 	pay, back := tx.TxOut[0], tx.TxOut[1]
@@ -252,7 +262,7 @@ func nativeFExitChange(tx *MsgTx) bool {
 			return false
 		}
 		if pay.SAssets.NativeTicker() != "" {
-			if len(pay.SAssets.Recovery) != 64 || !back.IsFCExitReturn() {
+			if len(pay.SAssets.Recovery) != 64 || (len(tx.TxIn) == 1) != back.IsFCExitReturn() {
 				return false
 			}
 			_, _, err := parse(pay.PkScript)
@@ -359,14 +369,65 @@ func (msg *MsgTx) IsNativeXAPFConversion() bool {
 	return ok
 }
 
+// IsJointFullExit checks the unsigned multi-input F destination.
+// The native verifier authenticates every input and any return.
+func (tx *MsgTx) IsJointFullExit() bool {
+	if !xwire.NativeFEnabled || !tx.IsNativeXAP() || len(tx.TxIn) < 2 || tx.LockTime != 0 || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
+		return false
+	}
+	o := tx.TxOut[0]
+	if o == nil || o.Value != 0 || len(o.Assets) != 0 || o.SAssets == nil || o.SAssets.Mode != PrivacyModeFull {
+		return false
+	}
+	_, _, err := xwire.ParseFullD3Script(o.PkScript)
+	return err == nil
+}
+
+// One owner tag at vin 0 covers all F commitments in the exit proof.
+// Later input stacks are empty only for this independent departure.
+func nativeJointFExit(tx *MsgTx) bool {
+	if tx.IsJointFullExit() {
+		return true
+	}
+	if !xwire.NativeFEnabled || len(tx.TxIn) < 2 || tx.LockTime != 0 ||
+		len(tx.TxOut) != 1 && !nativeFExitChange(tx) {
+		return false
+	}
+	pay := tx.TxOut[0]
+	if pay == nil || pay.Value != 0 {
+		return false
+	}
+	if pay.SAssets != nil && pay.SAssets.NativeTicker() != "" {
+		_, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
+		return err == nil && len(tx.nativeXAP.txData) > 3 && len(pay.SAssets.Recovery) == 64
+	}
+	if !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
+		return false
+	}
+	if pay.SAssets != nil {
+		_, _, err := xwire.ParseSemiD3Script(pay.PkScript)
+		return err == nil && pay.SAssets.Mode == PrivacyModeSemi && pay.SAssets.NativeTicker() == "" && len(pay.Assets) == 0
+	}
+	_, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
+	return err == nil && len(pay.Assets) == 1
+}
+
 func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 	if !tx.IsNativeXAP() || !tx.nativeXAP.context.regtest() || len(proof) != NativeXAPSemiSpendProofSize {
 		return ErrInvalidNativeXAPFrame
 	}
 	count := len(tx.TxIn)
-	if count < 1 || count > MaxBlockPayload/nativeXAPSemiSpendMinStack ||
+	if count < 1 || count > MaxBlockPayload/nativeXAPInputSize ||
 		!isNativeXAPSemiSpendBase(tx, tx.nativeXAP.context, count) {
 		return ErrInvalidNativeXAPFrame
+	}
+	if nativeJointFExit(tx) && isNativeXAPFTag(tx.TxIn[0].Witness) {
+		for _, in := range tx.TxIn[1:] {
+			if len(in.Witness) != 0 {
+				return ErrInvalidNativeXAPFrame
+			}
+		}
+		return nil
 	}
 	fullTags := 0
 	for _, in := range tx.TxIn {
@@ -375,6 +436,12 @@ func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 		} else if !isNativeXAPSemiSpendStack(in.Witness) {
 			return ErrInvalidNativeXAPFrame
 		}
+	}
+	if nativeJointFExit(tx) && fullTags != 0 {
+		return ErrInvalidNativeXAPFrame // Only the leading tag form above is valid.
+	}
+	if tx.IsJointFullExit() {
+		return nil
 	}
 	// All inputs for this layout carry ordinary signatures.
 	if tx.IsNativeFAllocation() {

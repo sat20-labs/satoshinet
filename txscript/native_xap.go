@@ -361,6 +361,9 @@ func nativeFundedCreate(tx *wire.MsgTx) bool {
 }
 
 func nativePrivateParts(tx *wire.MsgTx, version int32, ctx wire.NativeXAPContext, prev map[wire.OutPoint]NativeXAPPrevout, limit int, slot byte) (*nativeXAPTaprootIngredients, error) {
+	if tx.IsJointFullExit() {
+		return prepareNativeTaproot(tx, version, ctx, prev, limit, &slot, true, false)
+	}
 	if tx.IsNativeFAllocation() {
 		for _, o := range tx.TxOut {
 			if o.SAssets != nil && o.SAssets.Mode == wire.PrivacyModeFull {
@@ -400,9 +403,13 @@ func checkNativeSemiSpendShape(tx *wire.MsgTx, previous map[wire.OutPoint]Native
 	if hasM {
 		return nil
 	}
-	// A T input may fund one external C or M receipt.
-	if len(tx.TxIn) == 1 && NativeTPrivateInput(tx, previous[tx.TxIn[0].PreviousOutPoint].Output) &&
-		tx.TxOut[0].SAssets.SpendChain != uint32(spendSlot) {
+	// All T predecessors fund the same external receipt.
+	if nativePrivateD3(tx) && tx.TxOut[0].SAssets.SpendChain != uint32(spendSlot) {
+		for _, in := range tx.TxIn {
+			if !NativeTPrivateInput(tx, previous[in.PreviousOutPoint].Output) {
+				return wire.ErrInvalidNativeXAPFrame
+			}
+		}
 		return nil
 	}
 	for _, out := range tx.TxOut {

@@ -1214,6 +1214,7 @@ func (b *BaseIndexer) processBlock(block *common.Block, ordinaryBTCD3 bool) {
 		nativeExport := b.skipNativeTD3SatsProjection(block, txIndex, ordinaryBTCD3)
 		privateOutputs := b.nativeMLocalProjection(block, txIndex) || b.nativeFCreateProjection(tx.MsgTx)
 		fixedPrivateInput := b.nativeMToTSatsProjection(block, txIndex)
+		privateDeparture := false
 
 		if !b.IsMainnet() {
 			// 聪网测试网处理anchorTx的一个bug导致AnchorTx出现多次
@@ -1226,7 +1227,7 @@ func (b *BaseIndexer) processBlock(block *common.Block, ordinaryBTCD3 bool) {
 		var ascend *common.AscendData
 		for vin, input := range tx.Inputs {
 			fVin, fConversion := tx.MsgTx.NativeXAPFTagVin()
-			if fixedPrivateInput && vin == 0 || fConversion && vin == fVin {
+			if fixedPrivateInput && vin == 0 || fConversion && (vin == fVin || nativeExport) {
 				continue // The private predecessor is not a transparent index row.
 			}
 			if nativeAnchor && input.Vout == wire.AnchorTxOutIndex {
@@ -1269,7 +1270,9 @@ func (b *BaseIndexer) processBlock(block *common.Block, ordinaryBTCD3 bool) {
 			// delete the utxo from the utxo index
 			inputUtxo, ok := b.utxoIndex.Index[utxoKey]
 			if !ok {
-				if privateOutputs && !fConversion && vin == 0 {
+				if privateOutputs && !fConversion && (vin == 0 || privateDeparture) {
+					// A validated D3 spends one source mode across all inputs.
+					privateDeparture = nativeExport
 					continue // A private predecessor has no legacy index row.
 				}
 				common.Log.Panicf("%s does not exist in the utxo index", utxoKey)
@@ -1482,7 +1485,7 @@ func (b *BaseIndexer) nativeMLocalProjection(block *common.Block, slot int) bool
 	if msg == nil || !msg.IsNativeXAPSemiSpend() || len(msg.TxIn) != len(tx.Inputs) || len(msg.TxOut) != len(tx.Outputs) {
 		return false
 	}
-	if txscript.NativeMChange(msg) || txscript.NativeTPrivateChange(msg) || txscript.NativePrivateToT(msg) || txscript.NativeFToMExit(msg) {
+	if msg.IsJointFullExit() || txscript.NativeSemiD3(msg) || txscript.NativePrivateToT(msg) {
 		return true
 	}
 	if msg.IsNativeXAPFConversion() {
@@ -1515,7 +1518,13 @@ func isLegacyPrivateM(out *wire.TxOut) bool {
 // Only a public return is a legacy UTXO, whether the remote
 // destination is T, C or M. Prefetch and block processing must agree.
 func omitNativeDeparture(tx *wire.MsgTx, i int) bool {
-	return i != 1 || !txscript.NativeTChange(tx) && !txscript.NativeTPrivateChange(tx)
+	if i != 1 {
+		return true
+	}
+	if tx.IsJointFullExit() {
+		return tx.TxOut[i].SAssets != nil || len(tx.TxOut[i].Assets) == 0
+	}
+	return !txscript.NativeTChange(tx) && !txscript.NativeTPrivateChange(tx)
 }
 
 func isNativeTD3Projection(tx *wire.MsgTx) bool {
@@ -1539,7 +1548,7 @@ func (b *BaseIndexer) skipNativeTD3SatsProjection(block *common.Block, slot int,
 	// prevouts. The output loops retain a local T return at its real vout.
 	if slot > 0 && b.chaincfgParam.Net == wire.RegNet {
 		msg := block.Transactions[slot].MsgTx
-		semiExit := txscript.NativeSemiD3(msg)
+		semiExit := txscript.NativeSemiD3(msg) || msg.IsJointFullExit()
 		if txscript.NativeTransparentD3(msg) || semiExit {
 			return true
 		}
@@ -1813,7 +1822,7 @@ func (b *BaseIndexer) prefetchIndexesFromDB(block *common.Block, ordinaryBTCD3 b
 			nativeExport := b.skipNativeTD3SatsProjection(block, slot, ordinaryBTCD3)
 			for vin, input := range tx.Inputs {
 				fVin, fConversion := tx.MsgTx.NativeXAPFTagVin()
-				if fixedPrivateInput && vin == 0 || fConversion && vin == fVin {
+				if fixedPrivateInput && vin == 0 || fConversion && (vin == fVin || nativeExport) {
 					continue
 				}
 				if input.Vout >= wire.AnchorTxOutIndex {

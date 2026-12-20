@@ -16,8 +16,10 @@ import (
 // PlanSource is pinned when the isolated regtest node opens. Current must
 // be a nonblocking snapshot, never an RPC or a call back into the node.
 type PlanSource struct {
-	Chains  []chainview.Activation
-	Current func() (chainview.View, error)
+	// ConfigID pins the local provisioning facts for a T-only ledger.
+	ConfigID [32]byte
+	Chains   []chainview.Activation
+	Current  func() (chainview.View, error)
 	// Export reads source evidence only during unlocked preparation.
 	Export func(context.Context, uint32, string) (indexapi.ExportSource, error)
 	// Origin checks the published BTC source and native parent without I/O.
@@ -54,6 +56,9 @@ func (p planConfig) pin(params *chaincfg.Params) (planConfig, error) {
 		(source.FeeCut != nil) != (source.PoolOwner != ([32]byte{})) ||
 		(source.FeeCut != nil) != (source.HistoricalFeeCut != nil) ||
 		source.FeeCut != nil && (source.Previous == nil || source.ETHOrigin == nil) {
+		return planConfig{}, chainview.ErrHistory
+	}
+	if source.Export != nil && source.M == nil && source.ConfigID == ([32]byte{}) {
 		return planConfig{}, chainview.ErrHistory
 	}
 	if (source.M == nil) != (source.Registered == nil) || source.M != nil && (source.Previous == nil || len(source.M.Verifiers().Pins()) == 0) {

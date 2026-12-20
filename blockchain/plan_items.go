@@ -79,6 +79,9 @@ func (b *BlockChain) prepareItemRelay(tx *btcutil.Tx) (*DevXAPCombinedRelay, err
 	}
 	best := b.BestSnapshot()
 	height := best.Height + 1
+	if !b.plan.active(height) {
+		return nil, ErrDevXAPCombinedDisabled
+	}
 	tips, err := b.plan.tips(best.Hash, height)
 	if err != nil {
 		return nil, err
@@ -155,8 +158,12 @@ func (cfg planConfig) itemScope() []byte {
 	if cfg.XAPPlan.M != nil {
 		return cfg.XAPPlan.semiScope(u)
 	}
-	id := sha256.Sum256(append([]byte("xap/regtest/account/btc-anchor/"), u[:]...))
-	return append([]byte{devBTCNativeTProfileTag}, id[:]...)
+	h := sha256.New()
+	h.Write([]byte("xap/regtest/account/btc-anchor/"))
+	h.Write(u[:])
+	h.Write(cfg.XAPPlan.ConfigID[:])
+	h.Write(cfg.XAPPlan.PoolOwner[:])
+	return h.Sum([]byte{devBTCNativeTProfileTag})
 }
 
 func (cfg planConfig) matchesScope(scope []byte) bool {
@@ -174,6 +181,9 @@ func (b *BlockChain) prepareItems(block *wire.MsgBlock, historical bool) (*devXA
 	best := b.BestSnapshot()
 	if block.Header.PrevBlock != best.Hash || len(block.Transactions) < 2 || block.Transactions[0] == nil || !IsCoinBaseTx(block.Transactions[0]) {
 		return nil, chainview.ErrNotReady
+	}
+	if !b.plan.active(best.Height + 1) {
+		return nil, ErrDevXAPCombinedDisabled
 	}
 	p := newItemPlan(best.Hash, best.Height+1)
 	p.hash = block.BlockHash()

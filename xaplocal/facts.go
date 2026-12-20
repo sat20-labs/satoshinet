@@ -19,7 +19,7 @@ import (
 
 // No indexer database or implementation is linked into the node.
 type Ledger interface {
-	NodeView() View
+	NodeView(context.Context) View
 	NativeRegistered(chainview.Point, indexapi.Frontier, wire.AssetName) (txscript.NativeXAPRegisteredAsset, error)
 	PlanExport(context.Context, uint32, string) (indexapi.ExportSource, error)
 	NativePrevious(chainview.Point, indexapi.Frontier, wire.OutPoint) (txscript.NativeXAPPrevout, indexapi.PlanReceipt, error)
@@ -35,6 +35,9 @@ type View struct {
 	BTC, ETH *Origin
 	Current  *chainview.View
 }
+
+const viewLifetime = time.Second
+
 type prevQuery struct {
 	Point chainview.Point
 	Head  indexapi.Frontier
@@ -65,8 +68,11 @@ type cut struct {
 
 func FactsHandler(l Ledger) http.Handler {
 	m := http.NewServeMux()
-	handle(m, "view", func(context.Context, struct{}) (View, error) {
-		return l.NodeView(), nil
+	handle(m, "view", func(ctx context.Context, _ struct{}) (View, error) {
+		// Leave time to return the historical prefix if a live host stalls.
+		probe, cancel := context.WithTimeout(ctx, viewLifetime/2)
+		defer cancel()
+		return l.NodeView(probe), nil
 	})
 	handle(m, "export", func(ctx context.Context, q locator) (indexapi.ExportSource, error) {
 		return l.PlanExport(ctx, q.Chain, q.ID)
@@ -129,7 +135,7 @@ func (r *Reader) Run(ctx context.Context) {
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	for ctx.Err() == nil {
-		until := time.Now().Add(time.Second)
+		until := time.Now().Add(viewLifetime)
 		read, cancel := context.WithDeadline(ctx, until)
 		var s View
 		err := r.peer.call(read, "view", struct{}{}, &s)
@@ -192,8 +198,10 @@ func (r *Reader) previous(p chainview.Point, h indexapi.Frontier, id wire.OutPoi
 }
 func (r *Reader) Source(l *Link) *blockchain.PlanSource {
 	owner, _ := indexapi.ParseID(l.PoolOwner)
+	id, _ := indexapi.ParseID(l.id)
 	s := &blockchain.PlanSource{
-		Chains: l.Chains(), PoolOwner: owner, Current: r.current, Previous: r.previous,
+		ConfigID: id,
+		Chains:   l.Chains(), PoolOwner: owner, Current: r.current, Previous: r.previous,
 		Origin:    func() (chainview.Point, indexapi.Frontier, error) { return r.last().BTC.get() },
 		ETHOrigin: func() (chainview.Point, indexapi.Frontier, error) { return r.last().ETH.get() },
 		Export: func(ctx context.Context, c uint32, id string) (indexapi.ExportSource, error) {

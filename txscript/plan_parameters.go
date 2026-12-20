@@ -18,11 +18,11 @@ func BindPlanKeys(s indexapi.AccountStatus, genesis string, k *txcore.PlanKeys) 
 	var p *PlanM
 	var err error
 	r := &s.Rules
+	if genesis == "" || r.ETHGenesis != "" && r.ETHGenesis != genesis {
+		return s, nil, indexapi.ErrInstance
+	}
+	r.ETHGenesis = genesis
 	if k != nil {
-		if genesis == "" || r.ETHGenesis != "" && r.ETHGenesis != genesis {
-			return s, nil, indexapi.ErrInstance
-		}
-		r.ETHGenesis = genesis
 		if k.Set != nil {
 			if err = r.UseBaskets(k.Set); err != nil {
 				return s, nil, err

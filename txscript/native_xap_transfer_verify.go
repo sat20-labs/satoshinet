@@ -252,7 +252,7 @@ func NativeTransparentD3(tx *wire.MsgTx) bool {
 // nativePrivateD3 is shared by the unsigned base and the signed form.
 // A single C or M receipt can be followed only by a local T return.
 func nativePrivateD3(tx *wire.MsgTx) bool {
-	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) != 1 || tx.TxIn[0] == nil ||
+	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) == 0 || tx.TxIn[0] == nil ||
 		len(tx.TxOut) < 1 || len(tx.TxOut) > 2 {
 		return false
 	}
@@ -312,7 +312,7 @@ func NativeTPrivateInput(tx *wire.MsgTx, prev *wire.TxOut) bool {
 // projection also checks the local return mode, lock and viewing key.
 func NativeMChange(tx *wire.MsgTx) bool {
 	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFConversion() ||
-		len(tx.TxIn) != 1 || len(tx.TxOut) != 2 || tx.TxIn[0] == nil {
+		len(tx.TxIn) == 0 || len(tx.TxOut) != 2 || tx.TxIn[0] == nil {
 		return false
 	}
 	ctx, _, native := tx.NativeXAPFields()
@@ -343,7 +343,7 @@ func NativeFToMExit(tx *wire.MsgTx) bool {
 
 func nativePrivateExit(tx *wire.MsgTx) bool {
 	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() ||
-		len(tx.TxIn) != 1 || tx.TxIn[0] == nil || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || tx.LockTime != 0 {
+		len(tx.TxIn) == 0 || tx.TxIn[0] == nil || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || tx.LockTime != 0 {
 		return false
 	}
 	ctx, data, native := tx.NativeXAPFields()
@@ -385,10 +385,19 @@ func nativePrivateExit(tx *wire.MsgTx) bool {
 // CheckCExit binds its physical UTXO to the authenticated input.
 func NativeCChange(tx *wire.MsgTx) bool {
 	if !xwire.NativeExitChangeEnabled || tx == nil || !tx.IsNativeXAPSemiSpend() ||
-		len(tx.TxIn) != 1 || tx.TxIn[0] == nil || len(tx.TxOut) != 2 {
+		len(tx.TxIn) == 0 || tx.TxIn[0] == nil || len(tx.TxOut) != 2 {
 		return false
 	}
 	pay, back := tx.TxOut[0], tx.TxOut[1]
+	if len(tx.TxIn) > 1 {
+		if pay == nil || pay.SAssets.NativeTicker() == "" || len(pay.SAssets.Recovery) != 64 || back == nil || back.SAssets == nil || back.Value != 0 || len(back.Assets) != 0 {
+			return false
+		}
+		if tx.IsNativeXAPFConversion() {
+			return back.SAssets.Mode == wire.PrivacyModeFull && !back.IsFCExitReturn()
+		}
+		return back.SAssets.Mode == wire.PrivacyModeSemi && IsPayToTaproot(back.PkScript) && !back.SAssets.IsSemiReturn()
+	}
 	if pay == nil || pay.Value != 0 || len(pay.Assets) != 0 || pay.SAssets.NativeTicker() == "" || len(pay.SAssets.Recovery) != 64 ||
 		back == nil || back.Value != 0 || len(back.Assets) != 0 ||
 		tx.IsNativeXAPFConversion() != back.IsFCExitReturn() ||
@@ -406,10 +415,13 @@ func NativeSemiD3(tx *wire.MsgTx) bool {
 	if tx == nil || !tx.IsNativeXAPSemiSpend() || len(tx.TxOut) == 0 {
 		return false
 	}
+	if tx.IsJointFullExit() {
+		return false
+	}
 	if nativePrivateExit(tx) || NativeCChange(tx) {
 		return true
 	}
-	if tx.IsNativeXAPFConversion() && (!xwire.NativeFEnabled || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 ||
+	if tx.IsNativeXAPFConversion() && (!xwire.NativeFEnabled || len(tx.TxIn) == 0 || len(tx.TxOut) != 1 ||
 		tx.TxOut[0] == nil || tx.TxOut[0].SAssets.NativeTicker() == "" || len(tx.TxOut[0].SAssets.Recovery) != 64) {
 		return false
 	}

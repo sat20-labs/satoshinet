@@ -31,17 +31,19 @@ import (
 
 // Pins are public. The node never reads the Bitcoin RPC configuration.
 type Pins struct {
-	Instance  string
-	Genesis   string
-	PoolOwner string
-	Proofs    string `json:",omitempty"`
-	Gas       string `json:",omitempty"`
-	Precision uint8  `json:",omitempty"`
-	Start     uint64 `json:",omitempty"`
+	Instance    string
+	Genesis     string
+	PoolOwner   string
+	Proofs      string `json:",omitempty"`
+	Gas         string `json:",omitempty"`
+	Precision   uint8  `json:",omitempty"`
+	Start       uint64
+	ETHStart    uint64
+	NativeStart uint64
 }
 
 func (p Pins) Chains() []chainview.Activation {
-	return []chainview.Activation{{Chain: uint32(envelope.Regtest), Start: 1}, {Chain: accounteth.Chain, Start: 1}}
+	return []chainview.Activation{{Chain: uint32(envelope.Regtest), Start: p.NativeStart}, {Chain: accounteth.Chain, Start: p.NativeStart}}
 }
 
 // Accounts uses only public provisioning facts. No node endpoint, local
@@ -54,6 +56,10 @@ func (p Pins) Accounts(dir string) (indexapi.AccountStatus, *txscript.PlanM, err
 	}
 	s := indexapi.AccountStatus{HostQuery: indexapi.HostQuery{Instance: p.Instance, Chain: btc, Genesis: chaincfg.RegressionNetParams.GenesisHash.String()}, StartHeight: p.Start, MaxActionBytes: 10000,
 		Rules: account.Rules{Bitcoin: envelope.Context{Chain: btc, Universe: u}, Enabled: map[uint32]bool{btc: true, accounteth.Chain: true}, TickerRule: asset.TickerRule{Version: 1, Height: p.Start}, GasTxID: p.Gas, GasPrecision: p.Precision}}
+	if p.Start == 0 || p.Start > chainindex.MaxHeight {
+		return s, nil, indexapi.ErrInstance
+	}
+	s.Rules.ETHStart, s.Rules.NativeStart = p.ETHStart, p.NativeStart
 	var keys *txcore.PlanKeys
 	if p.Proofs != "" {
 		pin, e := indexapi.ParseID(p.Proofs)
@@ -98,16 +104,11 @@ func Open(dir string) (*Link, error) {
 			return nil, indexapi.ErrInstance
 		}
 	}
-	var profile *txscript.PlanM
-	if p.Proofs != "" {
-		_, profile, err = p.Accounts(dir)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		if p.Gas != "" || p.Start != 0 || p.Precision != 0 {
-			return nil, indexapi.ErrInstance
-		}
+	_, profile, err := p.Accounts(dir)
+	if err != nil {
+		return nil, err
+	}
+	if p.Proofs == "" {
 		if _, err := os.Lstat(filepath.Join(dir, "proofs")); !errors.Is(err, os.ErrNotExist) {
 			return nil, indexapi.ErrInstance
 		}

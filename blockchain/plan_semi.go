@@ -76,7 +76,7 @@ func (s *PlanSource) semiScope(u [32]byte) []byte {
 }
 
 func (b *BlockChain) pinPlanM() error {
-	if b.PlanMProfile() == nil {
+	if b.plan.XAPPlan == nil || b.plan.XAPPlan.Export == nil {
 		return nil
 	}
 	if b.devBTCNativeM != nil || b.devXAPCombined != nil {

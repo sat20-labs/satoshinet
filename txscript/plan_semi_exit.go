@@ -43,7 +43,7 @@ func (p *PlanM) AccountDomain() [32]byte { return p.remote }
 // is checked by the sender, as for a routed external TRANSFER.
 func (p *PlanM) BasketExit(tx *wire.MsgTx) (account.BasketCoin, error) {
 	var z account.BasketCoin
-	if !p.UsesBaskets() || !NativeSemiD3(tx) || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 && !NativeMChange(tx) && !NativeTPrivateChange(tx) && !NativeFToMExit(tx) || tx.LockTime != 0 {
+	if !p.UsesBaskets() || !NativeSemiD3(tx) || len(tx.TxIn) == 0 || len(tx.TxOut) != 1 && !NativeMChange(tx) && !NativeTPrivateChange(tx) && !NativeFToMExit(tx) || tx.LockTime != 0 {
 		return z, txcore.ErrProfile
 	}
 	ctx, data, _ := tx.NativeXAPFields()

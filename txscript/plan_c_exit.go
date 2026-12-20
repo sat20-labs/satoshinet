@@ -20,14 +20,18 @@ func NativeCD3(tx *wire.MsgTx) bool {
 }
 
 func (p *PlanM) CDestination(tx *wire.MsgTx) (uint32, string, error) {
-	if !p.UsesBaskets() || !NativeCD3(tx) || len(tx.TxIn) != 1 || tx.TxIn[0] == nil ||
-		tx.LockTime != 0 || tx.TxIn[0].Sequence != wire.MaxTxInSequenceNum {
+	if !p.UsesBaskets() || !NativeCD3(tx) || len(tx.TxIn) == 0 || tx.LockTime != 0 {
 		return 0, "", txcore.ErrProfile
+	}
+	for _, in := range tx.TxIn {
+		if in == nil || in.Sequence != wire.MaxTxInSequenceNum {
+			return 0, "", txcore.ErrProfile
+		}
 	}
 	ctx, data, ok := tx.NativeXAPFields()
 	s := tx.TxOut[0].SAssets
 	if !ok || ctx.Universe != p.bitcoin.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} ||
-		len(data) <= 3 || !bytes.Equal(data[:3], []byte{0, 0, 0}) || len(s.Recovery) != 64 {
+		len(data) <= 3 || !bytes.Equal(data[:3], []byte{0, 0, 0}) || len(s.Recovery) != 64 || len(s.Disclosure) < 33 {
 		return 0, "", txcore.ErrProfile
 	}
 	birth := envelope.Context{Chain: planNativeChain, Universe: ctx.Universe}
@@ -104,7 +108,7 @@ func (p *PlanM) CExitDigest(base []byte, row NativeXAPPrevout) ([32]byte, error)
 // UTXO provides its real lock, commitment and original birth coordinates.
 func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*txcore.NativeCSource, *account.CEffect, error) {
 	dest, owner, err := p.CDestination(tx)
-	if err != nil || len(prev) != 1 || v.Context.Universe != p.bitcoin.Universe || v.Context.Chain != planNativeChain {
+	if err != nil || len(prev) != len(tx.TxIn) || v.Context.Universe != p.bitcoin.Universe || v.Context.Chain != planNativeChain {
 		return nil, nil, txcore.ErrProfile
 	}
 	ctx, _, _ := tx.NativeXAPFields()
@@ -114,10 +118,15 @@ func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[w
 		return nil, nil, wire.ErrInvalidNativeXAPFrame
 	}
 	op := tx.TxIn[0].PreviousOutPoint
-	prior, err := p.CExitPrior(v, op, prev[op])
-	if err != nil || prior.ID.Hash == envelope.TxID(tx.TxHash()) {
-		return nil, nil, txcore.ErrProfile
+	inputs := make([]txcore.SemiPrevious, len(tx.TxIn))
+	for i, in := range tx.TxIn {
+		id := in.PreviousOutPoint
+		inputs[i], err = p.CExitPrior(v, id, prev[id])
+		if err != nil || id.Hash == tx.TxHash() {
+			return nil, nil, txcore.ErrProfile
+		}
 	}
+	prior := inputs[0]
 	if (prior.Full != nil) != tx.IsNativeXAPFConversion() {
 		return nil, nil, txcore.ErrProfile
 	}
@@ -128,7 +137,15 @@ func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[w
 	if len(tx.TxOut) == 2 {
 		back = tx.TxOut[1]
 	}
-	st, err := txcore.CExitStatement(v, prior, p.remote, out.PkScript, [32]byte(s.Disclosure[1:33]), name, back)
+	if len(inputs) > 1 && prior.Output.Tier != txcore.TierTransparent {
+		src, _, e := p.checkJointExit(v, tx, raw, prev, frame, inputs)
+		if e != nil || src == nil || src.Ticker != name {
+			return nil, nil, txcore.ErrProfile
+		}
+		c := account.CTransfer{ToC: true, To: owner, Destination: dest, Recipient: src.Statement.Recipient, Receipt: src.Receipt}
+		return src, &account.CEffect{Transfer: c, DeployID: v.NativeDeployments[name].HostTxID, Credit: src.Receipt.Delta}, nil
+	}
+	st, err := txcore.CExitInputs(v, inputs, p.remote, out.PkScript, [32]byte(s.Disclosure[1:33]), name, back)
 	if err != nil {
 		return nil, nil, err
 	}

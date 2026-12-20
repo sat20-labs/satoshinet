@@ -29,7 +29,7 @@ func decodeNativeXAPFullWitness(tx *MsgTx, frame *NativeXAPFrame, allowSemiSpend
 	// Two signed inputs paying an F output with or without GAS
 	// change can have the same Base as an F merge. Only the signed
 	// creation has a terminal proof.
-	creation := witness.Len() == NativeXAPSemiSpendProofSize && (tx.IsNativeFundedCreation() || tx.IsNativeFAllocation())
+	creation := witness.Len() == NativeXAPSemiSpendProofSize && (tx.IsNativeFundedCreation() || tx.IsNativeFAllocation() || tx.IsJointFullExit())
 	if tx.IsNativeXAPFullMove() && !tagged && !creation {
 		if tx.Version != TxVersion || tx.LockTime != 0 || len(tx.nativeXAP.txData) == 0 ||
 			tx.TxIn[0].Sequence != MaxTxInSequenceNum || !validNativeXAPFullMovePrevious(tx.TxIn[0].PreviousOutPoint) ||

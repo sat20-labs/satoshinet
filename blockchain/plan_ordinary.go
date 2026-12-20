@@ -197,13 +197,12 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 		journal = journal[len(tx.TxIn):]
 		if b.plan.pays(tx) {
 			if txscript.NativeSemiD3(tx) || txscript.NativeFullD3(tx) {
-				if _, err := b.plan.XAPPlan.M.ExitChain(tx); err != nil || len(rows) != 1 || rows[0].Amount != 0 || rows[0].IsCoinBase {
+				if _, err := b.plan.XAPPlan.M.ExitChain(tx); err != nil || len(rows) == 0 {
 					return false, chainview.ErrHistory
 				}
-				r := rows[0]
 				mode := wire.PrivacyModeSemi
 				fullD3 := txscript.NativeFullD3(tx)
-				if fullD3 {
+				if fullD3 && !tx.IsJointFullExit() {
 					// Only F -> F uses a tag. A T, C or M input signs
 					// D3 and any local return with its P2TR key.
 					stack := tx.TxIn[0].Witness
@@ -223,19 +222,24 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 				} else if tx.IsNativeXAPFConversion() {
 					mode = wire.PrivacyModeFull
 				}
-				if r.SAssets == nil {
-					valid := len(r.Assets) == 1 && txscript.IsPayToTaproot(r.PkScript)
-					if fullD3 && xwire.HasFTChange(tx.TxOut) {
-						valid = len(r.Assets) > 0 && bytes.Equal(tx.TxOut[1].PkScript, r.PkScript)
-					} else if !fullD3 {
-						valid = txscript.NativeTPrivateInput(tx, wire.NewTxOut(r.Amount, r.Assets, r.PkScript))
-					}
-					if xwire.HasFSChange(tx.TxOut) || mode == wire.PrivacyModeFull || !r.NativeT || !valid {
+				for _, r := range rows {
+					if r.Amount != 0 || r.IsCoinBase || (r.SAssets == nil) != (rows[0].SAssets == nil) || mode != wire.PrivacyModeFull && !bytes.Equal(r.PkScript, rows[0].PkScript) {
 						return false, chainview.ErrHistory
 					}
-				} else if txscript.NativeTPrivateChange(tx) || xwire.HasFTChange(tx.TxOut) ||
-					xwire.HasFSChange(tx.TxOut) && (!bytes.Equal(tx.TxOut[1].PkScript, r.PkScript) || tx.TxOut[1].SAssets.IsNativeC() != r.SAssets.IsNativeC()) || r.NativeT || len(r.Assets) != 0 || r.SAssets.Mode != mode {
-					return false, chainview.ErrHistory
+					if r.SAssets == nil {
+						valid := len(r.Assets) == 1 && txscript.IsPayToTaproot(r.PkScript)
+						if fullD3 && xwire.HasFTChange(tx.TxOut) {
+							valid = len(r.Assets) > 0 && bytes.Equal(tx.TxOut[1].PkScript, r.PkScript)
+						} else if !fullD3 {
+							valid = txscript.NativeTPrivateInput(tx, wire.NewTxOut(r.Amount, r.Assets, r.PkScript))
+						}
+						if xwire.HasFSChange(tx.TxOut) || mode == wire.PrivacyModeFull || !r.NativeT || !valid {
+							return false, chainview.ErrHistory
+						}
+					} else if txscript.NativeTPrivateChange(tx) || xwire.HasFTChange(tx.TxOut) ||
+						xwire.HasFSChange(tx.TxOut) && (!bytes.Equal(tx.TxOut[1].PkScript, r.PkScript) || tx.TxOut[1].SAssets.IsNativeC() != r.SAssets.IsNativeC()) || r.NativeT || len(r.Assets) != 0 || r.SAssets.Mode != mode {
+						return false, chainview.ErrHistory
+					}
 				}
 				continue
 			}
@@ -267,8 +271,10 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 			}
 			paid -= out.Value
 		}
-		if err := checkPlainFee(tx, block.Height(), paid); err != nil {
-			return false, chainview.ErrHistory
+		if b.plan.active(block.Height()) {
+			if err := checkPlainFee(tx, block.Height(), paid); err != nil {
+				return false, chainview.ErrHistory
+			}
 		}
 		var ok bool
 		reward, ok = addNativeXAPSatValue(reward, paid)

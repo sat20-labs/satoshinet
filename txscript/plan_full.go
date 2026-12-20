@@ -118,6 +118,9 @@ func (p *PlanM) LocalPrivate(out *wire.TxOut) bool {
 // CheckFull authenticates the T/C/M signature or F tag, the signed
 // target slot, opening size and zero-fee proof against the actual input.
 func NativeFullD3(tx *wire.MsgTx) bool {
+	if tx != nil && tx.IsNativeXAPSemiSpend() && tx.IsJointFullExit() {
+		return true
+	}
 	if !xwire.NativeFEnabled || tx == nil || !tx.IsNativeXAPFullMove() || len(tx.TxIn) != 1 || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || tx.TxOut[0] == nil {
 		return false
 	}
@@ -133,6 +136,12 @@ func NativeFullD3(tx *wire.MsgTx) bool {
 // PlanLocalF is a shape check only. Admission also requires the
 // enrolled proof, the accepted physical input and the actual tariff.
 func PlanLocalF(tx *wire.MsgTx) bool {
+	if tx != nil && tx.IsNativeXAPSemiSpend() && tx.IsJointFullExit() {
+		return true
+	}
+	if tx != nil && tx.IsNativeXAPFConversion() && nativePrivateExit(tx) {
+		return true
+	}
 	if tx != nil && tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation() {
 		return true
 	}
@@ -162,9 +171,7 @@ func PlanLocalF(tx *wire.MsgTx) bool {
 		return ok && vin == 0 && (kind == txcore.NativeFSplit || kind.IsFPayment()) && tx.TxIn[1] != nil
 	}
 	if tx.IsNativeXAPFConversion() {
-		if nativePrivateExit(tx) {
-			return true
-		}
+
 		if len(tx.TxIn) == 2 {
 			vin, ok := tx.NativeXAPFTagVin()
 			if !ok || vin != 0 || tx.TxIn[1] == nil || tx.TxOut[0].SAssets.IsProofAnchor() {
@@ -241,7 +248,7 @@ func (p *PlanM) FullReceipt(tx *wire.MsgTx, index uint32) (txcore.DevNativeFToFR
 		id := envelope.OutPoint{Hash: envelope.TxID(tx.TxHash()), Index: index}
 		return z, &txcore.NativeFSource{ID: id, Commitment: lock, Rho: rho, Entries: len(tx.TxOut[1].SAssets.Recovery) / 32}, nil
 	}
-	if !p.LocalF(tx) || uint64(index) >= uint64(len(tx.TxOut)) || tx.TxOut[index].SAssets == nil || tx.TxOut[index].SAssets.Mode != wire.PrivacyModeFull {
+	if !p.LocalF(tx) && !(len(tx.TxIn) > 1 && NativeCChange(tx)) || uint64(index) >= uint64(len(tx.TxOut)) || tx.TxOut[index].SAssets == nil || tx.TxOut[index].SAssets.Mode != wire.PrivacyModeFull {
 		return z, nil, txcore.ErrProfile
 	}
 	ctx := envelope.Context{Universe: p.bitcoin.Universe, Chain: planNativeChain}
@@ -251,6 +258,21 @@ func (p *PlanM) FullReceipt(tx *wire.MsgTx, index uint32) (txcore.DevNativeFToFR
 	}
 	id := envelope.OutPoint{Hash: envelope.TxID(tx.TxHash()), Index: index}
 	limit := p.verifier.Budget().Bytes
+	if tx.IsJointFullExit() || len(tx.TxIn) > 1 && NativeCChange(tx) {
+		t, e := txcore.JointExitBody(ctx, base.Bytes(), p.slots, limit)
+		if e != nil {
+			return z, nil, e
+		}
+		origin, e := t.FOrigin(index, limit)
+		if e != nil {
+			return z, nil, e
+		}
+		o := t.Outputs[index]
+		z.Output.SpendChain = o.SpendChain
+		z.Output.Commitment = o.Commitment
+		z.Index = index
+		return z, &txcore.NativeFSource{ID: id, Commitment: o.Commitment, Rho: origin.Rho, Entries: origin.Entries}, nil
+	}
 	if tx.IsNativeFullMerge() || tx.IsNativeFAllocation() || nativePrivateExit(tx) {
 		project := txcore.NativeMergeBody
 		if nativePrivateExit(tx) {
@@ -761,6 +783,26 @@ func (p *PlanM) CheckFullPaid(v txcore.View, tx *wire.MsgTx, raw []byte, prev ma
 	if !p.LocalF(tx) || len(prev) != len(tx.TxIn) || v.Context.Chain != planNativeChain || v.Context.Universe != p.bitcoin.Universe || v.Height == 0 {
 		return nil, 0, nil, txcore.ErrProfile
 	}
+	if tx.IsJointFullExit() {
+		ctx, _, _ := tx.NativeXAPFields()
+		frame, e := wire.ParseNativeXAPSemiSpendFull(raw, ctx, wire.TxVersion, p.verifier.Budget().Bytes)
+		if e != nil {
+			return nil, 0, nil, e
+		}
+		inputs := make([]txcore.SemiPrevious, len(tx.TxIn))
+		for i, in := range tx.TxIn {
+			op := in.PreviousOutPoint
+			inputs[i], e = p.CExitPrior(v, op, prev[op])
+			if e != nil || op.Hash == tx.TxHash() {
+				return nil, 0, nil, txcore.ErrProfile
+			}
+		}
+		_, rows, e := p.checkJointExit(v, tx, raw, prev, frame, inputs)
+		if e != nil || len(rows) == 0 {
+			return nil, 0, nil, txcore.ErrProfile
+		}
+		return new(big.Int), 0, rows, nil
+	}
 	if tx.IsNativeFullMerge() {
 		return p.checkNativeMerge(v, tx, raw, prev)
 	}
@@ -857,7 +899,7 @@ func (p *PlanM) checkFullAsset(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 		return p.checkPaidSelection(v, tx, raw, prev, ctx)
 	}
 	if nativePrivateExit(tx) {
-		if !fromF || !tx.IsNativeXAPFConversion() || p.checkFParent(id, x) != nil {
+		if !fromF || !tx.IsNativeXAPFConversion() {
 			return nil, nil, txcore.ErrProfile
 		}
 		if _, e := p.ExitChain(tx); e != nil {
@@ -868,7 +910,20 @@ func (p *PlanM) checkFullAsset(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 		if e != nil || signed.TxID() != tx.TxHash() || signed.WitnessID() != tx.WitnessHash() || !bytes.Equal(signed.FullBytes(), raw) {
 			return nil, nil, txcore.ErrProfile
 		}
-		rows, e := p.full.Baskets.VerifyNativeFExit(v, *x.Full, signed.BaseBytes(), p.slots, b, signed.InputWitnesses()[0][0], signed.ProofBytes())
+		sources := make([]txcore.NativeFSource, len(tx.TxIn))
+		for i, in := range tx.TxIn {
+			op := in.PreviousOutPoint
+			row := prev[op]
+			if op.Hash == tx.TxHash() || row.Full == nil || p.checkFParent(op, row) != nil {
+				return nil, nil, txcore.ErrProfile
+			}
+			sources[i] = *row.Full
+		}
+		w := signed.InputWitnesses()
+		if len(w) != len(sources) || len(w) == 0 || len(w[0]) != 1 {
+			return nil, nil, txcore.ErrProfile
+		}
+		rows, e := p.full.Baskets.VerifyNativeFExit(v, sources, signed.BaseBytes(), p.slots, b, w[0][0], signed.ProofBytes())
 		if e != nil {
 			return nil, nil, e
 		}
@@ -1104,4 +1159,31 @@ func (p *PlanM) checkFullAsset(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 		return nil, nil, txcore.ErrProfile
 	}
 	return debit, result, nil
+}
+
+func (p *PlanM) checkJointExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout, frame *wire.NativeXAPSemiSpendFull, inputs []txcore.SemiPrevious) (*txcore.NativeCSource, []txcore.DevVerifiedNativeFOutput, error) {
+	if p.full == nil || !p.UsesBaskets() || len(inputs) < 2 || len(inputs) != len(prev) || frame.TxID() != tx.TxHash() || frame.WitnessID() != tx.WitnessHash() || !bytes.Equal(frame.FullBytes(), raw) {
+		return nil, nil, txcore.ErrProfile
+	}
+	ctx, _, _ := tx.NativeXAPFields()
+	if ctx.Universe != v.Context.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} {
+		return nil, nil, txcore.ErrProfile
+	}
+	b := p.verifier.Budget()
+	var tag []byte
+	if inputs[0].Full != nil {
+		vin, ok := tx.NativeXAPFTagVin()
+		if !ok || vin != 0 {
+			return nil, nil, txcore.ErrProfile
+		}
+		tag = tx.TxIn[0].Witness[0]
+		for _, in := range tx.TxIn[1:] {
+			if len(in.Witness) != 0 {
+				return nil, nil, txcore.ErrProfile
+			}
+		}
+	} else if e := CheckNativeSemiSignatures(raw, ctx, wire.TxVersion, frame.TxID(), frame.WitnessID(), prev, b.Bytes, p.slot); e != nil {
+		return nil, nil, e
+	}
+	return p.full.Baskets.VerifyJointExit(v, inputs, frame.BaseBytes(), p.slots, b, tag, frame.ProofBytes())
 }
