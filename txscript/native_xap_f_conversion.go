@@ -100,13 +100,13 @@ func fundedSplitWidths(tx *wire.MsgTx) (int, int, bool) {
 		if i == 1 && out != nil && out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeSemi {
 			s := out.SAssets
 			if out.Value != 0 || len(out.Assets) != 0 || !IsPayToTaproot(out.PkScript) || s.IsProofAnchor() ||
-				len(s.Disclosure) != 33+len(s.NativeTicker()) || s.Disclosure[0] < 1 || s.Disclosure[0] > 2 {
+				len(s.Disclosure) != 33+len(s.NativeTicker()) || s.Disclosure[0] < 1 {
 				return 0, 0, false
 			}
 			return int(s.Disclosure[0]), widths[0], true
 		}
 		if i == 1 && out != nil && out.SAssets == nil && out.Value == 0 &&
-			len(out.Assets) > 0 && len(out.Assets) <= 2 && IsPayToTaproot(out.PkScript) {
+			len(out.Assets) > 0 && IsPayToTaproot(out.PkScript) {
 			return len(out.Assets), widths[0], true
 		}
 		if out == nil || out.Value != 0 || len(out.Assets) != 0 || out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeFull {
@@ -120,7 +120,7 @@ func fundedSplitWidths(tx *wire.MsgTx) (int, int, bool) {
 			return 0, 0, false
 		}
 		n, ok := xwire.NativeXAPFRecoveryEntries(len(ct))
-		if !ok || n < 1 || n > 2 {
+		if !ok || n < 1 {
 			return 0, 0, false
 		}
 		widths[i] = n

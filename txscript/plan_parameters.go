@@ -43,7 +43,7 @@ func BindPlanKeys(s indexapi.AccountStatus, genesis string, k *txcore.PlanKeys) 
 			if err != nil {
 				return s, nil, err
 			}
-			if len(k.Conversions) > 0 {
+			if len(k.Conversions) > 0 || k.Baskets.Universal() {
 				p, err = p.WithFull(PlanFull{Conversions: k.Conversions, Baskets: k.Baskets, Moves: k.Moves})
 				if err != nil {
 					return s, nil, err

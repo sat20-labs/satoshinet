@@ -20,7 +20,7 @@ func PlanSat(out *wire.TxOut) bool {
 // Plain P2TR funding belongs only to local payments. D3 and withdrawal
 // keep their own input and output rules.
 func PlanLocalPay(tx *wire.MsgTx) bool {
-	return PlanLocalT(tx) || PlanLocalM(tx) || tx != nil && tx.IsNativeFullMerge() && PlanLocalF(tx)
+	return PlanLocalT(tx) || PlanLocalM(tx) || tx != nil && (tx.IsNativeFullMerge() || tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation()) && PlanLocalF(tx)
 }
 
 func PlanLocalT(tx *wire.MsgTx) bool {

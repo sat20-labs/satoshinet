@@ -55,6 +55,32 @@ type NativeXAPPrevout struct {
 	Assets    map[wire.AssetName]NativeXAPRegisteredAsset
 }
 
+// ProofF keeps the physical UTXO intact. Reconstruct the commitment
+// lock and receiver fields only inside the existing F proof and digest.
+func (x NativeXAPPrevout) ProofF() (*wire.TxOut, error) {
+	if x.Output == nil || x.Full == nil {
+		return nil, txcore.ErrProfile
+	}
+	if !x.Output.IsFAnchor() {
+		if x.ExpandedF != nil {
+			return nil, txcore.ErrProfile
+		}
+		return x.Output, nil
+	}
+	out := x.ExpandedF
+	if x.Full.Entries != 1 || x.Full.ID.Index != 0 || x.MChain == 0 || out == nil || out.SAssets == nil || out.SAssets.SpendChain != x.Output.SAssets.SpendChain {
+		return nil, txcore.ErrProfile
+	}
+	lock, err := wire.ExtractNativeXAPFullLock(out.PkScript)
+	if err != nil || x.Full.Commitment != lock {
+		return nil, txcore.ErrProfile
+	}
+	if _, err = wire.EncodeNativeXAPFullLocalOutput(out, byte(x.Output.SAssets.SpendChain), wire.MaxBlockPayload); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 type nativeXAPTaprootAsset struct {
 	asset           wire.AssetInfo
 	deploymentChain [2]byte

@@ -19,7 +19,7 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-// Pin the complete set of admitted widths. A transaction never supplies a key.
+// Pin the general relation and any optional small keys. A transaction never supplies a key.
 type PlanFull struct {
 	Conversions []txcore.NativeFKeys
 	Baskets     txcore.NativeFBaskets
@@ -28,16 +28,30 @@ type PlanFull struct {
 }
 
 func (f *PlanFull) KeysFor(n int) (txcore.NativeFKeys, error) {
-	if f == nil || n < 1 || n > len(f.Conversions) {
+	if f == nil || n < 1 {
 		return txcore.NativeFKeys{}, txcore.ErrProfile
 	}
-	return f.Conversions[n-1], nil
+	if n > len(f.Conversions) {
+		return f.Baskets.ConversionsFor(n)
+	}
+	keys := f.Conversions[n-1]
+	if keys.ToT == nil {
+		// Only compact return proofs have a separate fixed-width format.
+		if projected, err := f.Baskets.ConversionsFor(n); err == nil {
+			projected.FromT, projected.FromM = keys.FromT, keys.FromM
+			projected.ExactFromT, projected.ExactFromM = keys.ExactFromT, keys.ExactFromM
+			projected.FundedFromT, projected.FundedFromM = keys.FundedFromT, keys.FundedFromM
+			projected.SelectM = keys.SelectM
+			return projected, nil
+		}
+	}
+	return keys, nil
 }
 
 func (f PlanFull) Pin() [32]byte { return f.pin }
 
 func (p PlanM) WithFull(f PlanFull) (*PlanM, error) {
-	if !xwire.NativeFEnabled || p.verifier == nil || len(f.Moves) == 0 || len(f.Conversions) == 0 {
+	if !xwire.NativeFEnabled || p.verifier == nil || (len(f.Conversions) == 0 || len(f.Moves) == 0) && !f.Baskets.Universal() {
 		return nil, txcore.ErrProfile
 	}
 	h := sha256.New()
@@ -96,7 +110,7 @@ func (f *PlanFull) MoveKey(input, payment, change int, exit bool) *txcore.DevNat
 			return k
 		}
 	}
-	return nil
+	return f.Baskets.MoveKey(input, payment, change, exit)
 }
 
 // LocalPrivate identifies private UTXOs in the active native profile.
@@ -248,7 +262,7 @@ func (p *PlanM) FullReceipt(tx *wire.MsgTx, index uint32) (txcore.DevNativeFToFR
 		id := envelope.OutPoint{Hash: envelope.TxID(tx.TxHash()), Index: index}
 		return z, &txcore.NativeFSource{ID: id, Commitment: lock, Rho: rho, Entries: len(tx.TxOut[1].SAssets.Recovery) / 32}, nil
 	}
-	if !p.LocalF(tx) && !(len(tx.TxIn) > 1 && NativeCChange(tx)) || uint64(index) >= uint64(len(tx.TxOut)) || tx.TxOut[index].SAssets == nil || tx.TxOut[index].SAssets.Mode != wire.PrivacyModeFull {
+	if !p.LocalF(tx) && !tx.IsJointExit() || uint64(index) >= uint64(len(tx.TxOut)) || tx.TxOut[index].SAssets == nil || tx.TxOut[index].SAssets.Mode != wire.PrivacyModeFull {
 		return z, nil, txcore.ErrProfile
 	}
 	ctx := envelope.Context{Universe: p.bitcoin.Universe, Chain: planNativeChain}
@@ -258,7 +272,7 @@ func (p *PlanM) FullReceipt(tx *wire.MsgTx, index uint32) (txcore.DevNativeFToFR
 	}
 	id := envelope.OutPoint{Hash: envelope.TxID(tx.TxHash()), Index: index}
 	limit := p.verifier.Budget().Bytes
-	if tx.IsJointFullExit() || len(tx.TxIn) > 1 && NativeCChange(tx) {
+	if tx.IsJointExit() {
 		t, e := txcore.JointExitBody(ctx, base.Bytes(), p.slots, limit)
 		if e != nil {
 			return z, nil, e
@@ -325,33 +339,34 @@ func (p *PlanM) checkFParent(id wire.OutPoint, prior NativeXAPPrevout) error {
 	return nil
 }
 
-// The tag-bearing F prefix comes first. T/C/M principals follow in
-// signature order, then a possible dedicated T GAS input and plain sats.
-// Return the actual fee vin, or -1 when GAS comes from principal.
+// F principals can be interleaved with signed T/C/M inputs. The first
+// actual F vin carries the tags and proof. Plain sats remain a suffix.
 func mergeParts(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) (int, int, error) {
 	if !PlanLocalF(tx) || !tx.IsNativeFullMerge() || len(prev) != len(tx.TxIn) {
 		return 0, -1, txcore.ErrProfile
 	}
-	n := 0
-	for n < len(tx.TxIn) && prev[tx.TxIn[n].PreviousOutPoint].Full != nil {
-		n++
-	}
-	if n == 0 {
-		return 0, -1, txcore.ErrProfile
-	}
-	end := n
-	for i := n; i < len(tx.TxIn); i++ {
-		r := prev[tx.TxIn[i].PreviousOutPoint]
-		if r.Full != nil || r.Output == nil {
+	n, end := 0, 0
+	for i, in := range tx.TxIn {
+		r := prev[in.PreviousOutPoint]
+		if r.Output == nil {
 			return 0, -1, txcore.ErrProfile
 		}
-		if PlanSat(r.Output) && len(r.Assets) == 0 {
+		if r.Full != nil {
+			if n == 0 && (len(in.Witness) != 2 || len(in.Witness[0])%32 != 0 || len(in.Witness[1]) != 128) ||
+				n > 0 && len(in.Witness) != 0 {
+				return 0, -1, txcore.ErrProfile
+			}
+			n++
+		} else if PlanSat(r.Output) && len(r.Assets) == 0 {
 			continue
 		}
 		if i != end {
 			return 0, -1, txcore.ErrProfile
 		}
 		end++
+	}
+	if n == 0 {
+		return 0, -1, txcore.ErrProfile
 	}
 	last := len(tx.TxOut)
 	if back := tx.TxOut[last-1]; PlanSat(back) {
@@ -374,16 +389,6 @@ func mergeParts(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) (int, i
 	gas := -1
 	if end > n && MergeCharge(prev[tx.TxIn[end-1].PreviousOutPoint].Output, fee, back) {
 		gas = end - 1
-	}
-	// Only a proven refund may come after an F receipt.
-	if tx.TxOut[last-1].SAssets == nil {
-		for _, o := range tx.TxOut[:last-1] {
-			if o.SAssets != nil && o.SAssets.Mode == wire.PrivacyModeFull {
-				if gas < 0 || ExactFCharge(prev[tx.TxIn[gas].PreviousOutPoint].Output, fee) {
-					return 0, -1, txcore.ErrProfile
-				}
-			}
-		}
 	}
 	return n, gas, nil
 }
@@ -422,9 +427,12 @@ func mergeTaproot(tx *wire.MsgTx, ctx wire.NativeXAPContext, prev map[wire.OutPo
 		return nil, txcore.ErrProfile
 	}
 	snapshot := maps.Clone(prev)
-	for _, in := range tx.TxIn[:count] {
+	for _, in := range tx.TxIn {
 		id := in.PreviousOutPoint
 		prior := snapshot[id]
+		if prior.Full == nil {
+			continue
+		}
 		out, err := prior.ProofF()
 		if err != nil {
 			return nil, err
@@ -435,16 +443,31 @@ func mergeTaproot(tx *wire.MsgTx, ctx wire.NativeXAPContext, prev map[wire.OutPo
 	return prepareNativeTaproot(tx, wire.TxVersion, ctx, snapshot, limit, &slot, true, true)
 }
 
+func attachMergeProof(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout, tags, proof []byte) error {
+	for _, vin := range tx.TxIn {
+		if vin == nil {
+			return txcore.ErrProfile
+		}
+		if prev[vin.PreviousOutPoint].Full != nil {
+			vin.Witness = wire.TxWitness{tags, proof}
+			return nil
+		}
+	}
+	return txcore.ErrProfile
+}
+
 // SignNativeMergeInput authorizes one ordinary input of a mixed F
 // payment. Only F commitments bypass P2TR verification.
 func SignNativeMergeInput(base []byte, ctx wire.NativeXAPContext, id chainhash.Hash, prev map[wire.OutPoint]NativeXAPPrevout, key *btcec.PrivateKey, tags, proof []byte, slot byte, limit, vin int) ([]byte, error) {
 	tx, frame, err := wire.ParseNativeXAPSpendBase(base, ctx, wire.TxVersion, limit)
-	if err != nil || frame.TxID() != id || vin <= 0 || vin >= len(tx.TxIn) || len(tags) == 0 || len(tags)%32 != 0 || len(proof) != 128 {
+	if err != nil || frame.TxID() != id || vin < 0 || vin >= len(tx.TxIn) || len(tags) == 0 || len(tags)%32 != 0 || len(proof) != 128 {
 		return nil, txcore.ErrProfile
 	}
-	tx.TxIn[0].Witness = wire.TxWitness{tags, proof}
+	if err := attachMergeProof(tx, prev, tags, proof); err != nil {
+		return nil, err
+	}
 	n, _, err := mergeParts(tx, prev)
-	if err != nil || vin < n || len(tags)/32 > n {
+	if err != nil || prev[tx.TxIn[vin].PreviousOutPoint].Full != nil || len(tags)/32 > n {
 		return nil, txcore.ErrProfile
 	}
 	parts, err := mergeTaproot(tx, ctx, prev, slot, limit)
@@ -462,7 +485,9 @@ func SignNativeMergeBase(base []byte, ctx wire.NativeXAPContext, id chainhash.Ha
 		return nil, txcore.ErrProfile
 	}
 	// Attach the proof before classifying T, C or M payments.
-	tx.TxIn[0].Witness = wire.TxWitness{tags, proof}
+	if err := attachMergeProof(tx, prev, tags, proof); err != nil {
+		return nil, err
+	}
 	parts, err := mergeTaproot(tx, ctx, prev, slot, limit)
 	if err != nil {
 		return nil, err
@@ -471,7 +496,10 @@ func SignNativeMergeBase(base []byte, ctx wire.NativeXAPContext, id chainhash.Ha
 	if err != nil || len(tags)/32 > count {
 		return nil, txcore.ErrProfile
 	}
-	for i := count; i < len(tx.TxIn); i++ {
+	for i, vin := range tx.TxIn {
+		if prev[vin.PreviousOutPoint].Full != nil {
+			continue
+		}
 		sig, err := signNativeXAPTaprootInput(parts, i, SigHashDefault, key, nil)
 		if err != nil {
 			return nil, err
@@ -492,64 +520,56 @@ func (p *PlanM) checkNativeMerge(v txcore.View, tx *wire.MsgTx, raw []byte, prev
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	src := make([]txcore.NativeFSource, count)
+	var parts *nativeXAPTaprootIngredients
+	if len(decoded.TxIn) > count {
+		parts, err = mergeTaproot(decoded, ctx, prev, p.slot, b.Bytes)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+	}
+	inputs := make([]txcore.SemiPrevious, 0, len(decoded.TxIn))
 	parents := make([]*wire.TxOut, len(decoded.TxIn))
-	for i, input := range decoded.TxIn[:count] {
+	var stack wire.TxWitness
+	for i, input := range decoded.TxIn {
 		id := input.PreviousOutPoint
-		prior := prev[id]
-		if i > 0 && len(input.Witness) != 0 || id.Hash == frame.TxID() || p.checkFParent(id, prior) != nil {
+		row := prev[id]
+		if id.Hash == frame.TxID() {
 			return nil, 0, nil, txcore.ErrProfile
 		}
-		src[i], parents[i] = *prior.Full, prior.Output
+		parents[i] = row.Output
+		if row.Full != nil {
+			if stack == nil {
+				stack = input.Witness
+			}
+		} else {
+			if err := verifyNativeXAPTaprootInput(parts, i); err != nil {
+				return nil, 0, nil, err
+			}
+			if PlanSat(row.Output) {
+				continue
+			}
+			if i == feeIndex && row.Assets[row.Output.Assets[0].Name] != p.gas {
+				return nil, 0, nil, txcore.ErrProfile
+			}
+		}
+		prior, err := p.CExitPrior(v, id, row)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		inputs = append(inputs, prior)
 	}
-	var gas *txcore.FullNativePublicInput
-	var ordinary []txcore.SemiPrevious
-	// Only F receipts need this projection. Keep their physical indices.
+	// Keep physical output ordinals, including gaps between F receipts.
 	n := 0
 	for i, out := range decoded.TxOut {
 		if out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeFull {
 			n = i + 1
 		}
 	}
-	if len(decoded.TxIn) > count {
-		parts, err := mergeTaproot(decoded, ctx, prev, p.slot, b.Bytes)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		for i := count; i < len(decoded.TxIn); i++ {
-			id := decoded.TxIn[i].PreviousOutPoint
-			row := prev[id]
-			if id.Hash == frame.TxID() {
-				return nil, 0, nil, txcore.ErrProfile
-			}
-			if err := verifyNativeXAPTaprootInput(parts, i); err != nil {
-				return nil, 0, nil, err
-			}
-			parents[i] = row.Output
-			if i == feeIndex {
-				if row.Assets[row.Output.Assets[0].Name] != p.gas {
-					return nil, 0, nil, txcore.ErrProfile
-				}
-				t, err := nativeTransparentProofInput(v.Context, id, row)
-				if err != nil {
-					return nil, 0, nil, err
-				}
-				gas = &t
-			} else if !PlanSat(row.Output) {
-				pay, e := p.Previous(v, id, row)
-				if e != nil {
-					return nil, 0, nil, e
-				}
-				ordinary = append(ordinary, pay)
-			}
-		}
-	}
 	cost, sats, err := p.LocalFee(decoded, parents, v.Height)
 	if err != nil {
 		return nil, 0, nil, txcore.ErrProfile
 	}
-	stack := decoded.TxIn[0].Witness
-	fee, receipt, err := p.full.Baskets.VerifyNativeMerge(v, src, gas, sats, frame.BaseBytes(), p.slots, b, stack[0], stack[1], ordinary...)
+	fee, receipt, err := p.full.Baskets.VerifyNativeMerge(v, inputs, sats, frame.BaseBytes(), p.slots, b, stack[0], stack[1])
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -557,32 +577,6 @@ func (p *PlanM) checkNativeMerge(v txcore.View, tx *wire.MsgTx, raw []byte, prev
 		return nil, 0, nil, txcore.ErrProfile
 	}
 	return fee, sats, receipt, nil
-}
-
-// ProofF keeps the physical UTXO intact. Reconstruct the commitment
-// lock and receiver fields only inside the existing F proof and digest.
-func (x NativeXAPPrevout) ProofF() (*wire.TxOut, error) {
-	if x.Output == nil || x.Full == nil {
-		return nil, txcore.ErrProfile
-	}
-	if !x.Output.IsFAnchor() {
-		if x.ExpandedF != nil {
-			return nil, txcore.ErrProfile
-		}
-		return x.Output, nil
-	}
-	out := x.ExpandedF
-	if x.Full.Entries != 1 || x.Full.ID.Index != 0 || x.MChain == 0 || out == nil || out.SAssets == nil || out.SAssets.SpendChain != x.Output.SAssets.SpendChain {
-		return nil, txcore.ErrProfile
-	}
-	lock, err := wire.ExtractNativeXAPFullLock(out.PkScript)
-	if err != nil || x.Full.Commitment != lock {
-		return nil, txcore.ErrProfile
-	}
-	if _, err = wire.EncodeNativeXAPFullLocalOutput(out, byte(x.Output.SAssets.SpendChain), wire.MaxBlockPayload); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // FullExit maps the sole signed native D3 to its target P:0. The
@@ -780,10 +774,11 @@ func (p *PlanM) CheckFull(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wi
 
 // CheckFullPaid returns both verified miner amounts from the same snapshot.
 func (p *PlanM) CheckFullPaid(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*big.Int, int64, []txcore.DevVerifiedNativeFOutput, error) {
-	if !p.LocalF(tx) || len(prev) != len(tx.TxIn) || v.Context.Chain != planNativeChain || v.Context.Universe != p.bitcoin.Universe || v.Height == 0 {
+	joint := JointPayment(tx, prev)
+	if !p.LocalF(tx) && !(joint && p != nil && p.full != nil) || len(prev) != len(tx.TxIn) || v.Context.Chain != planNativeChain || v.Context.Universe != p.bitcoin.Universe || v.Height == 0 {
 		return nil, 0, nil, txcore.ErrProfile
 	}
-	if tx.IsJointFullExit() {
+	if tx.IsJointFullExit() || joint {
 		ctx, _, _ := tx.NativeXAPFields()
 		frame, e := wire.ParseNativeXAPSemiSpendFull(raw, ctx, wire.TxVersion, p.verifier.Budget().Bytes)
 		if e != nil {
@@ -798,7 +793,10 @@ func (p *PlanM) CheckFullPaid(v txcore.View, tx *wire.MsgTx, raw []byte, prev ma
 			}
 		}
 		_, rows, e := p.checkJointExit(v, tx, raw, prev, frame, inputs)
-		if e != nil || len(rows) == 0 {
+		if e != nil {
+			return nil, 0, nil, e
+		}
+		if tx.IsJointFullExit() && len(rows) == 0 {
 			return nil, 0, nil, txcore.ErrProfile
 		}
 		return new(big.Int), 0, rows, nil
@@ -806,23 +804,38 @@ func (p *PlanM) CheckFullPaid(v txcore.View, tx *wire.MsgTx, raw []byte, prev ma
 	if tx.IsNativeFullMerge() {
 		return p.checkNativeMerge(v, tx, raw, prev)
 	}
-	if tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation() && !exactFCreation(tx, prev) {
+	if tx.IsNativeXAPSemiSpend() && tx.IsNativeFAllocation() && !fundedCreation(tx, prev) {
 		return p.checkFAllocation(v, tx, raw, prev)
 	}
 	fee, receipts, err := p.checkFullAsset(v, tx, raw, prev)
 	return fee, 0, receipts, err
 }
 
-// exactFCreation keeps the existing fully funded T/C/M -> F relation
-// when the second input is exactly the entire GAS charge. Every other
-// two-input single-receipt allocation proves both sources as principal.
-func exactFCreation(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) bool {
-	if tx == nil || len(tx.TxOut) != 1 || !tx.IsNativeFundedCreation() {
+// Select the dedicated relation only when the second input covers
+// exactly the charge or the charge plus its own final GAS refund.
+// A principal T payment after F is otherwise part of the allocation.
+func fundedCreation(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) bool {
+	if !tx.IsNativeFundedCreation() {
 		return false
 	}
 	_, data, _ := tx.NativeXAPFields()
 	fee, err := txcore.DecodeNativeSemiFee(data)
-	return err == nil && ExactFCharge(prev[tx.TxIn[1].PreviousOutPoint].Output, fee)
+	if err != nil {
+		return false
+	}
+	payer := prev[tx.TxIn[1].PreviousOutPoint].Output
+	end := 1
+	if xwire.HasPaidFChange(tx.TxOut) {
+		src := prev[tx.TxIn[0].PreviousOutPoint].Output
+		if src == nil || (src.SAssets == nil) != (tx.TxOut[1].SAssets == nil) || !bytes.Equal(src.PkScript, tx.TxOut[1].PkScript) {
+			return false
+		}
+		end++
+	}
+	if len(tx.TxOut) == end {
+		return ExactFCharge(payer, fee)
+	}
+	return len(tx.TxOut) == end+1 && !ExactFCharge(payer, fee) && MergeCharge(payer, fee, tx.TxOut[end])
 }
 
 // ExactFCharge only selects the proof. The funded verifier still
@@ -1170,20 +1183,28 @@ func (p *PlanM) checkJointExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 		return nil, nil, txcore.ErrProfile
 	}
 	b := p.verifier.Budget()
-	var tag []byte
-	if inputs[0].Full != nil {
-		vin, ok := tx.NativeXAPFTagVin()
-		if !ok || vin != 0 {
-			return nil, nil, txcore.ErrProfile
+	full := make([]bool, len(inputs))
+	ordinary := false
+	for i, row := range inputs {
+		full[i] = row.Full != nil
+		ordinary = ordinary || !full[i]
+	}
+	tag, e := tx.JointExitTags(full)
+	if e != nil {
+		return nil, nil, e
+	}
+	if ordinary {
+		parts, e := nativePrivateParts(tx, wire.TxVersion, ctx, prev, b.Bytes, p.slot)
+		if e != nil {
+			return nil, nil, e
 		}
-		tag = tx.TxIn[0].Witness[0]
-		for _, in := range tx.TxIn[1:] {
-			if len(in.Witness) != 0 {
-				return nil, nil, txcore.ErrProfile
+		for i, f := range full {
+			if !f {
+				if e = verifyNativeXAPTaprootInput(parts, i); e != nil {
+					return nil, nil, e
+				}
 			}
 		}
-	} else if e := CheckNativeSemiSignatures(raw, ctx, wire.TxVersion, frame.TxID(), frame.WitnessID(), prev, b.Bytes, p.slot); e != nil {
-		return nil, nil, e
 	}
 	return p.full.Baskets.VerifyJointExit(v, inputs, frame.BaseBytes(), p.slots, b, tag, frame.ProofBytes())
 }

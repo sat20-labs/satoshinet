@@ -211,10 +211,10 @@ func NativeBTCExportTarget(network byte, out *wire.TxOut) (xwire.OutPoint, bool)
 	return id, err == nil
 }
 
-// NativeTChange recognizes a single-asset D3 with one local return.
-// The balance check binds that return to every actual input lock.
+// NativeTChange recognizes one D3 followed by local public returns.
+// The balance check accounts for each source script and deployment.
 func NativeTChange(tx *wire.MsgTx) bool {
-	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) == 0 || tx.TxIn[0] == nil || len(tx.TxOut) != 2 ||
+	if !xwire.NativeExitChangeEnabled || tx == nil || len(tx.TxIn) == 0 || tx.TxIn[0] == nil || len(tx.TxOut) < 2 ||
 		tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() {
 		return false
 	}
@@ -222,14 +222,46 @@ func NativeTChange(tx *wire.MsgTx) bool {
 	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
 		return false
 	}
-	pay, back := tx.TxOut[0], tx.TxOut[1]
-	_, _, ok := nativePaymentD3(ctx.ExecChain[1], pay)
-	return ok && len(pay.Assets) == 1 && back != nil && back.Value == 0 && back.SAssets == nil &&
-		len(back.Assets) > 0 && IsPayToTaproot(back.PkScript)
+	if _, _, ok := nativePaymentD3(ctx.ExecChain[1], tx.TxOut[0]); !ok || len(tx.TxOut[0].Assets) != 1 {
+		return false
+	}
+	for _, back := range tx.TxOut[1:] {
+		if back == nil || back.Value != 0 || back.SAssets != nil || len(back.Assets) == 0 || !IsPayToTaproot(back.PkScript) {
+			return false
+		}
+	}
+	return true
 }
 
-// NativeTransparentD3 checks the payment shape. The development profile
-// also allows a single local change output after the D3.
+// Call only after verifying each asset, amount and precision. The
+// full-transaction check independently requires zero net for every ticker.
+func validNativeTReturns(inputs, returns []*wire.TxOut) bool {
+	type source struct {
+		lock string
+		name wire.AssetName
+	}
+	rest := make(map[source]*big.Int)
+	for _, o := range inputs {
+		if o.Value != 0 || len(o.Assets) == 0 || !IsPayToTaproot(o.PkScript) {
+			return false
+		}
+		for _, a := range o.Assets {
+			amount.AccumulateNet(rest, source{string(o.PkScript), a.Name}, a.Amount.Value, true)
+		}
+	}
+	for _, o := range returns {
+		for _, a := range o.Assets {
+			left := rest[source{string(o.PkScript), a.Name}]
+			if left == nil || left.Sub(left, a.Amount.Value).Sign() < 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NativeTransparentD3 checks the payment shape. PlanRecipient verifies
+// the single external destination before admitting a Plan transaction.
 func NativeTransparentD3(tx *wire.MsgTx) bool {
 	if tx == nil || len(tx.TxOut) == 0 || tx.IsNativeXAPSemiSpend() || tx.IsNativeXAPFullMove() {
 		return false
@@ -332,7 +364,7 @@ func NativeMChange(tx *wire.MsgTx) bool {
 // NativePrivateToT recognizes a signed C/M/F departure to T. Each
 // relation binds the optional private return to the original owner.
 func NativePrivateToT(tx *wire.MsgTx) bool {
-	return nativePrivateExit(tx) && tx.TxOut[0].SAssets == nil
+	return (nativePrivateExit(tx) || tx.IsNativeXAPSemiSpend() && tx.IsJointPaymentExit()) && tx.TxOut[0].SAssets == nil
 }
 
 // NativeFToMExit requires the F tag, one private external item and
@@ -418,7 +450,7 @@ func NativeSemiD3(tx *wire.MsgTx) bool {
 	if tx.IsJointFullExit() {
 		return false
 	}
-	if nativePrivateExit(tx) || NativeCChange(tx) {
+	if tx.IsJointCExit() || tx.IsJointPaymentExit() || nativePrivateExit(tx) || NativeCChange(tx) {
 		return true
 	}
 	if tx.IsNativeXAPFConversion() && (!xwire.NativeFEnabled || len(tx.TxIn) == 0 || len(tx.TxOut) != 1 ||
@@ -536,13 +568,6 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 			}
 		}
 	}
-	if NativeTChange(tx) {
-		for _, out := range ordered {
-			if out.Value != 0 || len(out.Assets) == 0 || !bytes.Equal(out.PkScript, tx.TxOut[1].PkScript) {
-				return fail()
-			}
-		}
-	}
 	sums := make(map[NativeXAPDeployment]*big.Int)
 	project := func(out *wire.TxOut, input bool) error {
 		if out == nil || out.SAssets != nil {
@@ -620,7 +645,7 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 	if export {
 		// Exact conservation already checked each registered asset above.
 		// Declared GAS, extra GAS and the sats delta must all be zero.
-		if gas.Sign() != 0 || inputTotal != outputTotal {
+		if gas.Sign() != 0 || inputTotal != outputTotal || NativeTChange(tx) && !validNativeTReturns(ordered, tx.TxOut[1:]) {
 			return fail()
 		}
 		return 0, gas, nil

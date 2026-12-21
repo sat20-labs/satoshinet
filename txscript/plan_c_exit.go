@@ -16,7 +16,7 @@ import (
 // registrations. No name or opening can be supplied by a parent query
 // in place of the output on the signed transaction.
 func NativeCD3(tx *wire.MsgTx) bool {
-	return NativeSemiD3(tx) && (len(tx.TxOut) == 1 || NativeTPrivateChange(tx) || NativeCChange(tx)) && tx.TxOut[0].SAssets.NativeTicker() != ""
+	return NativeSemiD3(tx) && (tx.IsJointCExit() || len(tx.TxOut) == 1 || NativeTPrivateChange(tx) || NativeCChange(tx)) && tx.TxOut[0].SAssets.NativeTicker() != ""
 }
 
 func (p *PlanM) CDestination(tx *wire.MsgTx) (uint32, string, error) {
@@ -46,27 +46,18 @@ func (p *PlanM) CDestination(tx *wire.MsgTx) (uint32, string, error) {
 	return dest, owner, nil
 }
 
-// CExitPrior also handles an F lock reconstructed from a compact
-// registration. Only one entry can leave the source basket.
+// CExitPrior projects an ordered local or D3 input, including the F
+// lock reconstructed from a compact registration.
 func (p *PlanM) CExitPrior(v txcore.View, op wire.OutPoint, row NativeXAPPrevout) (txcore.SemiPrevious, error) {
 	if row.Full == nil {
 		return p.Previous(v, op, row)
 	}
-	var z txcore.SemiPrevious
 	src := row.Full
-	if p.Full() == nil || src.Entries < 1 || src.ID.Hash != envelope.TxID(op.Hash) || src.ID.Index != op.Index {
-		return z, txcore.ErrProfile
-	}
-	out, err := row.ProofF()
-	if err != nil || out.Value != 0 || len(out.Assets) != 0 || out.SAssets == nil || out.SAssets.Mode != wire.PrivacyModeFull || out.SAssets.SpendChain != uint32(p.slot) {
-		return z, txcore.ErrProfile
-	}
-	lock, err := wire.ExtractNativeXAPFullLock(out.PkScript)
-	if err != nil || lock != src.Commitment {
-		return z, txcore.ErrProfile
+	if p == nil || p.full == nil || src.Entries < 1 || p.checkFParent(op, row) != nil {
+		return txcore.SemiPrevious{}, txcore.ErrProfile
 	}
 	return txcore.SemiPrevious{ID: src.ID, Context: v.Context, Num: op.Index,
-		Output: txcore.TieredTransferOutput{Tier: txcore.TierFullyHidden, SpendChain: planNativeChain, Commitment: lock},
+		Output: txcore.TieredTransferOutput{Tier: txcore.TierFullyHidden, SpendChain: planNativeChain, Commitment: src.Commitment},
 		Full:   &txcore.AccountFOrigin{Rho: src.Rho, Entries: src.Entries}}, nil
 }
 
@@ -104,6 +95,26 @@ func (p *PlanM) CExitDigest(base []byte, row NativeXAPPrevout) ([32]byte, error)
 	return in.Digest, err
 }
 
+// The existing public C relation handles a single public lock and one
+// optional T refund. Any other input set uses the whole basket relation.
+func JointCredit(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) bool {
+	if !tx.IsJointCExit() {
+		return false
+	}
+	if len(tx.TxOut) > 2 || len(tx.TxOut) == 2 && tx.TxOut[1].SAssets != nil {
+		return true
+	}
+	var lock []byte
+	for _, in := range tx.TxIn {
+		o := prev[in.PreviousOutPoint].Output
+		if o == nil || o.SAssets != nil || lock != nil && !bytes.Equal(lock, o.PkScript) {
+			return true
+		}
+		lock = o.PkScript
+	}
+	return false
+}
+
 // CheckCExit is shared by the node, replay and wallet. The authenticated
 // UTXO provides its real lock, commitment and original birth coordinates.
 func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*txcore.NativeCSource, *account.CEffect, error) {
@@ -127,7 +138,7 @@ func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[w
 		}
 	}
 	prior := inputs[0]
-	if (prior.Full != nil) != tx.IsNativeXAPFConversion() {
+	if len(inputs) == 1 && (prior.Full != nil) != tx.IsNativeXAPFConversion() {
 		return nil, nil, txcore.ErrProfile
 	}
 	out := tx.TxOut[0]
@@ -137,12 +148,13 @@ func (p *PlanM) CheckCExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[w
 	if len(tx.TxOut) == 2 {
 		back = tx.TxOut[1]
 	}
-	if len(inputs) > 1 && prior.Output.Tier != txcore.TierTransparent {
+	if JointCredit(tx, prev) {
 		src, _, e := p.checkJointExit(v, tx, raw, prev, frame, inputs)
 		if e != nil || src == nil || src.Ticker != name {
 			return nil, nil, txcore.ErrProfile
 		}
 		c := account.CTransfer{ToC: true, To: owner, Destination: dest, Recipient: src.Statement.Recipient, Receipt: src.Receipt}
+		c.Public = src.PublicDebit
 		return src, &account.CEffect{Transfer: c, DeployID: v.NativeDeployments[name].HostTxID, Credit: src.Receipt.Delta}, nil
 	}
 	st, err := txcore.CExitInputs(v, inputs, p.remote, out.PkScript, [32]byte(s.Disclosure[1:33]), name, back)

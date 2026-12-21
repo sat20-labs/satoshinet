@@ -200,6 +200,28 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 				if _, err := b.plan.XAPPlan.M.ExitChain(tx); err != nil || len(rows) == 0 {
 					return false, chainview.ErrHistory
 				}
+				if tx.IsJointExit() {
+					full := make([]bool, len(rows))
+					for j, r := range rows {
+						if r.Amount != 0 || r.IsCoinBase {
+							return false, chainview.ErrHistory
+						}
+						if r.SAssets == nil {
+							if !r.NativeT || len(r.Assets) == 0 || !txscript.IsPayToTaproot(r.PkScript) {
+								return false, chainview.ErrHistory
+							}
+						} else {
+							full[j] = r.SAssets.Mode == wire.PrivacyModeFull
+							if r.NativeT || len(r.Assets) != 0 || !full[j] && (r.SAssets.Mode != wire.PrivacyModeSemi || !txscript.IsPayToTaproot(r.PkScript)) {
+								return false, chainview.ErrHistory
+							}
+						}
+					}
+					if _, err := tx.JointExitTags(full); err != nil {
+						return false, chainview.ErrHistory
+					}
+					continue
+				}
 				mode := wire.PrivacyModeSemi
 				fullD3 := txscript.NativeFullD3(tx)
 				if fullD3 && !tx.IsJointFullExit() {

@@ -74,7 +74,7 @@ func ParseNativeXAPSemiSpendFull(raw []byte, expected NativeXAPContext, expected
 		if err != nil || !isNativeXAPSemiSpendBase(parsed, expected, count) {
 			return ErrInvalidNativeXAPFrame
 		}
-		if nativeJointFExit(parsed) {
+		if parsed.IsJointExit() {
 			minWitness = NativeXAPSemiSpendProofSize + count + 1 + nativeXAPFullMoveAuthSize
 		}
 		// The common core reader is unbuffered. Tighten the remaining
@@ -117,7 +117,7 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 	witnessLen := NativeXAPSemiSpendProofSize
 	fullTags := 0
 	for i, stack := range stacks {
-		if i > 0 && len(stack) == 0 && isNativeXAPFTag(stacks[0]) {
+		if i > 0 && len(stack) == 0 && fullTags > 0 {
 			witnessLen++
 			continue
 		}
@@ -128,14 +128,11 @@ func EncodeNativeXAPSemiSpendFull(base []byte, stacks []TxWitness, proof []byte,
 		}
 		witnessLen += 1 + 1 + len(stack[0])
 	}
-	if fullTags > 1 {
-		return nil, ErrInvalidNativeXAPFrame
-	}
 	if nativeXAPSemiSpendFramedSize(witnessLen) > maxBytes-len(base) {
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	tx, baseFrame, err := ParseNativeXAPSpendBase(base, expected, expectedVersion, maxBytes)
-	if err != nil || !isNativeXAPSemiSpendBase(tx, expected, count) {
+	if err != nil || !isNativeXAPSemiSpendBase(tx, expected, count) || fullTags > 1 && !tx.IsJointExit() {
 		return nil, ErrInvalidNativeXAPFrame
 	}
 	for i, stack := range stacks {
@@ -178,7 +175,7 @@ func nativeXAPSemiSpendFramedSize(witnessLen int) int {
 }
 
 // IsNativeFAllocation identifies a local payment from ordinary P2TR
-// inputs. Its T/C/M prefix (including change) precedes every F receipt.
+// inputs. F receipts and ordinary asset receipts may be interleaved.
 // A possible sat refund comes last. Unsigned Base is used while signing.
 func (tx *MsgTx) IsNativeFAllocation() bool {
 	if !xwire.NativeFEnabled || tx == nil || !tx.IsNativeXAP() || tx.LockTime != 0 || len(tx.TxIn) == 0 || len(tx.TxOut) == 0 || len(tx.TxIn) == 1 && len(tx.TxOut) == 1 {
@@ -189,43 +186,15 @@ func (tx *MsgTx) IsNativeFAllocation() bool {
 			return false
 		}
 	}
-	full := false
-	for i, out := range tx.TxOut {
-		if out == nil {
-			return false
-		}
-		if out.Value != 0 {
-			if !full || out.Value < 0 || i != len(tx.TxOut)-1 || out.SAssets != nil || len(out.Assets) != 0 || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
-				return false
-			}
-			continue
-		}
-		if h := out.SAssets; h != nil && h.Mode == PrivacyModeFull {
-			if _, err := ExtractNativeXAPFullLock(out.PkScript); err != nil || len(out.Assets) != 0 || out.IsFCExitReturn() {
-				return false
-			}
-			full = true
-			continue
-		}
-		if full || !xwire.IsNativeXAPP2TRScript(out.PkScript) {
-			return false
-		}
-		if h := out.SAssets; h != nil {
-			if len(out.Assets) > 0 || h.Mode != PrivacyModeSemi || h.IsProofAnchor() || h.IsSemiReturn() {
-				return false
-			}
-		} else if len(out.Assets) == 0 {
-			return false
-		}
-	}
-	return full
+	full, ok := tx.localBasketOutputs()
+	return ok && full != 0
 }
 
 func isNativeXAPSemiSpendBase(tx *MsgTx, expected NativeXAPContext, count int) bool {
 	if !tx.IsNativeXAP() || tx.nativeXAP.context != expected || len(tx.TxIn) != count {
 		return false
 	}
-	allocation := tx.IsNativeFAllocation() || tx.IsJointFullExit()
+	allocation := tx.IsNativeFAllocation() || tx.IsJointExit()
 	for i, out := range tx.TxOut {
 		if out == nil || out.SAssets != nil && out.SAssets.Mode != PrivacyModeSemi && !allocation &&
 			!((i < len(tx.TxOut)-1 || len(tx.TxOut) == 1) && nativeFundedFOutputs(tx)) && !(i == 1 && nativeFExitChange(tx)) {
@@ -369,10 +338,42 @@ func (msg *MsgTx) IsNativeXAPFConversion() bool {
 	return ok
 }
 
-// IsJointFullExit checks the unsigned multi-input F destination.
+// Only output zero can leave the native chain. The proof binds the
+// local slots and the actual return owners after resolving the inputs.
+func (tx *MsgTx) jointReturns() bool {
+	for _, o := range tx.TxOut[1:] {
+		if o == nil || o.Value != 0 {
+			return false
+		}
+		if o.SAssets == nil {
+			if len(o.Assets) == 0 || !xwire.IsNativeXAPP2TRScript(o.PkScript) {
+				return false
+			}
+			continue
+		}
+		if len(o.Assets) != 0 || o.SAssets.IsProofAnchor() {
+			return false
+		}
+		switch o.SAssets.Mode {
+		case PrivacyModeSemi:
+			if !xwire.IsNativeXAPP2TRScript(o.PkScript) {
+				return false
+			}
+		case PrivacyModeFull:
+			if _, err := ExtractNativeXAPFullLock(o.PkScript); err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// IsJointFullExit checks the unsigned F destination and local returns.
 // The native verifier authenticates every input and any return.
 func (tx *MsgTx) IsJointFullExit() bool {
-	if !xwire.NativeFEnabled || !tx.IsNativeXAP() || len(tx.TxIn) < 2 || tx.LockTime != 0 || len(tx.TxOut) < 1 || len(tx.TxOut) > 2 || !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
+	if !xwire.NativeFEnabled || !tx.IsNativeXAP() || !xwire.JointD3Shape(len(tx.TxIn), len(tx.TxOut)) || tx.LockTime != 0 || !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
 		return false
 	}
 	o := tx.TxOut[0]
@@ -380,36 +381,75 @@ func (tx *MsgTx) IsJointFullExit() bool {
 		return false
 	}
 	_, _, err := xwire.ParseFullD3Script(o.PkScript)
-	return err == nil
+	return err == nil && tx.jointReturns()
 }
 
-// One owner tag at vin 0 covers all F commitments in the exit proof.
-// Later input stacks are empty only for this independent departure.
-func nativeJointFExit(tx *MsgTx) bool {
-	if tx.IsJointFullExit() {
-		return true
+// IsJointCExit identifies a joint C destination before signing.
+// The node additionally verifies the invoice, local outputs and proof.
+func (tx *MsgTx) IsJointCExit() bool {
+	if !xwire.NativeFEnabled || !xwire.NativeCEnabled || !tx.IsNativeXAP() || !xwire.JointD3Shape(len(tx.TxIn), len(tx.TxOut)) || tx.LockTime != 0 || len(tx.nativeXAP.txData) <= 3 || !bytes.Equal(tx.nativeXAP.txData[:3], []byte{0, 0, 0}) {
+		return false
 	}
-	if !xwire.NativeFEnabled || len(tx.TxIn) < 2 || tx.LockTime != 0 ||
-		len(tx.TxOut) != 1 && !nativeFExitChange(tx) {
+	o := tx.TxOut[0]
+	if o == nil || o.Value != 0 || len(o.Assets) != 0 || o.SAssets.NativeTicker() == "" || len(o.SAssets.Recovery) != 64 {
+		return false
+	}
+	_, _, e := xwire.ParsePaymentD3Script(o.PkScript)
+	return e == nil && tx.jointReturns()
+}
+
+// JointExitTags reads tags from the first occupied F slots in proof order.
+// Only actual F predecessors can have empty stacks. Ordinary inputs always
+// carry their own key-path signatures, including inputs between two F rows.
+func (tx *MsgTx) JointExitTags(full []bool) ([]byte, error) {
+	if tx == nil || len(full) != len(tx.TxIn) || !tx.IsJointExit() {
+		return nil, ErrInvalidNativeXAPFrame
+	}
+	var tags []byte
+	empty := false
+	for i, in := range tx.TxIn {
+		if in == nil {
+			return nil, ErrInvalidNativeXAPFrame
+		}
+		if !full[i] {
+			if !isNativeXAPSemiSpendStack(in.Witness) {
+				return nil, ErrInvalidNativeXAPFrame
+			}
+			continue
+		}
+		if len(in.Witness) == 0 && len(tags) > 0 {
+			empty = true
+			continue
+		}
+		if empty || !isNativeXAPFTag(in.Witness) {
+			return nil, ErrInvalidNativeXAPFrame
+		}
+		tags = append(tags, in.Witness[0]...)
+	}
+	return tags, nil
+}
+
+// IsJointPaymentExit identifies a T or M D3 before the authenticated
+// parents are available. Ordinary public spends still use the T frame.
+func (tx *MsgTx) IsJointPaymentExit() bool {
+	if !xwire.NativeFEnabled || !tx.IsNativeXAP() || !xwire.JointD3Shape(len(tx.TxIn), len(tx.TxOut)) ||
+		tx.LockTime != 0 || !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
 		return false
 	}
 	pay := tx.TxOut[0]
-	if pay == nil || pay.Value != 0 {
+	if pay == nil || pay.Value != 0 || !tx.jointReturns() {
 		return false
 	}
-	if pay.SAssets != nil && pay.SAssets.NativeTicker() != "" {
+	if pay.SAssets == nil {
 		_, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
-		return err == nil && len(tx.nativeXAP.txData) > 3 && len(pay.SAssets.Recovery) == 64
+		return err == nil && len(pay.Assets) == 1
 	}
-	if !bytes.Equal(tx.nativeXAP.txData, []byte{0, 0, 0}) {
-		return false
-	}
-	if pay.SAssets != nil {
-		_, _, err := xwire.ParseSemiD3Script(pay.PkScript)
-		return err == nil && pay.SAssets.Mode == PrivacyModeSemi && pay.SAssets.NativeTicker() == "" && len(pay.Assets) == 0
-	}
-	_, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
-	return err == nil && len(pay.Assets) == 1
+	_, _, err := xwire.ParseSemiD3Script(pay.PkScript)
+	return err == nil && pay.SAssets.Mode == PrivacyModeSemi && pay.SAssets.NativeTicker() == "" && len(pay.Assets) == 0
+}
+
+func (tx *MsgTx) IsJointExit() bool {
+	return tx.IsJointFullExit() || tx.IsJointCExit() || tx.IsJointPaymentExit()
 }
 
 func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
@@ -421,13 +461,14 @@ func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 		!isNativeXAPSemiSpendBase(tx, tx.nativeXAP.context, count) {
 		return ErrInvalidNativeXAPFrame
 	}
-	if nativeJointFExit(tx) && isNativeXAPFTag(tx.TxIn[0].Witness) {
-		for _, in := range tx.TxIn[1:] {
-			if len(in.Witness) != 0 {
-				return ErrInvalidNativeXAPFrame
-			}
+	if tx.IsJointExit() {
+		// Syntax only. JointExitTags is checked again against accepted parents.
+		full := make([]bool, count)
+		for i, in := range tx.TxIn {
+			full[i] = !isNativeXAPSemiSpendStack(in.Witness)
 		}
-		return nil
+		_, err := tx.JointExitTags(full)
+		return err
 	}
 	fullTags := 0
 	for _, in := range tx.TxIn {
@@ -436,12 +477,6 @@ func checkNativeXAPSemiSpendWitness(tx *MsgTx, proof []byte) error {
 		} else if !isNativeXAPSemiSpendStack(in.Witness) {
 			return ErrInvalidNativeXAPFrame
 		}
-	}
-	if nativeJointFExit(tx) && fullTags != 0 {
-		return ErrInvalidNativeXAPFrame // Only the leading tag form above is valid.
-	}
-	if tx.IsJointFullExit() {
-		return nil
 	}
 	// All inputs for this layout carry ordinary signatures.
 	if tx.IsNativeFAllocation() {

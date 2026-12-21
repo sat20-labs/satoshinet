@@ -144,8 +144,9 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 	if *view.BestHash() != p.parent {
 		return nil, chainview.ErrNotReady
 	}
-	full := source.M.LocalF(tx.MsgTx()) || txscript.NativeCD3(tx.MsgTx()) && tx.MsgTx().IsNativeXAPFConversion()
+	full := source.M.LocalF(tx.MsgTx()) || tx.MsgTx().IsJointCExit() || txscript.NativeCD3(tx.MsgTx()) && tx.MsgTx().IsNativeXAPFConversion()
 	semi := txscript.PlanLocalM(tx.MsgTx()) || txscript.NativeSemiD3(tx.MsgTx())
+	joint := tx.MsgTx().IsNativeXAPSemiSpend() && tx.MsgTx().IsJointPaymentExit()
 	if txscript.NativeSemiD3(tx.MsgTx()) || txscript.NativeFullD3(tx.MsgTx()) {
 		dest, e := source.M.ExitChain(tx.MsgTx())
 		if e != nil {
@@ -174,7 +175,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		if local == nil || local.IsSpent() {
 			return nil, ruleError(ErrMissingTxOut, "missing native input")
 		}
-		if !local.IsNativeXAPTransparent() && !(local.SAssets() != nil && (full || semi && local.SAssets().Mode == wire.PrivacyModeSemi)) {
+		if !local.IsNativeXAPTransparent() && !(local.SAssets() != nil && (full || joint || semi && local.SAssets().Mode == wire.PrivacyModeSemi)) {
 			if !txscript.PlanLocalPay(tx.MsgTx()) || !txscript.PlanSat(nativeSpendEntryOutput(local)) {
 				return nil, ruleError(ErrBadTxOutValue, "expected plain local P2TR funding")
 			}
@@ -189,6 +190,9 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		if row.Output == nil || row.Output.Value != 0 || !equalNativeSpendOutput(row.Output, nativeSpendEntryOutput(local)) ||
 			len(row.Assets) != len(row.Output.Assets) {
 			return nil, chainview.ErrHistory
+		}
+		if joint {
+			origins[id] = row
 		}
 		record := nativeXAPAcceptedPrevious{output: *cloneNativeXAPPrevious(row.Output)}
 		for _, a := range row.Output.Assets {
@@ -274,13 +278,13 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 	var prepared *nativeXAPPreparedInputs
 	var sats int64
 	var assets wire.TxAssets
-	if full || txscript.NativeCD3(tx.MsgTx()) {
+	if full || txscript.NativeCD3(tx.MsgTx()) || joint && txscript.JointPayment(tx.MsgTx(), origins) {
 		prepared, sats, assets, err = b.planProofSpend(tx, parent, view, ctx, snap, proofView, raw.Bytes(), origins)
 	} else if semi {
 		// The snapshot above checked each P:n against the node's own
 		// registration and the archived R:0, including its full output.
 		birthAt := func(c envelope.Context, op wire.OutPoint) (envelope.Context, uint32) {
-			if r, ok := origins[op]; ok {
+			if r, ok := origins[op]; ok && r.MChain != 0 {
 				c.Chain = r.MChain
 				return c, r.MIndex
 			}

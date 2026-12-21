@@ -1538,10 +1538,11 @@ func (b *BlockChain) createChainState() error {
 			return err
 		}
 
-		// Plan M pins the storage profile before genesis. Commit its
-		// empty UTXO set and consistency marker at the same cut. Reopen
-		// must still reject a missing marker on an existing chain.
-		if _, ok := planMSlot(dbTx); ok {
+		// Both transparent and private Plan instances pin their scope
+		// before genesis. Commit the marker with the empty UTXO set.
+		// Reopening an existing chain still requires a valid marker.
+		if bucket := meta.Bucket(devBTCNativeMReceiptBucket); bucket != nil &&
+			b.plan.matchesScope(bucket.Get(devBTCNativeMScopeKey)) {
 			if err := dbPutUtxoStateConsistency(dbTx, &node.hash); err != nil {
 				return err
 			}

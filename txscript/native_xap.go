@@ -361,8 +361,21 @@ func nativeFundedCreate(tx *wire.MsgTx) bool {
 }
 
 func nativePrivateParts(tx *wire.MsgTx, version int32, ctx wire.NativeXAPContext, prev map[wire.OutPoint]NativeXAPPrevout, limit int, slot byte) (*nativeXAPTaprootIngredients, error) {
-	if tx.IsJointFullExit() {
-		return prepareNativeTaproot(tx, version, ctx, prev, limit, &slot, true, false)
+	if tx.IsJointExit() {
+		// Expand only verified F locks in the signature projection. Keep
+		// the physical prevouts unchanged for maturity and spending.
+		resolved := make(map[wire.OutPoint]NativeXAPPrevout, len(prev))
+		for id, row := range prev {
+			if row.Full != nil {
+				out, e := row.ProofF()
+				if e != nil {
+					return nil, e
+				}
+				row.Output = out
+			}
+			resolved[id] = row
+		}
+		return prepareNativeTaproot(tx, version, ctx, resolved, limit, &slot, true, true)
 	}
 	if tx.IsNativeFAllocation() {
 		for _, o := range tx.TxOut {

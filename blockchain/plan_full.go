@@ -17,7 +17,7 @@ func (b *BlockChain) planProofSpend(tx *btcutil.Tx, parent *blockNode, view *Utx
 	p := b.plan.XAPPlan.M
 	msg := tx.MsgTx()
 	credit := txscript.NativeCD3(msg)
-	if !credit && !p.LocalF(msg) || v.Height != uint64(parent.height)+1 || !isNativeXAPParentSnapshot(parent, snap) {
+	if !credit && !p.LocalF(msg) && !txscript.JointPayment(msg, origins) || v.Height != uint64(parent.height)+1 || !isNativeXAPParentSnapshot(parent, snap) {
 		return nil, 0, nil, txcore.ErrUnavailable
 	}
 	inputs, err := prepareNativeXAPInputs(parent, view, ctx, msg.TxIn, snap, b.chainParams, p.Slots())

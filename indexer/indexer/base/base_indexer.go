@@ -1515,16 +1515,13 @@ func isLegacyPrivateM(out *wire.TxOut) bool {
 		out.Value == 0 && len(out.Assets) == 0
 }
 
-// Only a public return is a legacy UTXO, whether the remote
-// destination is T, C or M. Prefetch and block processing must agree.
+// The remote payment is never a local UTXO. Prefetch and block
+// processing retain each public return at its original position.
 func omitNativeDeparture(tx *wire.MsgTx, i int) bool {
-	if i != 1 {
-		return true
+	if tx.IsNativeXAPSemiSpend() && tx.IsJointExit() || txscript.NativeTChange(tx) {
+		return i <= 0 || i >= len(tx.TxOut) || tx.TxOut[i].SAssets != nil || len(tx.TxOut[i].Assets) == 0
 	}
-	if tx.IsJointFullExit() {
-		return tx.TxOut[i].SAssets != nil || len(tx.TxOut[i].Assets) == 0
-	}
-	return !txscript.NativeTChange(tx) && !txscript.NativeTPrivateChange(tx)
+	return i != 1 || !txscript.NativeTPrivateChange(tx)
 }
 
 func isNativeTD3Projection(tx *wire.MsgTx) bool {
