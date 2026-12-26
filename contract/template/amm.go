@@ -2,6 +2,7 @@ package template
 
 import (
 	"fmt"
+	"github.com/sat20-labs/satoshinet/wire"
 
 	scommon "github.com/sat20-labs/indexer/common"
 	contractframework "github.com/sat20-labs/satoshinet/contract/framework"
@@ -116,6 +117,9 @@ func (c *AMMContract) CheckContent() error {
 }
 
 func (c *AMMContract) CheckInvoke(action string, param []byte) error {
+	if err := checkMarketParam(c.AssetName, action, param); err != nil {
+		return err
+	}
 	switch action {
 	case InvokeAPISwap:
 		var invokeParam LimitOrderInvokeParam
@@ -188,6 +192,10 @@ func (p *AddLiquidityInvokeParam) Encode() ([]byte, error) {
 }
 
 func (p *AddLiquidityInvokeParam) Decode(data []byte) error {
+	data, _, routeErr := wire.SplitMarketParam(data)
+	if routeErr != nil {
+		return routeErr
+	}
 	tokenizer := txscript.MakeScriptTokenizer(0, data)
 
 	if !tokenizer.Next() || tokenizer.Err() != nil {
@@ -254,6 +262,10 @@ func (p *RemoveLiquidityInvokeParam) Encode() ([]byte, error) {
 }
 
 func (p *RemoveLiquidityInvokeParam) Decode(data []byte) error {
+	data, _, routeErr := wire.SplitMarketParam(data)
+	if routeErr != nil {
+		return routeErr
+	}
 	tokenizer := txscript.MakeScriptTokenizer(0, data)
 
 	if !tokenizer.Next() || tokenizer.Err() != nil {

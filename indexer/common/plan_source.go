@@ -38,7 +38,7 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 		return z, 0, indexapi.ErrChanged
 	}
 	var signed types.Transaction
-	id := big.NewInt(1337)
+	id := big.NewInt(envelope.PlanETHID)
 	if signed.UnmarshalBinary(s.Original.Signed) != nil || signed.Type() != types.DynamicFeeTxType ||
 		signed.ChainId().Cmp(id) != 0 || signed.To() == nil || signed.Value().Sign() != 0 || signed.Gas() < e.GasUsed {
 		return z, 0, indexapi.ErrChanged

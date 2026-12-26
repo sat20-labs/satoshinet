@@ -17,7 +17,9 @@ const (
 	nativeXAPBitcoin    = 0
 	nativeXAPSatoshiNet = 1
 	nativeXAPEthereum   = 2
-	nativeXAPRegtest    = 2
+	// Keep the internal codec name shared by existing call sites. The
+	// account testnet build binds this check to the testnet network byte.
+	nativeXAPRegtest = xwire.PlanNetwork
 
 	// Stock ASCEND uses one minimal data push for family/network and
 	// display-order host H, followed by four OP_0 (N/A) fields.
@@ -126,7 +128,7 @@ func isNativeXAPPureAscend(inputs []*TxIn) bool {
 }
 
 // nativeXAPAscendScriptFamily recognizes only the existing minimal
-// five-push envelope and the two supported regtest source tags. The family
+// five-push envelope and the two configured source tags. The family
 // selects the detached codec shape, not the asset protocol or authenticity.
 func nativeXAPAscendScriptFamily(script []byte) (byte, bool) {
 	tag, err := xwire.AnchorSourceTag(script)

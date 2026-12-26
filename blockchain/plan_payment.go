@@ -9,6 +9,7 @@ import (
 
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
+	"github.com/sat20-labs/satoshinet/contract/template"
 	"github.com/sat20-labs/satoshinet/database"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -33,7 +34,11 @@ func planPayment(tx *wire.MsgTx) bool {
 	if !txscript.PlanTOutputs(tx) {
 		return false
 	}
+	call := xwire.MarketCall(tx.TxOut)
 	for i, out := range tx.TxOut {
+		if call != 0 && (i == 0 || i >= call) {
+			continue
+		}
 		if i == 0 && txscript.NativeTBurn(tx) {
 			continue
 		}
@@ -88,12 +93,14 @@ func addPlanGas(tx *wire.MsgTx, rows []SpentTxOut, fees *wire.TxAssets, reward *
 		outs = outs[1:]
 	}
 	for _, out := range outs {
-		if txscript.PlanSat(out) {
+		if txscript.PlanSat(out) || xwire.TemplateFunding(out) {
 			if out.Value > sats {
 				return chainview.ErrHistory
 			}
 			sats -= out.Value
-			continue
+			if len(out.Assets) == 0 {
+				continue
+			}
 		}
 		if net.Split(out.Assets) != nil {
 			return chainview.ErrHistory
@@ -125,6 +132,9 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		b.devBTCNativeM != nil || b.devXAPCombined != nil || !b.plan.pays(tx.MsgTx()) {
 		return nil, ErrDevXAPCombinedDisabled
 	}
+	if xwire.MarketCall(tx.MsgTx().TxOut) > 0 && (b.contractBlockValidator == nil || !b.chainParams.ContractsActive(p.height) || b.plan.XAPPlan.M == nil) {
+		return nil, ErrDevXAPCombinedDisabled
+	}
 	source := b.plan.XAPPlan
 	point, head, err := source.Origin()
 	if err != nil || point.Height != uint64(p.height-1) || point.Hash != p.parent || head.Hash == "" ||
@@ -132,11 +142,11 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		return nil, chainview.ErrNotReady
 	}
 	p.btcHead = head
-	universe, err := envelope.NetworkUniverse(envelope.Regtest)
+	universe, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return nil, err
 	}
-	ctx := wire.NativeXAPContext{Universe: universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	view, err := b.FetchUtxoView(tx)
 	if err != nil {
 		return nil, err
@@ -198,7 +208,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		for _, a := range row.Output.Assets {
 			fact, ok := row.Assets[a.Name]
 			hash, err := chainhash.NewHashFromStr(fact.Deployment.HostTxID)
-			if !ok || err != nil || hash.String() != fact.Deployment.HostTxID || fact.Deployment.Chain != ([2]byte{envelope.Bitcoin, envelope.Regtest}) ||
+			if !ok || err != nil || hash.String() != fact.Deployment.HostTxID || fact.Deployment.Chain != ([2]byte{envelope.Bitcoin, envelope.PlanNetwork}) ||
 				int(fact.Precision) != a.Amount.Precision {
 				return nil, chainview.ErrHistory
 			}
@@ -218,7 +228,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		}
 		if r.TxID != "" {
 			if r.TxID != id.Hash.String() || id.Index != 0 || r.Native.Height != uint64(local.BlockHeight()) ||
-				r.ETHAt != 0 || r.BTCAt != 0 || r.SourceChain != uint32(envelope.Regtest) && r.SourceChain != accounteth.Chain || r.Source == "" || r.XAP == "" || r.Slot == 0 {
+				r.ETHAt != 0 || r.BTCAt != 0 || r.SourceChain != envelope.PlanBTC && r.SourceChain != accounteth.Chain || r.Source == "" || r.XAP == "" || r.Slot == 0 {
 				return nil, chainview.ErrHistory
 			}
 			if r.Native.Height >= point.Height {
@@ -305,6 +315,18 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 	if err != nil {
 		return nil, err
 	}
+	if xwire.MarketCall(tx.MsgTx().TxOut) > 0 {
+		if prepared == nil || len(assets) != 1 || assets[0].Name != planGasName || assets[0].Amount.Precision != int(source.M.Gas().Precision) {
+			return nil, ruleError(ErrBadFees, "missing contract execution charge")
+		}
+		prev := make([]*wire.TxOut, len(prepared.ordered))
+		for i, x := range prepared.ordered {
+			prev[i] = x.previous
+		}
+		if err := template.CheckMarketFees(tx.MsgTx(), prev, sats, assets[0].Amount.Value, uint64(p.height), source.M.Gas().Precision); err != nil {
+			return nil, ruleError(ErrBadFees, err.Error())
+		}
+	}
 	if !b.itemView(p.parent, p.height, head) {
 		return nil, chainview.ErrNotReady
 	}
@@ -349,7 +371,7 @@ func (s *PlanSource) planClaim(tx *wire.MsgTx, parent chainview.Point, p *planIt
 	var z indexapi.FeeClaim
 	_, data, _ := tx.NativeXAPFields()
 	w, err := xwire.ParseWithdraw(data)
-	if err != nil || s.FeeCut == nil || w.Chain != uint32(envelope.Regtest) && w.Chain != accounteth.Chain {
+	if err != nil || s.FeeCut == nil || w.Chain != envelope.PlanBTC && w.Chain != accounteth.Chain {
 		return z, wire.ErrInvalidNativeXAPFrame
 	}
 	tip, ok := planTip(tips, w.Chain)

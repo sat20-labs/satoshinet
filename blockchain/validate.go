@@ -1768,6 +1768,7 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 	// signature operations in each of the input transaction public key
 	// scripts.
 	transactions := block.Transactions()
+	sigView := marketSigops(view, nativeChecked, node.height)
 	totalSigOpCost := 0
 	for i, tx := range transactions {
 		// Since the first (and only the first) transaction has
@@ -1779,7 +1780,7 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 		// The authenticated registration has no prevout or locking
 		// script to execute. Count its ordinary script bytes, not a
 		// fictitious P2SH or SegWit input.
-		sigOpCost, err := GetSigOpCost(tx, i == 0 || xap.contains(i) || xap.nativeMAt(i) != nil || nativeChecked[tx], view, enforceBIP0016,
+		sigOpCost, err := GetSigOpCost(tx, i == 0 || xap.contains(i) || xap.nativeMAt(i) != nil || nativeChecked[tx], sigView, enforceBIP0016,
 			enforceSegWit)
 		if err != nil {
 			return err
@@ -1861,6 +1862,9 @@ func (b *BlockChain) checkConnectBlockTransactions(node *blockNode, block *btcut
 		// spent txout in the order each transaction spends them.
 		err = view.connectTransaction(tx, node.height, journal)
 		if err != nil {
+			return err
+		}
+		if err := xap.installPayouts(tx.MsgTx(), view); err != nil {
 			return err
 		}
 		if nativeChecked[tx] {

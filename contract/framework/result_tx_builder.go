@@ -143,9 +143,7 @@ func ResultWireOutPoint(outpoint OutPoint) (*wire.OutPoint, error) {
 }
 
 func ResultTxOut(output ResultOutput, resolve ResultRecipientScriptResolver) (*wire.TxOut, error) {
-	if len(output.ExtraData) != 0 {
-		return nil, fmt.Errorf("result output extra data is not supported by tx builder")
-	}
+
 	if resolve == nil {
 		return nil, fmt.Errorf("missing result output script resolver")
 	}
@@ -168,6 +166,15 @@ func ResultTxOut(output ResultOutput, resolve ResultRecipientScriptResolver) (*w
 	}
 	if output.Value < carrier {
 		return nil, fmt.Errorf("result output has insufficient carrier sats: need %d, have %d", carrier, output.Value)
+	}
+	if len(output.ExtraData) != 0 {
+		if output.Value != 0 || len(assets) != 1 || assets[0].BindingSat != 0 || !wire.MarketAsset(assets[0].Name.String()) {
+			return nil, wire.ErrMarketRoute
+		}
+		pkScript, err = wire.MarketLock(pkScript, output.ExtraData)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return wire.NewTxOut(output.Value, assets, pkScript), nil
 }

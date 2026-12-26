@@ -345,12 +345,11 @@ func canonicalIntentOutputs(addr contract.ContractAddress, intents []AssetIntent
 		if amount == nil || amount.IsZero() {
 			continue
 		}
-		if len(intent.ExtraData) != 0 || intent.BindingSat != 0 {
+		if len(intent.ExtraData) != 0 || intent.BindingSat != 0 || wire.MarketAsset(intent.AssetName) {
 			output, err := resultOutputFromIntent(intent, amount)
 			if err != nil {
 				return nil, err
 			}
-			output.ExtraData = CloneBytes(intent.ExtraData)
 			outputs = append(outputs, output)
 			continue
 		}

@@ -76,6 +76,14 @@ func (s *RuntimeStore) Exists(contract ContractAddress) bool {
 }
 
 func (s *RuntimeStore) ActiveNetworkExclusiveExists(runtime *ContractRuntime) bool {
+	if s != nil && runtime != nil && marketName(runtime.Contract()) != "" {
+		for _, r := range s.runtimes {
+			if r != nil && r.TemplateName() == runtime.TemplateName() && marketName(r.Contract()) == marketName(runtime.Contract()) && r.NetworkExclusiveActive() {
+				return true
+			}
+		}
+		return false
+	}
 	if s == nil || runtime == nil || !runtime.Contract().NetworkExclusive() {
 		return false
 	}

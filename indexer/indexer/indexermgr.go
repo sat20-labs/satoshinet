@@ -99,6 +99,7 @@ type IndexerMgr struct {
 	connectMutex       sync.RWMutex
 	mutex              sync.RWMutex
 	devNativeBTCD3Sats devNativeBTCD3SatsProjectionState
+	projection         planProjection
 	// 跑数据
 	checkOnce       bool
 	lastCheckHeight int

@@ -397,6 +397,11 @@ func compactResultOutputKey(output ResultOutput) (string, bool) {
 	if len(output.ExtraData) != 0 || output.AssetName != "" || output.AssetAmt != "" || output.Reason != "" {
 		return "", false
 	}
+	for _, a := range output.Assets {
+		if wire.MarketAsset(a.Name.String()) {
+			return "", false
+		}
+	}
 	return output.To, true
 }
 

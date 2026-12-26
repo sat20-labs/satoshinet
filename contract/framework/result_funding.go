@@ -2,7 +2,7 @@ package framework
 
 import (
 	"errors"
-		"fmt"
+	"fmt"
 	"math/big"
 	"sort"
 
@@ -13,6 +13,7 @@ import (
 
 func resultOutputFromIntent(intent AssetIntent, amount *scommon.Decimal) (ResultOutput, error) {
 	output, err := ResultOutputWithAsset(intent.To, intent.AssetName, amount)
+	output.ExtraData = CloneBytes(intent.ExtraData)
 	if err != nil || intent.BindingSat == 0 {
 		return output, err
 	}

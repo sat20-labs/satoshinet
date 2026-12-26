@@ -38,3 +38,12 @@ func (*BlockChain) checkItems(*blockNode, *btcutil.Block, *devXAPCombinedBlock) 
 func (*BlockChain) commitItems(database.Tx, *btcutil.Block, *devXAPCombinedBlock) error {
 	return ErrDevXAPCombinedDisabled
 }
+
+func (*devXAPCombinedBlock) payout(wire.OutPoint) *wire.TxOut                 { return nil }
+func (*devXAPCombinedBlock) installPayouts(*wire.MsgTx, *UtxoViewpoint) error { return nil }
+func (planConfig) marketBirth(*wire.MsgTx, wire.OutPoint, *UtxoEntry, wire.NativeXAPContext) bool {
+	return false
+}
+
+func marketParent(*wire.MsgTx) bool                                                    { return false }
+func marketSigops(view *UtxoViewpoint, _ map[*btcutil.Tx]bool, _ int32) *UtxoViewpoint { return view }

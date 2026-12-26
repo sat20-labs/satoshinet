@@ -18,7 +18,7 @@ import (
 	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
-const planNativeChain = uint32(envelope.SatoshiNet)<<8 | uint32(envelope.Regtest)
+const planNativeChain = envelope.PlanNative
 
 // PlanM is assembled once from the local instance, never from a payment.
 // Slots and verification parameters are shared by the reader and signer.
@@ -36,11 +36,11 @@ type PlanM struct {
 }
 
 func NewPlanM(r account.Rules, slots map[byte]uint32, verifier *txcore.SemiVerifiers) (*PlanM, error) {
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	slot, e := xwire.ResolveChainSlot(slots, planNativeChain)
 	hash, h := chainhash.NewHashFromStr(r.GasTxID)
 	if err != nil || e != nil || h != nil || hash.String() != r.GasTxID || *hash == (chainhash.Hash{}) ||
-		r.GasPrecision > 18 || r.Bitcoin != (envelope.Context{Universe: u, Chain: uint32(envelope.Regtest)}) ||
+		r.GasPrecision > 18 || r.Bitcoin != (envelope.Context{Universe: u, Chain: envelope.PlanBTC}) ||
 		r.TickerRule.Validate() != nil || len(verifier.Pins()) == 0 {
 		return nil, txcore.ErrProfile
 	}
@@ -48,13 +48,13 @@ func NewPlanM(r account.Rules, slots map[byte]uint32, verifier *txcore.SemiVerif
 		return nil, err
 	}
 	for _, chain := range slots {
-		if byte(chain) != envelope.Regtest {
+		if byte(chain) != envelope.PlanNetwork {
 			return nil, txcore.ErrProfile
 		}
 	}
 	return &PlanM{slots: maps.Clone(slots), slot: slot, verifier: verifier, bitcoin: r.Bitcoin, tickers: r.TickerRule,
 		gas: NativeXAPRegisteredAsset{Precision: r.GasPrecision, Deployment: NativeXAPDeployment{
-			Chain: [2]byte{envelope.Bitcoin, envelope.Regtest}, HostTxID: r.GasTxID}}}, nil
+			Chain: [2]byte{envelope.Bitcoin, envelope.PlanNetwork}, HostTxID: r.GasTxID}}}, nil
 }
 
 func (p *PlanM) CVerifier() txcore.CVerifier      { return p.credit }
@@ -75,7 +75,12 @@ func PlanLocalM(tx *wire.MsgTx) bool {
 		return false
 	}
 	assets := false
-	for _, out := range tx.TxOut {
+	call := xwire.MarketCall(tx.TxOut)
+	for i, out := range tx.TxOut {
+		if call != 0 && (i == 0 || i >= call) {
+			assets = true
+			continue
+		}
 		if PlanSat(out) {
 			continue
 		}
@@ -185,7 +190,7 @@ func (p *PlanM) Check(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.O
 	if p == nil || !PlanLocalM(tx) && !NativeSemiD3(tx) || len(prev) != len(tx.TxIn) {
 		return nil, nil, 0, txcore.ErrProfile
 	}
-	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	budget := p.verifier.Budget()
 	full, err := wire.ParseNativeXAPSemiSpendFull(raw, ctx, wire.TxVersion, budget.Bytes)
 	if err != nil || full.TxID() != tx.TxHash() || full.WitnessID() != tx.WitnessHash() || !bytes.Equal(raw, full.FullBytes()) {

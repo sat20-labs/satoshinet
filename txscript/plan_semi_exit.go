@@ -130,7 +130,7 @@ func (p *PlanM) AccountExit(tx *wire.MsgTx) (uint32, account.MIntent, error) {
 	x := envelope.Context{Universe: ctx.Universe, Chain: dest}
 	i := account.MIntent{Mode: account.SendM, Count: 1, Delta: s.Commitment, Recipient: [32]byte(s.Disclosure[1:])}
 	switch dest {
-	case uint32(envelope.Regtest):
+	case envelope.PlanBTC:
 		if err := txcore.CheckBTCInvoice(x, lock, i.Recipient, data[3:]); err != nil {
 			return 0, z, err
 		}

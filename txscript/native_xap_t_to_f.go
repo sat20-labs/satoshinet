@@ -61,7 +61,7 @@ func nativeToFSigning(tx *wire.MsgTx, ctx wire.NativeXAPContext, previous map[wi
 	if dest, _, err := xwire.ParseFullD3Script(out.PkScript); err == nil && xwire.NativeFEnabled {
 		// The SDK constructs the D3 from its slot table. Verification
 		// checks that same mapping against the enrolled instance.
-		if ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} || byte(dest) != envelope.Regtest ||
+		if ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.PlanNetwork} || byte(dest) != ctx.ExecChain[1] ||
 			out.SAssets.SpendChain == uint32(slot) || out.Value != 0 || len(out.Assets) != 0 {
 			return nil, wire.ErrInvalidNativeXAPFrame
 		}

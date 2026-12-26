@@ -24,11 +24,11 @@ func PlanRecipient(tx *wire.MsgTx) (uint32, []byte, bool) {
 		tx.TxOut[0] == nil || len(tx.TxOut[0].Assets) != 1 || !NativeTransparentD3(tx)) {
 		return 0, nil, false
 	}
-	chain, lock, ok := nativePaymentD3(envelope.Regtest, tx.TxOut[0])
+	chain, lock, ok := nativePaymentD3(envelope.PlanNetwork, tx.TxOut[0])
 	if !ok {
 		return 0, nil, false
 	}
-	if chain == uint32(envelope.Regtest) {
+	if chain == envelope.PlanBTC {
 		return chain, lock, true
 	}
 	to, err := txcore.DecodeEthereumEOACondition(accounteth.Chain, txcore.TieredTransferOutput{

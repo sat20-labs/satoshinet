@@ -55,7 +55,7 @@ func (p PlanM) WithFull(f PlanFull) (*PlanM, error) {
 		return nil, txcore.ErrProfile
 	}
 	h := sha256.New()
-	h.Write([]byte("xap/regtest/native-f/5"))
+	h.Write([]byte("xap/" + envelope.PlanName + "/native-f/5"))
 	f.Conversions = slices.Clone(f.Conversions)
 	for i, keys := range f.Conversions {
 		if !f.Baskets.CanSweep(i + 1) {
@@ -510,7 +510,7 @@ func SignNativeMergeBase(base []byte, ctx wire.NativeXAPContext, id chainhash.Ha
 }
 
 func (p *PlanM) checkNativeMerge(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*big.Int, int64, []txcore.DevVerifiedNativeFOutput, error) {
-	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	b := p.verifier.Budget()
 	decoded, frame, err := wire.ParseNativeXAPSpendFull(raw, ctx, wire.TxVersion, b.Bytes)
 	if err != nil || !decoded.IsNativeFullMerge() || frame.TxID() != tx.TxHash() || frame.WitnessID() != tx.WitnessHash() || !bytes.Equal(raw, frame.FullBytes()) {
@@ -845,7 +845,7 @@ func ExactFCharge(p *wire.TxOut, fee *big.Int) bool {
 }
 
 func (p *PlanM) checkFAllocation(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*big.Int, int64, []txcore.DevVerifiedNativeFOutput, error) {
-	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	b := p.verifier.Budget()
 	full, err := wire.ParseNativeXAPSemiSpendFull(raw, ctx, wire.TxVersion, b.Bytes)
 	if err != nil || full.TxID() != tx.TxHash() || full.WitnessID() != tx.WitnessHash() || !bytes.Equal(raw, full.FullBytes()) {
@@ -907,7 +907,7 @@ func (p *PlanM) checkFullAsset(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 	if len(tx.TxIn) == 2 && (tx.IsNativeXAPFConversion() != fromF) || len(tx.TxIn) == 1 && !fromF && len(tx.TxOut) != 1 && !signedChange {
 		return nil, nil, txcore.ErrProfile
 	}
-	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	if create && xwire.HasPaidFChange(tx.TxOut) {
 		return p.checkPaidSelection(v, tx, raw, prev, ctx)
 	}
@@ -1179,7 +1179,7 @@ func (p *PlanM) checkJointExit(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 		return nil, nil, txcore.ErrProfile
 	}
 	ctx, _, _ := tx.NativeXAPFields()
-	if ctx.Universe != v.Context.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} {
+	if ctx.Universe != v.Context.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.PlanNetwork} {
 		return nil, nil, txcore.ErrProfile
 	}
 	b := p.verifier.Budget()

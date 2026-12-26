@@ -29,7 +29,7 @@ func NativePrivateBurn(tx *wire.MsgTx) bool {
 		return false
 	}
 	ctx, data, native := tx.NativeXAPFields()
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} {
 		return false
 	}
 	if _, burn := xwire.NativeBurnFee(data); !burn {
@@ -65,7 +65,7 @@ func NativeTBurn(tx *wire.MsgTx) bool {
 	}
 	ctx, _, native := tx.NativeXAPFields()
 	o := tx.TxOut[0]
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} ||
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} ||
 		o == nil || o.Value != 0 || o.SAssets != nil || len(o.Assets) == 0 || !bytes.Equal(o.PkScript, NativeBurnScript()) {
 		return false
 	}
@@ -219,7 +219,7 @@ func NativeTChange(tx *wire.MsgTx) bool {
 		return false
 	}
 	ctx, _, native := tx.NativeXAPFields()
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} {
 		return false
 	}
 	if _, _, ok := nativePaymentD3(ctx.ExecChain[1], tx.TxOut[0]); !ok || len(tx.TxOut[0].Assets) != 1 {
@@ -290,7 +290,7 @@ func nativePrivateD3(tx *wire.MsgTx) bool {
 	}
 	ctx, _, native := tx.NativeXAPFields()
 	pay := tx.TxOut[0]
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} ||
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} ||
 		pay == nil || pay.Value != 0 || len(pay.Assets) != 0 || pay.SAssets == nil || pay.SAssets.Mode != wire.PrivacyModeSemi {
 		return false
 	}
@@ -348,7 +348,7 @@ func NativeMChange(tx *wire.MsgTx) bool {
 		return false
 	}
 	ctx, _, native := tx.NativeXAPFields()
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} {
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} {
 		return false
 	}
 	for i, o := range tx.TxOut {
@@ -379,7 +379,7 @@ func nativePrivateExit(tx *wire.MsgTx) bool {
 		return false
 	}
 	ctx, data, native := tx.NativeXAPFields()
-	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.Regtest} || !bytes.Equal(data, []byte{0, 0, 0}) {
+	if !native || ctx.ExecChain != [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} || !bytes.Equal(data, []byte{0, 0, 0}) {
 		return false
 	}
 	pay := tx.TxOut[0]
@@ -438,7 +438,7 @@ func NativeCChange(tx *wire.MsgTx) bool {
 	}
 	ctx, _, native := tx.NativeXAPFields()
 	dest, _, err := xwire.ParsePaymentD3Script(pay.PkScript)
-	return native && ctx.ExecChain == [2]byte{xwire.SatoshiNet, xwire.Regtest} && err == nil && byte(dest) == ctx.ExecChain[1]
+	return native && ctx.ExecChain == [2]byte{xwire.SatoshiNet, xwire.PlanNetwork} && err == nil && byte(dest) == ctx.ExecChain[1]
 }
 
 // NativeSemiD3 checks the output shape of a native C or M departure.

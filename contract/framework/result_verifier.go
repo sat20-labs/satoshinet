@@ -217,8 +217,17 @@ func VerifyCanonicalResultTx(req CanonicalResultVerifyRequest) error {
 		return err
 	}
 	if len(expectedUTXOs) != 0 {
+		gasName := req.GasAssetName
+		if wire.MarketGasEnabled() {
+			for _, u := range expectedUTXOs {
+				if u.HasAsset(contract.MainnetGasAssetName) {
+					gasName = contract.MainnetGasAssetName
+					break
+				}
+			}
+		}
 		if err := VerifyResultInputCoverage(expectedUTXOs, expectedOutputs,
-			resultPlansGasFee(req.Plans), req.GasAssetName); err != nil {
+			resultPlansGasFee(req.Plans), gasName); err != nil {
 			return err
 		}
 	}

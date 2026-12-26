@@ -7,12 +7,13 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 const (
-	DevXAPBTCChain uint16 = 0x0002
-	DevXAPSNChain  uint16 = 0x0102
-	DevXAPETHChain uint16 = 0x0202
+	DevXAPBTCChain uint16 = uint16(xwire.Bitcoin)<<8 | uint16(xwire.PlanNetwork)
+	DevXAPSNChain  uint16 = uint16(xwire.SatoshiNet)<<8 | uint16(xwire.PlanNetwork)
+	DevXAPETHChain uint16 = uint16(xwire.Ethereum)<<8 | uint16(xwire.PlanNetwork)
 
 	pureXAPAscendUnusedFields = 4
 	// A stock data push at MaxScriptElementSize uses an opcode and a uint16 length.
@@ -199,8 +200,8 @@ func IsNativeFAnchorForLegacyIndex(tx *wire.MsgTx) bool {
 		return false
 	}
 	ctx, _, _ := tx.NativeXAPFields()
-	snRegtest := [2]byte{byte(DevXAPSNChain >> 8), byte(DevXAPSNChain & 0xff)}
-	if ctx.Universe == ([32]byte{}) || ctx.ExecChain != snRegtest {
+	nativeTag := [2]byte{byte(DevXAPSNChain >> 8), byte(DevXAPSNChain & 0xff)}
+	if ctx.Universe == ([32]byte{}) || ctx.ExecChain != nativeTag {
 		return false
 	}
 	_, btc := DevBTCXAPAscendHint(tx)

@@ -118,7 +118,7 @@ func (n Native) Tip() chainview.Point {
 	}
 	return p
 }
-func (n Native) ChainParams() *chaincfg.Params { return &chaincfg.RegressionNetParams }
+func (n Native) ChainParams() *chaincfg.Params { return chaincfg.XAPParams() }
 func (n Native) BlockHashByHeight(h int32) (*chainhash.Hash, error) {
 	var v chainhash.Hash
 	err := n.call(n.Context, "hash", h, &v)

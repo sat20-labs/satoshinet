@@ -58,16 +58,16 @@ func (p *IndexerMgr) syncBaseSatsBlock(compiling *base.BaseIndexer, block *wire.
 	if current := p.devNativeBTCD3Sats.current.Load(); current != nil && block != nil && current.block == block.BlockHash() {
 		return compiling.SyncDevNativeBTCD3SatsBlock(block, height, tip, current.match)
 	}
-	return compiling.SyncBlock(block, height, tip, false)
+	return p.syncProjectedBlock(compiling, block, height, tip)
 }
 
 func (p *IndexerMgr) syncValidationBaseSatsBlock(compiling *base.BaseIndexer, block *wire.MsgBlock, height, tip int) error {
 	if p == nil || block == nil {
-		return compiling.SyncBlock(block, height, tip, false)
+		return p.syncProjectedBlock(compiling, block, height, tip)
 	}
 	current := p.devNativeBTCD3Sats.current.Load()
 	if current == nil || current.block != block.BlockHash() {
-		return compiling.SyncBlock(block, height, tip, false)
+		return p.syncProjectedBlock(compiling, block, height, tip)
 	}
 	p.connectMutex.RLock()
 	defer p.connectMutex.RUnlock()

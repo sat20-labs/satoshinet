@@ -31,8 +31,12 @@ func ResultOutputsFromTx(tx *wire.MsgTx, contractPrefix string,
 			continue
 		}
 
+		lock, route, err := wire.MarketRecipient(txOut.PkScript)
+		if err != nil || len(route) != 0 && (txOut.Value != 0 || len(txOut.Assets) != 1 || txOut.Assets[0].BindingSat != 0 || !wire.MarketAsset(txOut.Assets[0].Name.String())) {
+			return nil, wire.ErrMarketRoute
+		}
 		recipient, err := resultOutputRecipient(
-			txOut.PkScript, contractPrefix, parseContract, resolve)
+			lock, contractPrefix, parseContract, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -40,9 +44,10 @@ func ResultOutputsFromTx(tx *wire.MsgTx, contractPrefix string,
 			return nil, fmt.Errorf("output %d has negative value", i)
 		}
 		output := NormalizeResultOutput(ResultOutput{
-			To:     recipient,
-			Value:  txOut.Value,
-			Assets: txOut.Assets.Clone(),
+			To:        recipient,
+			ExtraData: CloneBytes(route),
+			Value:     txOut.Value,
+			Assets:    txOut.Assets.Clone(),
 		})
 		for _, asset := range output.Assets {
 			if err := ValidateAssetDecimal(asset.Amount); err != nil {

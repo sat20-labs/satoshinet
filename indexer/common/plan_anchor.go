@@ -38,15 +38,15 @@ func PlanAnchor(ref xwire.OutPoint, terms accountbtc.ExportTerms) (*wire.MsgTx, 
 	}
 	lock := terms.Body.Outputs[ref.Index]
 	if terms.NativeCAt(ref.Index) != nil {
-		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 		return wire.NewPlanCAnchor(ctx, script, lock.PublicCondition, terms.NativeSlot)
 	}
 	if m := terms.NativeM; m != nil {
-		if ref.Index != 0 || len(terms.Body.Outputs) != 1 || lock.SpendChain != uint32(envelope.SatoshiNet)<<8|uint32(envelope.Regtest) ||
+		if ref.Index != 0 || len(terms.Body.Outputs) != 1 || lock.SpendChain != envelope.PlanNative ||
 			lock.Tier != txcore.TierAssetHidden || m.EntryCount != 1 || lock.Commitment != m.Commitment || lock.EncryptionKey != m.EncryptionKey || len(terms.Native)+len(terms.Markers) != 0 {
 			return nil, errInvalidPureXAPAscendScript
 		}
-		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 		tx, _, err := wire.NewNativeInboundMBase(ctx, wire.TxVersion, script, lock.PublicCondition, *m, terms.NativeSlot, wire.MaxBlockPayload)
 		return tx, err
 	}
@@ -54,12 +54,12 @@ func PlanAnchor(ref xwire.OutPoint, terms accountbtc.ExportTerms) (*wire.MsgTx, 
 	// Native and Markers are convenient wallet projections only.
 	if lock.SpendChain == uint32(DevXAPSNChain) {
 		if lock.Tier == txcore.TierFullyHidden {
-			ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+			ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 			return wire.NewPlanFAnchor(ctx, script, terms.NativeSlot)
 		}
 		if lock.NativeBasketM() {
 			if terms.MOutputs[ref.Index] != nil {
-				ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+				ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 				return wire.NewPlanCMAnchor(ctx, script, lock.PublicCondition, terms.NativeSlot)
 			}
 			body := terms.Body
@@ -69,7 +69,7 @@ func PlanAnchor(ref xwire.OutPoint, terms accountbtc.ExportTerms) (*wire.MsgTx, 
 			group := body.Recovery[lock.Group]
 			m := xwire.NativeXAPSemiOutputData{EntryCount: 1, EncryptionKey: lock.EncryptionKey,
 				Commitment: lock.Commitment, Ephemeral: body.Ephemeral, Ciphertext: group.Ciphertext, Tag: group.Tag}
-			ctx := wire.NativeXAPContext{Universe: body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+			ctx := wire.NativeXAPContext{Universe: body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 			tx, _, err := wire.NewNativeInboundMBase(ctx, wire.TxVersion, script, lock.PublicCondition, m, terms.NativeSlot, wire.MaxBlockPayload)
 			return tx, err
 		}
@@ -88,7 +88,7 @@ func PlanAnchor(ref xwire.OutPoint, terms accountbtc.ExportTerms) (*wire.MsgTx, 
 		if err != nil || used != buf.Len() || !bytes.Equal(lock.PublicCondition, out.PkScript) {
 			return nil, errInvalidPureXAPAscendScript
 		}
-		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+		ctx := wire.NativeXAPContext{Universe: terms.Body.Context.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 		tx, _, err := wire.NewNativeXAPInboundTBase(ctx, wire.TxVersion, script, []*wire.TxOut{out}, wire.MaxBlockPayload)
 		return tx, err
 	}

@@ -57,6 +57,9 @@ func (c *LimitOrderContract) CheckContent() error {
 }
 
 func (c *LimitOrderContract) CheckInvoke(action string, param []byte) error {
+	if err := checkMarketParam(c.AssetName, action, param); err != nil {
+		return err
+	}
 	switch action {
 	case InvokeAPISwap:
 	case InvokeAPIRefund:
@@ -95,6 +98,10 @@ func (p *LimitOrderInvokeParam) Encode() ([]byte, error) {
 }
 
 func (p *LimitOrderInvokeParam) Decode(data []byte) error {
+	data, _, routeErr := wire.SplitMarketParam(data)
+	if routeErr != nil {
+		return routeErr
+	}
 	tokenizer := txscript.MakeScriptTokenizer(0, data)
 
 	if !tokenizer.Next() || tokenizer.Err() != nil {

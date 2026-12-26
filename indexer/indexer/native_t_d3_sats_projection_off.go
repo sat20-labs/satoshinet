@@ -9,10 +9,10 @@ import (
 
 type devNativeBTCD3SatsProjectionState struct{}
 
-func (*IndexerMgr) syncBaseSatsBlock(compiling *base.BaseIndexer, block *wire.MsgBlock, height, tip int) error {
-	return compiling.SyncBlock(block, height, tip, false)
+func (p *IndexerMgr) syncBaseSatsBlock(compiling *base.BaseIndexer, block *wire.MsgBlock, height, tip int) error {
+	return p.syncProjectedBlock(compiling, block, height, tip)
 }
 
-func (*IndexerMgr) syncValidationBaseSatsBlock(compiling *base.BaseIndexer, block *wire.MsgBlock, height, tip int) error {
-	return compiling.SyncBlock(block, height, tip, false)
+func (p *IndexerMgr) syncValidationBaseSatsBlock(compiling *base.BaseIndexer, block *wire.MsgBlock, height, tip int) error {
+	return p.syncProjectedBlock(compiling, block, height, tip)
 }

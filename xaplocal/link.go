@@ -1,6 +1,6 @@
 //go:build xap_plan_chain && xap_account_regtest
 
-// Package xaplocal connects the two local regtest processes. No peer
+// Package xaplocal connects the two local account processes. No peer
 // messages, wallet routes, shared databases or Internet listeners.
 package xaplocal
 
@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/xaplib/account"
 	"github.com/sat20-labs/xaplib/accounteth"
@@ -43,20 +42,20 @@ type Pins struct {
 }
 
 func (p Pins) Chains() []chainview.Activation {
-	return []chainview.Activation{{Chain: uint32(envelope.Regtest), Start: p.NativeStart}, {Chain: accounteth.Chain, Start: p.NativeStart}}
+	return []chainview.Activation{{Chain: envelope.PlanBTC, Start: p.NativeStart}, {Chain: accounteth.Chain, Start: p.NativeStart}}
 }
 
 // Accounts uses only public provisioning facts. No node endpoint, local
 // credentials or wallet files enter the native process.
 func (p Pins) Accounts(dir string) (indexapi.AccountStatus, *txscript.PlanM, error) {
-	btc := uint32(envelope.Regtest)
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	btc := envelope.PlanBTC
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return indexapi.AccountStatus{}, nil, err
 	}
-	s := indexapi.AccountStatus{HostQuery: indexapi.HostQuery{Instance: p.Instance, Chain: btc, Genesis: chaincfg.RegressionNetParams.GenesisHash.String()}, StartHeight: p.Start, MaxActionBytes: 10000,
+	s := indexapi.AccountStatus{HostQuery: indexapi.HostQuery{Instance: p.Instance, Chain: btc, Genesis: envelope.PlanBTCParams().GenesisHash.String()}, StartHeight: p.Start, MaxActionBytes: 10000,
 		Rules: account.Rules{Bitcoin: envelope.Context{Chain: btc, Universe: u}, Enabled: map[uint32]bool{btc: true, accounteth.Chain: true}, TickerRule: asset.TickerRule{Version: 1, Height: p.Start}, GasTxID: p.Gas, GasPrecision: p.Precision}}
-	if p.Start == 0 || p.Start > chainindex.MaxHeight {
+	if p.Start == 0 || p.Start > chainindex.MaxHeight || envelope.PlanNetwork == envelope.Testnet && p.Genesis != envelope.SepoliaGenesis {
 		return s, nil, indexapi.ErrInstance
 	}
 	s.Rules.ETHStart, s.Rules.NativeStart = p.ETHStart, p.NativeStart

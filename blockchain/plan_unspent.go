@@ -5,6 +5,7 @@ package blockchain
 import (
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/chainview"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // PlanUnspent checks a confirmed output against the live UTXO set, outside
@@ -24,7 +25,7 @@ func (b *BlockChain) PlanUnspent(tip chainview.Point, id wire.OutPoint, height u
 	if entry == nil {
 		return false, nil
 	}
-	if uint64(entry.BlockHeight()) != height || entry.IsCoinBase() != reward || entry.IsNativeXAPTransparent() != (!reward && original.SAssets == nil) ||
+	if uint64(entry.BlockHeight()) != height || entry.IsCoinBase() != reward || entry.IsNativeXAPTransparent() != (!reward && original.SAssets == nil && !xwire.TemplateFunding(original)) ||
 		original.SAssets != nil && (reward || !b.PlanMProfile().LocalPrivate(original)) ||
 		!equalNativeSpendOutput(nativeSpendEntryOutput(entry), original) {
 		return false, chainview.ErrHistory

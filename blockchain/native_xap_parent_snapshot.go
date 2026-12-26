@@ -17,10 +17,10 @@ import (
 // The acquiring caller must first authenticate source maturity, registry
 // membership and original output bytes, then re-pin the parent before commit.
 type nativeXAPParentSnapshot struct {
-	height int32
-	hash chainhash.Hash
-	context wire.NativeXAPContext
-	previous map[wire.OutPoint]nativeXAPAcceptedPrevious
+	height      int32
+	hash        chainhash.Hash
+	context     wire.NativeXAPContext
+	previous    map[wire.OutPoint]nativeXAPAcceptedPrevious
 	deployments map[wire.AssetName]nativeXAPDeploymentRef
 }
 
@@ -37,11 +37,11 @@ func newNativeXAPParentSnapshotWithSlots(parent *blockNode, context wire.NativeX
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("%s", msg))
 	}
 	if parent == nil || parent.height < 0 || parent.hash == (chainhash.Hash{}) ||
-		context.Universe == ([32]byte{}) || context.ExecChain != ([2]byte{1,2}) {
+		context.Universe == ([32]byte{}) || context.ExecChain != ([2]byte{1, 2}) {
 		return fail("invalid native XAP snapshot context")
 	}
 	s := &nativeXAPParentSnapshot{height: parent.height, hash: parent.hash, context: context,
-		previous: make(map[wire.OutPoint]nativeXAPAcceptedPrevious, len(records)),
+		previous:    make(map[wire.OutPoint]nativeXAPAcceptedPrevious, len(records)),
 		deployments: make(map[wire.AssetName]nativeXAPDeploymentRef, len(deployments))}
 	byID := make(map[nativeXAPDeploymentID]wire.AssetName, len(deployments))
 	for _, d := range deployments {
@@ -192,6 +192,10 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 		msg := birth.MsgTx()
 		ctx, _, native := msg.NativeXAPFields()
 		out := msg.TxOut[id.Index]
+		market := !native && b.plan.marketBirth(msg, id, entry, context)
+		if market {
+			ctx, native, out = context, true, nativeSpendEntryOutput(entry)
+		}
 		if !native || ctx != context || !equalNativeSpendOutput(out, nativeSpendEntryOutput(entry)) {
 			return fail("native XAP predecessor differs from its exact archived output")
 		}
@@ -258,6 +262,10 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 			if out.SAssets != nil && out.SAssets.Mode == wire.PrivacyModeFull {
 				record.fullBirth = msg
 			}
+			if market {
+				records = append(records, record)
+				continue
+			}
 			shape, err := checkNativeSpendShape(birth, slots)
 			if err != nil || !shape.local[id.Index] {
 				return fail("native XAP predecessor is not a spendable local birth")
@@ -272,7 +280,9 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 }
 
 func (s *nativeXAPParentSnapshot) GetInternalTip() (int, chainhash.Hash, bool) {
-	if s == nil { return -1, chainhash.Hash{}, false }
+	if s == nil {
+		return -1, chainhash.Hash{}, false
+	}
 	return int(s.height), s.hash, true
 }
 
@@ -281,7 +291,9 @@ func (s *nativeXAPParentSnapshot) lookupNativeXAPPrevious(universe [32]byte, id 
 		return nil, fmt.Errorf("native XAP snapshot universe mismatch")
 	}
 	r, ok := s.previous[id]
-	if !ok { return nil, fmt.Errorf("native XAP snapshot predecessor unavailable") }
+	if !ok {
+		return nil, fmt.Errorf("native XAP snapshot predecessor unavailable")
+	}
 	r.output = *cloneNativeXAPPrevious(&r.output)
 	r.deployments = slices.Clone(r.deployments)
 	return &r, nil
@@ -292,7 +304,9 @@ func (s *nativeXAPParentSnapshot) lookupNativeXAPDeployment(universe [32]byte, n
 		return nativeXAPDeploymentRef{}, fmt.Errorf("native XAP snapshot universe mismatch")
 	}
 	d, ok := s.deployments[name]
-	if !ok { return nativeXAPDeploymentRef{}, fmt.Errorf("native XAP snapshot deployment unavailable") }
+	if !ok {
+		return nativeXAPDeploymentRef{}, fmt.Errorf("native XAP snapshot deployment unavailable")
+	}
 	return d, nil
 }
 

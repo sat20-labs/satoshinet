@@ -13,7 +13,7 @@ import (
 	"slices"
 )
 
-// PlanSource is pinned when the isolated regtest node opens. Current must
+// PlanSource is pinned when the configured account node opens. Current must
 // be a nonblocking snapshot, never an RPC or a call back into the node.
 type PlanSource struct {
 	// ConfigID pins the local provisioning facts for a T-only ledger.
@@ -50,7 +50,7 @@ func (p planConfig) pin(params *chaincfg.Params) (planConfig, error) {
 		return planConfig{}, nil
 	}
 	source := *p.XAPPlan
-	if params.Net != wire.RegNet || params.GenesisHash == nil || *params.GenesisHash != *chaincfg.RegressionNetParams.GenesisHash ||
+	if params == nil || params.Net != chaincfg.XAPParams().Net || params.GenesisHash == nil || *params.GenesisHash != *chaincfg.XAPParams().GenesisHash ||
 		source.Current == nil || (source.Export == nil) != (source.Origin == nil) || source.Previous != nil && source.Export == nil ||
 		source.ETHOrigin != nil && source.Export == nil ||
 		(source.FeeCut != nil) != (source.PoolOwner != ([32]byte{})) ||

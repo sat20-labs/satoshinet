@@ -855,8 +855,20 @@ func (view *UtxoViewpoint) findInputsToFetch(block *btcutil.Block) []wire.OutPoi
 
 				if !loadedParents[inFlightIndex] {
 					originTx := transactions[inFlightIndex]
-					view.AddTxOuts(originTx, block.Height())
 					loadedParents[inFlightIndex] = true
+					if marketParent(originTx.MsgTx()) {
+						// Its RESULT references CT:0 in the same block. Keep
+						// the actual parent rows for the native overwrite check.
+						op := wire.OutPoint{Hash: *originHash}
+						for vout := range originTx.MsgTx().TxOut {
+							op.Index = uint32(vout)
+							if _, known := view.entries[op]; !known {
+								needed = append(needed, op)
+							}
+						}
+						continue
+					}
+					view.AddTxOuts(originTx, block.Height())
 				}
 				continue
 			}

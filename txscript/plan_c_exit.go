@@ -30,7 +30,7 @@ func (p *PlanM) CDestination(tx *wire.MsgTx) (uint32, string, error) {
 	}
 	ctx, data, ok := tx.NativeXAPFields()
 	s := tx.TxOut[0].SAssets
-	if !ok || ctx.Universe != p.bitcoin.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.Regtest} ||
+	if !ok || ctx.Universe != p.bitcoin.Universe || ctx.ExecChain != [2]byte{envelope.SatoshiNet, envelope.PlanNetwork} ||
 		len(data) <= 3 || !bytes.Equal(data[:3], []byte{0, 0, 0}) || len(s.Recovery) != 64 || len(s.Disclosure) < 33 {
 		return 0, "", txcore.ErrProfile
 	}
@@ -68,7 +68,7 @@ func (p *PlanM) CExitDigest(base []byte, row NativeXAPPrevout) ([32]byte, error)
 	if p.Full() == nil || row.Full == nil || row.Full.Entries < 1 {
 		return z, txcore.ErrProfile
 	}
-	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.Regtest}}
+	ctx := wire.NativeXAPContext{Universe: p.bitcoin.Universe, ExecChain: [2]byte{envelope.SatoshiNet, envelope.PlanNetwork}}
 	limit := p.verifier.Budget().Bytes
 	tx, _, err := wire.ParseNativeXAPSpendBase(base, ctx, wire.TxVersion, limit)
 	if err != nil || len(tx.TxIn) != 1 || (len(tx.TxOut) != 1 && !(len(tx.TxOut) == 2 && tx.TxOut[1].IsFCExitReturn())) || tx.TxOut[0].SAssets.NativeTicker() == "" {

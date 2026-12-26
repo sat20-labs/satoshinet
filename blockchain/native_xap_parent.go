@@ -9,6 +9,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/xaplib/envelope"
 )
 
 // nativeXAPParentReader is an optional immutable, local snapshot at the exact
@@ -159,8 +160,8 @@ func prepareNativeXAPInputs(parent *blockNode, utxos *UtxoViewpoint,
 	if parent == nil || parent.height < 0 || utxos == nil || params == nil || *utxos.BestHash() != parent.hash {
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("native XAP UTXO view does not match candidate parent"))
 	}
-	if ctx.Universe == ([32]byte{}) || ctx.ExecChain != ([2]byte{1, 2}) || len(inputs) == 0 {
-		return nil, ruleError(ErrBadTxInput, "invalid regtest native XAP transparent input context")
+	if ctx.Universe == ([32]byte{}) || ctx.ExecChain != ([2]byte{envelope.SatoshiNet, envelope.PlanNetwork}) || len(inputs) == 0 {
+		return nil, ruleError(ErrBadTxInput, "invalid native XAP input context")
 	}
 	if accepted != nil && !isNativeXAPParentSnapshot(parent, accepted) {
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("native XAP accepted view does not match candidate parent"))

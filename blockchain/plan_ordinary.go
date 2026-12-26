@@ -9,6 +9,7 @@ import (
 	"github.com/sat20-labs/satoshinet/anchortx"
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg"
+	"github.com/sat20-labs/satoshinet/contract"
 	contractengine "github.com/sat20-labs/satoshinet/contract/engine"
 	common "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/txscript"
@@ -51,7 +52,7 @@ func plainOutputs(tx *wire.MsgTx, height int32, params *chaincfg.Params) bool {
 }
 
 func checkPlainFee(tx *wire.MsgTx, height int32, paid int64) error {
-	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.Regtest)
+	chain, err := envelope.ChainTag(envelope.SatoshiNet, envelope.PlanNetwork)
 	if err != nil {
 		return err
 	}
@@ -166,7 +167,7 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 		if tx == nil {
 			return false, nil
 		}
-		if i != 0 && b.plan.pays(tx) {
+		if i != 0 && (b.plan.pays(tx) || contract.ResultTag(tx) && b.contractBlockValidator != nil) {
 			continue
 		}
 		for _, out := range tx.TxOut {
@@ -195,6 +196,12 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 		}
 		rows := journal[:len(tx.TxIn)]
 		journal = journal[len(tx.TxIn):]
+		if contract.ResultTag(tx) {
+			if err := addMarketFees(tx, rows, &assetFees, &reward); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if b.plan.pays(tx) {
 			if txscript.NativeSemiD3(tx) || txscript.NativeFullD3(tx) {
 				if _, err := b.plan.XAPPlan.M.ExitChain(tx); err != nil || len(rows) == 0 {

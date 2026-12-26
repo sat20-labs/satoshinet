@@ -7,12 +7,13 @@ import (
 	"errors"
 
 	"github.com/sat20-labs/satoshinet/blockchain"
-	"github.com/sat20-labs/satoshinet/wire"
+	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/xaplocal"
+	"github.com/sat20-labs/xaplib/envelope"
 )
 
 type PlanOptions struct {
-	XAPPlanDir string `long:"xapplan" description:"Local regtest XAP account link directory"`
+	XAPPlanDir string `long:"xapplan" description:"Local XAP account link directory"`
 }
 
 type planLink struct {
@@ -26,8 +27,9 @@ func (p *planLink) configure(c *blockchain.Config) error {
 	if cfg.XAPPlanDir == "" {
 		return nil
 	}
-	if !cfg.RegressionTest || c.ChainParams.Net != wire.RegNet || c.Prune != 0 || c.DevXAPCombinedRegistration != nil || c.DevBTCNativeM != nil {
-		return errors.New("XAP plan requires an unpruned, dedicated regression network")
+	selected := cfg.RegressionTest && envelope.PlanNetwork == envelope.Regtest || cfg.TestNet && envelope.PlanNetwork == envelope.Testnet
+	if !selected || c.ChainParams.Net != chaincfg.XAPParams().Net || c.Prune != 0 || c.DevXAPCombinedRegistration != nil || c.DevBTCNativeM != nil {
+		return errors.New("XAP plan requires an unpruned node on the network selected at build time")
 	}
 	l, err := xaplocal.Open(cfg.XAPPlanDir)
 	if err != nil {

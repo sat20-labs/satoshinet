@@ -38,6 +38,7 @@ type SettlementDeal struct {
 }
 
 type SettlementTransfer struct {
+	Payout    []byte `json:"payout,omitempty"`
 	ItemID    int64  `json:"itemID,omitempty"`
 	To        string `json:"to,omitempty"`
 	AssetName string `json:"assetName,omitempty"`
@@ -66,6 +67,9 @@ func CloneSettlementPlan(plan *SettlementPlan) *SettlementPlan {
 	out := *plan
 	out.Deals = append([]SettlementDeal(nil), plan.Deals...)
 	out.Transfers = append([]SettlementTransfer(nil), plan.Transfers...)
+	for i := range out.Transfers {
+		out.Transfers[i].Payout = CloneBytes(out.Transfers[i].Payout)
+	}
 	out.ItemIDs = append([]int64(nil), plan.ItemIDs...)
 	out.Inputs = append([]OutPoint(nil), plan.Inputs...)
 	out.GasFee = CloneDecimal(plan.GasFee)
@@ -146,7 +150,7 @@ func BuildSettlementResultPlan(plan *SettlementPlan, opts SettlementResultOption
 }
 
 func ResultOutputFromSettlementTransfer(transfer SettlementTransfer, opts SettlementResultOptions) (ResultOutput, error) {
-	return ResultOutputFromTransferFields(TransferOutputRequest{
+	out, err := ResultOutputFromTransferFields(TransferOutputRequest{
 		To:                    transfer.To,
 		AssetName:             transfer.AssetName,
 		AssetAmt:              transfer.AssetAmt,
@@ -158,6 +162,8 @@ func ResultOutputFromSettlementTransfer(transfer SettlementTransfer, opts Settle
 		RequireIntegerSatoshi: opts.RequireIntegerSatoshi,
 		IntegerSatoshiError:   opts.IntegerSatoshiError,
 	})
+	out.ExtraData = CloneBytes(transfer.Payout)
+	return out, err
 }
 
 func BuildSettlementAssetIntents(plan *SettlementPlan, opts SettlementResultOptions) ([]AssetIntent, error) {
@@ -239,7 +245,6 @@ func AddGasFeesToResultPlans(plans []ResultPlan, records []ExecutionRecord) []Re
 	}
 	return out
 }
-
 
 func AddSatoshiFeesToResultPlans(plans []ResultPlan, records []ExecutionRecord) []ResultPlan {
 	out := MergeResultPlansByContract(plans)
@@ -434,7 +439,7 @@ func RebuildResultOutputAsset(output *ResultOutput, opts SettlementResultOptions
 func assetIntentsFromSettlementTransfer(contractAddr contract.ContractAddress,
 	transfer SettlementTransfer, index uint32, opts SettlementResultOptions) ([]AssetIntent, error) {
 
-	return AssetIntentsFromTransferFields(TransferIntentRequest{
+	out, err := AssetIntentsFromTransferFields(TransferIntentRequest{
 		From:                  contractAddr,
 		To:                    transfer.To,
 		AssetName:             transfer.AssetName,
@@ -446,6 +451,12 @@ func assetIntentsFromSettlementTransfer(contractAddr contract.ContractAddress,
 		RequireIntegerSatoshi: opts.RequireIntegerSatoshi,
 		IntegerSatoshiError:   opts.IntegerSatoshiError,
 	})
+	for i := range out {
+		if out[i].AssetName == transfer.AssetName {
+			out[i].ExtraData = CloneBytes(transfer.Payout)
+		}
+	}
+	return out, err
 }
 
 func (opts SettlementResultOptions) resultAssetPrecision(assetName string) (int, bool) {

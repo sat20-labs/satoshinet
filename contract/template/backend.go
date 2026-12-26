@@ -64,11 +64,12 @@ type Backend struct {
 	ResolveInvoker InvokerResolver
 	ResolveScript  ResultRecipientScriptResolver
 
-	records     []ExecutionRecord
-	closing     map[string]bool
-	utxoOverlay *contractframework.ContractUTXOOverlay
-	finalized   *BlockExecutionResult
-	callState   *invocationState
+	records      []ExecutionRecord
+	closing      map[string]bool
+	utxoOverlay  *contractframework.ContractUTXOOverlay
+	marketStates map[string]string
+	finalized    *BlockExecutionResult
+	callState    *invocationState
 }
 
 // A lifecycle read is handed to its matching default invocation only within
@@ -79,11 +80,18 @@ type invocationState struct {
 }
 
 func ExecuteBlock(req BlockExecutionRequest) (BlockExecutionResult, error) {
+	return executeBlock(req, nil)
+}
+
+// Replay may observe the final order state just before finished items
+// are pruned. Only the isolated replay passes a non-nil status map.
+func executeBlock(req BlockExecutionRequest, states map[string]string) (BlockExecutionResult, error) {
 	original := req.Store
 	if original != nil {
 		req.Store = original.Clone()
 	}
 	executor := NewBackend(req)
+	executor.marketStates = states
 	for _, tx := range req.Txs {
 		if err := executor.ExecuteTx(tx); err != nil {
 			return BlockExecutionResult{}, err
@@ -160,7 +168,7 @@ func NewBackend(req BlockExecutionRequest) *Backend {
 	return &Backend{
 		Store: store, Registry: req.Registry, ContractPrefix: prefix,
 		GasConfig: req.GasConfig, ContractUTXOs: overlay.Provider,
-		AssetPrecision: req.AssetPrecision, BlockHeight: req.BlockHeight,
+		AssetPrecision: marketDecimals(store, req.Txs, req.AssetPrecision), BlockHeight: req.BlockHeight,
 		ResolveInvoker: req.ResolveInvoker, ResolveScript: req.ResolveScript, closing: make(map[string]bool), utxoOverlay: overlay,
 	}
 }
@@ -282,6 +290,9 @@ func (e *Backend) executeDefaultInvokeOutputTx(tx *wire.MsgTx,
 		return nil
 	}
 	runtime, ok := e.Store.Get(output.Contract)
+	if err := checkMarketTarget(tx, runtime); err != nil {
+		return err
+	}
 	if !ok {
 		return nil
 	}
@@ -418,7 +429,7 @@ func (e *Backend) Finalize() (BlockExecutionResult, error) {
 	if err := contractframework.ApplyManagedResultBalances(resultPlans, e.ManagedBalance, e.Store.ContractClosed); err != nil {
 		return BlockExecutionResult{}, err
 	}
-	if err := e.Store.PruneFinishedItems(); err != nil {
+	if err := e.Store.pruneFinished(e.marketStates); err != nil {
 		return BlockExecutionResult{}, err
 	}
 	result := BlockExecutionResult{
@@ -493,6 +504,9 @@ func (e *Backend) executeDeployTx(tx *wire.MsgTx, parsed ParsedTx, contractTx co
 	}
 	fundingOutput := fundingOutputs[0]
 	runtime, runtimeErr := NewRuntimeWithDeployer(addr, *deployPayload, e.Registry, deployer)
+	if err := checkMarketTarget(tx, runtime); err != nil {
+		return err
+	}
 	gasConfig := e.GasConfig.Normalize()
 	if runtime != nil {
 		gasConfig = GasConfigForRuntime(e.GasConfig, runtime)
@@ -514,7 +528,7 @@ func (e *Backend) executeDeployTx(tx *wire.MsgTx, parsed ParsedTx, contractTx co
 			Contract: addr, CallID: DeriveDeployCallID(tx.TxID(), addr), Recipient: deployer,
 			Funding: fundingOutputs, GasLimit: parsed.Deploy.GasLimit,
 			GasAsset: gasConfig.GasAssetName, GasFee: resultFee,
-		})
+		}, nil)
 		return err
 	}
 	// A deployment without Result escrow uses the same isolated refund path
@@ -587,6 +601,9 @@ func (e *Backend) executeInvokeTx(tx *wire.MsgTx, parsed ParsedTx, contractTx co
 		Contract: contractAddr, FundingOutput: parsed.ContractOutputs[0], MsgValue: msgValue, Payload: *parsed.Invoke,
 	}
 	runtime, ok := e.Store.Get(validated.Contract)
+	if err := checkMarketTarget(tx, runtime); err != nil {
+		return err
+	}
 	if !ok {
 		_, err := e.RejectFunding(contractframework.ExecutionContext{RawTx: tx, ParsedTx: parsed}, contractTx)
 		return err
@@ -722,7 +739,7 @@ func (e *Backend) executeInvalidInvoke(tx *wire.MsgTx, runtime *ContractRuntime,
 		Contract: validated.Contract, CallID: callID, Recipient: invoker,
 		Funding: []ContractOutput{validated.FundingOutput}, GasLimit: validated.Payload.GasLimit,
 		GasAsset: gasConfig.GasAssetName, GasFee: resultFee,
-	})
+	}, validated.Payload.Param)
 	return err
 }
 

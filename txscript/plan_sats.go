@@ -4,6 +4,7 @@ package txscript
 
 import (
 	"bytes"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/btcec"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -37,7 +38,12 @@ func PlanTOutputs(tx *wire.MsgTx) bool {
 	}
 	local := PlanLocalT(tx)
 	assets := false
-	for _, out := range tx.TxOut {
+	call := xwire.MarketCall(tx.TxOut)
+	for i, out := range tx.TxOut {
+		if call != 0 && (i == 0 || i >= call) {
+			assets = true
+			continue
+		}
 		if local && PlanSat(out) {
 			continue
 		}
@@ -54,7 +60,7 @@ func PlanTOutputs(tx *wire.MsgTx) bool {
 func SignPlanTInputs(base []byte, ctx wire.NativeXAPContext, approved chainhash.Hash,
 	prev map[wire.OutPoint]NativeXAPPrevout, positions []int, key *btcec.PrivateKey, limit int) ([]wire.TxWitness, error) {
 	limit = min(limit, wire.MaxBlockPayload)
-	if ctx.ExecChain != ([2]byte{envelope.SatoshiNet, envelope.Regtest}) || approved == (chainhash.Hash{}) || limit <= 0 || len(base) > limit || len(positions) == 0 {
+	if ctx.ExecChain != ([2]byte{envelope.SatoshiNet, envelope.PlanNetwork}) || approved == (chainhash.Hash{}) || limit <= 0 || len(base) > limit || len(positions) == 0 {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	tx, frame, err := wire.ParseNativeXAPTransparentBase(base, ctx, wire.TxVersion, limit)

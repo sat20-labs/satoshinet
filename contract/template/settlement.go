@@ -46,7 +46,7 @@ func (r *ContractRuntime) settleLimitOrders(height int64,
 		return nil, err
 	}
 	if closed {
-		if err := r.saveRuntimeState(state); err != nil {
+		if err := r.finishMarket(state, plan); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -134,7 +134,7 @@ func (r *ContractRuntime) settleLimitOrders(height int64,
 		return plan, nil
 	}
 	recomputeRunningDataPreserveGas(r.contract, &state)
-	if err := r.saveRuntimeState(state); err != nil {
+	if err := r.finishMarket(state, plan); err != nil {
 		return nil, err
 	}
 	return plan, nil
@@ -165,7 +165,7 @@ func (r *ContractRuntime) settleAMM(height int64,
 		return nil, err
 	}
 	if closed {
-		if err := r.saveRuntimeState(state); err != nil {
+		if err := r.finishMarket(state, plan); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -282,7 +282,7 @@ func (r *ContractRuntime) settleAMM(height int64,
 		return plan, nil
 	}
 	recomputeRunningDataPreservePool(r.contract, &state, running.AssetAInPool, running.AssetBInPool)
-	if err := r.saveRuntimeState(state); err != nil {
+	if err := r.finishMarket(state, plan); err != nil {
 		return nil, err
 	}
 	return plan, nil

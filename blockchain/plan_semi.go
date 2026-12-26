@@ -15,6 +15,7 @@ import (
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/chainview"
+	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/txcore"
 )
@@ -34,9 +35,9 @@ func (b *BlockChain) PlanMProfile() *txscript.PlanM {
 func (s *PlanSource) semiScope(u [32]byte) []byte {
 	p := s.M
 	h := sha256.New()
-	h.Write([]byte("xap/regtest/account/native-m/"))
+	h.Write([]byte("xap/" + envelope.PlanName + "/account/native-m/"))
 	h.Write(u[:])
-	h.Write(chaincfg.RegressionNetParams.GenesisHash[:])
+	h.Write(chaincfg.XAPParams().GenesisHash[:])
 	h.Write(s.PoolOwner[:])
 	if domain := p.AccountDomain(); domain != ([32]byte{}) {
 		h.Write(domain[:])
@@ -81,6 +82,9 @@ func (b *BlockChain) pinPlanM() error {
 	}
 	if b.devBTCNativeM != nil || b.devXAPCombined != nil {
 		return ErrDevXAPCombinedDisabled
+	}
+	if b.assetIndexerMgr != nil {
+		b.assetIndexerMgr.SetPlanInputs(b.PlanPrivateInputs)
 	}
 	return b.db.Update(func(tx database.Tx) error {
 		meta := tx.Metadata()

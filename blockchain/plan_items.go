@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"github.com/sat20-labs/satoshinet/contract"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -23,6 +24,7 @@ import (
 // Prepared outside the chain lock, bound to one block and one source view.
 // Only the existing Anchor index and native T UTXO are persisted.
 type planItems struct {
+	payouts          map[wire.OutPoint]*wire.TxOut
 	items            map[int]AnchorTxInfo
 	historical       bool // enabled only at the signed block import entry
 	btcHead, ethHead indexapi.Frontier
@@ -53,7 +55,7 @@ func (b *BlockChain) planCurrent(parent chainhash.Hash, height int32, head, ethH
 	btcOK, ethOK := false, ethHead.Hash == ""
 	for _, h := range v.Hosts {
 		switch h.Chain {
-		case uint32(envelope.Regtest):
+		case envelope.PlanBTC:
 			btcOK = h.Observed.Height == uint64(head.Height) && indexapi.Hex(h.Observed.Hash) == head.Hash
 		case uint32(common.DevXAPETHChain):
 			if ethHead.Hash != "" {
@@ -91,7 +93,7 @@ func (b *BlockChain) prepareItemRelay(tx *btcutil.Tx) (*DevXAPCombinedRelay, err
 		return nil, err
 	}
 	for _, tip := range tips {
-		if tip.Chain == uint32(envelope.Regtest) && tip.Height != uint64(p.btcHead.Height) ||
+		if tip.Chain == envelope.PlanBTC && tip.Height != uint64(p.btcHead.Height) ||
 			tip.Chain == uint32(common.DevXAPETHChain) && p.ethHead.Hash != "" && tip.Height != uint64(p.ethHead.Height) {
 			return nil, ErrDevXAPCombinedUnavailable
 		}
@@ -117,7 +119,7 @@ func newItemPlan(parent chainhash.Hash, height int32) *devXAPCombinedBlock {
 }
 
 func (p *devXAPCombinedBlock) hasItems() bool {
-	return p != nil && p.items != nil && (len(p.items) != 0 || p.hasNativeSpends())
+	return p != nil && p.items != nil && (len(p.items) != 0 || p.payouts != nil || p.hasNativeSpends())
 }
 func (p *devXAPCombinedBlock) itemAt(i int) bool {
 	return p.hasItems() && p.items[i].LockedUtxo != ""
@@ -130,7 +132,7 @@ func (cfg planConfig) itemProposal(block *wire.MsgBlock) bool {
 func (cfg planConfig) hasPlanMember(block *wire.MsgBlock) bool {
 	if block != nil {
 		for _, tx := range block.Transactions {
-			if _, ok := common.PlanLocator(tx); ok || cfg.pays(tx) {
+			if _, ok := common.PlanLocator(tx); ok || cfg.pays(tx) || cfg.XAPPlan != nil && contract.MarketResult(tx) {
 				return true
 			}
 			// An extra source field invalidates the locator. Do not then
@@ -151,7 +153,7 @@ func (cfg planConfig) itemScope() []byte {
 	if cfg.XAPPlan == nil || cfg.XAPPlan.Export == nil {
 		return nil
 	}
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return nil
 	}
@@ -159,7 +161,7 @@ func (cfg planConfig) itemScope() []byte {
 		return cfg.XAPPlan.semiScope(u)
 	}
 	h := sha256.New()
-	h.Write([]byte("xap/regtest/account/btc-anchor/"))
+	h.Write([]byte("xap/" + envelope.PlanName + "/account/btc-anchor/"))
 	h.Write(u[:])
 	h.Write(cfg.XAPPlan.ConfigID[:])
 	h.Write(cfg.XAPPlan.PoolOwner[:])
@@ -248,11 +250,11 @@ func (b *BlockChain) resolveItems(p *devXAPCombinedBlock, tips []chainview.Obser
 	for _, tip := range tips {
 		active[tip.Chain] = tip.Height
 	}
-	u, err := envelope.NetworkUniverse(envelope.Regtest)
+	u, err := envelope.NetworkUniverse(envelope.PlanNetwork)
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := active[uint32(envelope.Regtest)]; !ok {
+	if _, ok := active[envelope.PlanBTC]; !ok {
 		return nil, chainview.ErrNotReady
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), devXAPCombinedPreparationTimeout)
@@ -267,6 +269,12 @@ func (b *BlockChain) resolveItems(p *devXAPCombinedBlock, tips []chainview.Obser
 	withdrawn := make(map[uint32]bool)
 	for i, tx := range members {
 		slot := i + 1
+		if contract.MarketResult(tx) {
+			if err := b.planResult(p, tx); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if b.plan.pays(tx) {
 			if chain, ok := txscript.NativeXAPWithdrawSource(tx); ok {
 				if withdrawn[chain] {

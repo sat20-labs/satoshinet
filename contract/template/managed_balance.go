@@ -2,6 +2,7 @@ package template
 
 import (
 	"fmt"
+	"github.com/sat20-labs/satoshinet/wire"
 
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
 	contractframework "github.com/sat20-labs/satoshinet/contract/framework"
@@ -73,13 +74,23 @@ func (e *Backend) RejectFunding(_ contractframework.ExecutionContext,
 		Contract: tx.Contract, CallID: DeriveInvokeCallID(tx.TxID, output.Vout, tx.Contract),
 		Recipient: tx.Actor, Funding: []ContractOutput{output}, GasLimit: tx.GasLimit,
 		GasAsset: gasConfig.GasAssetName, GasFee: fee,
-	})
+	}, tx.Payload)
 }
 
-func (e *Backend) appendFundingFailure(req contractframework.FundingFailureRequest) (contractframework.ExecutionOutcome, error) {
+func (e *Backend) appendFundingFailure(req contractframework.FundingFailureRequest, param []byte) (contractframework.ExecutionOutcome, error) {
 	outcome, err := contractframework.FundingFailureOutcome(req)
 	if err != nil {
 		return contractframework.ExecutionOutcome{}, err
+	}
+	for i := range outcome.AssetIntents {
+		intent := &outcome.AssetIntents[i]
+		if wire.MarketAsset(intent.AssetName) && intent.AssetName != req.GasAsset {
+			_, route, err := wire.SplitMarketParam(param)
+			if err != nil {
+				return contractframework.ExecutionOutcome{}, err
+			}
+			intent.ExtraData = contractframework.CloneBytes(route)
+		}
 	}
 	e.appendOutcome(outcome)
 	return outcome, nil

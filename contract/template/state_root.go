@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	contractcommon "github.com/sat20-labs/satoshinet/contract"
+	"github.com/sat20-labs/satoshinet/wire"
 )
 
 func (r *ContractRuntime) StateRoot() [32]byte {
@@ -39,6 +40,16 @@ func (r *ContractRuntime) StateRoot() [32]byte {
 	} else {
 		writeLengthPrefixed(h, []byte(runtimeStateKey))
 		writeTemplateRootState(e, r.contract, state)
+		// The signed beneficiary for an outstanding LP survives pruning of the
+		// original invocation. Only XAP template runtimes carry these extra keys.
+		if wire.MarketAsset(contractAssetName(r.contract)) {
+			for _, key := range contractcommon.SortedStateKeys(r.base.state) {
+				if key != runtimeStateKey {
+					writeLengthPrefixed(h, []byte(key))
+					writeLengthPrefixed(h, r.base.state[key])
+				}
+			}
+		}
 		if e.Err != nil {
 			return [32]byte{}
 		}
@@ -91,6 +102,10 @@ func writeTemplateRootState(e *contractcommon.StateEncoder, contract Contract, s
 }
 
 func (s *RuntimeStore) PruneFinishedItems() error {
+	return s.pruneFinished(nil)
+}
+
+func (s *RuntimeStore) pruneFinished(states map[string]string) error {
 	if s == nil {
 		return nil
 	}
@@ -104,6 +119,9 @@ func (s *RuntimeStore) PruneFinishedItems() error {
 		}
 		kept := 0
 		for i := range state.Items {
+			if states != nil {
+				states[state.Items[i].CallID] = marketState(&state.Items[i])
+			}
 			if !state.Items[i].Finished() {
 				state.Items[kept] = state.Items[i]
 				kept++
