@@ -44,7 +44,7 @@ func PlanTOutputs(tx *wire.MsgTx) bool {
 			assets = true
 			continue
 		}
-		if local && PlanSat(out) {
+		if local && (PlanSat(out) || xwire.OriginalOutput(out)) {
 			continue
 		}
 		if out == nil || out.Value != 0 || out.SAssets != nil || len(out.Assets) == 0 {
@@ -52,7 +52,7 @@ func PlanTOutputs(tx *wire.MsgTx) bool {
 		}
 		assets = true
 	}
-	return assets
+	return assets || local && xwire.NativeCEnabled && len(tx.TxOut) != 0
 }
 
 // SignPlanTInputs signs only the requested positions of one reviewed local

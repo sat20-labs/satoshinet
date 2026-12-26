@@ -31,7 +31,7 @@ func validateIndexedNativeWithdraw(raw []byte, tx *btcutil.Tx, ctx wire.NativeXA
 	parent *blockNode, view *UtxoViewpoint, params *chaincfg.Params, accepted *nativeXAPParentSnapshot,
 	slots map[byte]uint32, fixedGas *nativeXAPDeploymentRef, claim indexapi.FeeClaim, maxBytes int,
 ) (*nativeXAPPreparedInputs, int64, wire.TxAssets, error) {
-	if fixedGas == nil || fixedGas.name != (wire.AssetName{Protocol: "xap", Type: assetcommon.ASSET_TYPE_FT, Ticker: "gas"}) {
+	if fixedGas == nil || fixedGas.name != xwire.XAPName(xwire.SatCode) {
 		return nil, 0, nil, ruleError(ErrBadTxInput, "XAP withdrawal requires the actual registered GAS input")
 	}
 	current, err := accepted.lookupNativeXAPDeployment(ctx.Universe, fixedGas.name)

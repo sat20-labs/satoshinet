@@ -5,6 +5,7 @@ package txscript
 import (
 	"bytes"
 	"fmt"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/btcec/schnorr"
 	"github.com/sat20-labs/satoshinet/btcutil"
@@ -138,7 +139,7 @@ func isDevNativeXAPMToTOutputShape(outputs []*wire.TxOut) bool {
 			continue // possible plain change; no fee or balance verdict
 		}
 		if assetOutput || len(out.Assets) != 2 ||
-			(out.Assets[0].Name.Ticker != "gas" && out.Assets[1].Name.Ticker != "gas") {
+			(xwire.XAPCode(out.Assets[0].Name) != "gas" && xwire.XAPCode(out.Assets[1].Name) != "gas") {
 			return false
 		}
 		assetOutput = true

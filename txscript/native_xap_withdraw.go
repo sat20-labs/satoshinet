@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"math/big"
 
-	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -60,7 +59,7 @@ func CheckNativeXAPWithdraw(tx *wire.MsgTx, previous map[wire.OutPoint]NativeXAP
 	if _, err := gas.Deployment.rawHostHash(ctx.ExecChain[1]); err != nil {
 		return 0, nil, err
 	}
-	name := wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}
+	name := xwire.XAPName("gas")
 	ordered := make([]*wire.TxOut, len(tx.TxIn))
 	prevouts := make(map[wire.OutPoint]*wire.TxOut, len(previous))
 	for id, prev := range previous {
@@ -95,8 +94,8 @@ func CheckNativeXAPWithdrawAmounts(tx *wire.MsgTx, previous []*wire.TxOut, preci
 	if !native || ctx.ExecChain[0] != xwire.SatoshiNet || err != nil || byte(w.Chain) != ctx.ExecChain[1] {
 		return 0, nil, invalid
 	}
-	name := wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}
-	gasPrecision := map[string]uint8{name.Ticker: precision}
+	name := xwire.XAPName("gas")
+	gasPrecision := map[string]uint8{xwire.XAPCode(name): precision}
 	gasValue := func(out *wire.TxOut) (*big.Int, error) {
 		if out == nil || out.SAssets != nil || !IsPayToTaproot(out.PkScript) || len(out.Assets) > 1 {
 			return nil, invalid

@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"io"
 	"math/big"
 	"mime"
@@ -201,7 +202,7 @@ func projectDevTD3HeldTerms(ctx wire.NativeXAPContext, p *devNativeTBTCDescendPa
 	legacy := devTD3GasOnlyBasket(p.previous.Assets)
 	ordinaryCount := 0
 	for _, a := range p.previous.Assets {
-		if a.Name.Ticker != "gas" {
+		if xwire.XAPCode(a.Name) != "gas" {
 			ordinaryCount++
 		}
 	}
@@ -227,7 +228,7 @@ func projectDevTD3HeldTerms(ctx wire.NativeXAPContext, p *devNativeTBTCDescendPa
 		deployments: make([]nativeXAPDeploymentRef, 0, len(p.previous.Assets))}
 	seen := make(map[chainhash.Hash]bool, len(byTicker))
 	for _, a := range p.previous.Assets {
-		d, ok := byTicker[a.Name.Ticker]
+		d, ok := byTicker[xwire.XAPCode(a.Name)]
 		if !ok || d.Chain != devASCENDBTC || !devASCENDID(d.HostTxID) || !devASCENDID(d.BlockHash) ||
 			d.Height > origin.Height || d.Height == origin.Height && d.BlockHash != origin.Hash ||
 			d.Precision > 38 || a.Amount.Precision != int(d.Precision) {

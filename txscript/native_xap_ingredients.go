@@ -158,7 +158,7 @@ func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.N
 		}
 		assetBearing = assetBearing || out.SAssets != nil || len(out.Assets) != 0
 	}
-	if !assetBearing {
+	if !assetBearing && !xwire.NativeCEnabled {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
 	var context, data bytes.Buffer
@@ -183,7 +183,8 @@ func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.N
 			prevouts[in.PreviousOutPoint] = &wire.TxOut{PkScript: inputs[i].pkScript}
 			continue
 		}
-		if !IsPayToTaproot(p.Output.PkScript) || len(p.Assets) != len(p.Output.Assets) {
+		original := xwire.OriginalOutput(p.Output)
+		if !IsPayToTaproot(p.Output.PkScript) || !original && len(p.Assets) != len(p.Output.Assets) || original && (len(p.Assets) != 0 || semiSlot != nil) {
 			return nil, fmt.Errorf("native XAP input %d lacks a supported registered P2TR prevout", i)
 		}
 		rawSig, err := nativeXAPKeyPathSignature(in.Witness)
@@ -196,10 +197,19 @@ func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.N
 			precisions := make(map[string]uint8, len(p.Output.Assets))
 			input.assets = make([]nativeXAPTaprootAsset, len(p.Output.Assets))
 			for j, a := range p.Output.Assets {
+				if original {
+					if xwire.OriginalCode(a.Name) == "" {
+						return nil, wire.ErrInvalidNativeXAPFrame
+					}
+					// Commit the actual enUTXO name, binding and quantity.
+					// Its source has no XAP deployment.
+					input.assets[j] = nativeXAPTaprootAsset{asset: *a.Clone()}
+					continue
+				}
 				r, ok := p.Assets[a.Name]
 				h, err := r.Deployment.rawHostHash(expected.ExecChain[1])
 				if !ok || err != nil || a.BindingSat != 0 {
-					return nil, fmt.Errorf("native XAP input %d lacks an exact deployment for %s", i, a.Name.Ticker)
+					return nil, fmt.Errorf("native XAP input %d lacks an exact deployment for %s", i, xwire.XAPCode(a.Name))
 				}
 				if old, found := byName[a.Name]; found && old != r {
 					return nil, fmt.Errorf("native XAP input %d has a conflicting asset registration", i)
@@ -208,10 +218,14 @@ func prepareNativeTaproot(tx *wire.MsgTx, expectedVersion int32, expected wire.N
 					return nil, fmt.Errorf("native XAP input %d has an aliased deployment", i)
 				}
 				byName[a.Name], byDeployment[r.Deployment] = r, a.Name
-				precisions[a.Name.Ticker] = r.Precision
+				precisions[xwire.XAPCode(a.Name)] = r.Precision
 				input.assets[j] = nativeXAPTaprootAsset{asset: *a.Clone(), deploymentChain: r.Deployment.Chain, deploymentHash: h}
 			}
-			if err := wire.CheckNativeXAPTransparentOutput(p.Output, precisions); err != nil {
+			if original {
+				if _, err := xwire.FreeSats(p.Output); err != nil {
+					return nil, err
+				}
+			} else if err := wire.CheckNativeXAPTransparentOutput(p.Output, precisions); err != nil {
 				return nil, err
 			}
 		}

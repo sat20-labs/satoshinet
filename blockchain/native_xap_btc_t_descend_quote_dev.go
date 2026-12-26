@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/txscript"
@@ -126,7 +127,7 @@ func (b *BlockChain) PrepareDevNativeTBTCOrdinaryQuote(ctx context.Context, pare
 		QuoteOutput: devTD3QuoteOutput{PkScript: frozen.PkScript, Assets: make([]devASCENDAsset, len(frozen.Assets))},
 	}
 	for i, a := range frozen.Assets {
-		q.QuoteOutput.Assets[i] = devASCENDAsset{Ticker: a.Name.Ticker, Amount: a.Amount.ToFormatString()}
+		q.QuoteOutput.Assets[i] = devASCENDAsset{Ticker: xwire.XAPCode(a.Name), Amount: a.Amount.ToFormatString()}
 	}
 	var r devTD3QuoteReply
 	if err := client.readDevTD3Transcript(work, devTD3SourceURL, devTD3QuoteTag, q, &r); err != nil {

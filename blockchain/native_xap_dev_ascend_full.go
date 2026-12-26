@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	btchash "github.com/btcsuite/btcd/chaincfg/chainhash"
 	btcscript "github.com/btcsuite/btcd/txscript"
+	btcwire "github.com/btcsuite/btcd/wire"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -17,7 +18,6 @@ import (
 	"github.com/sat20-labs/xaplib/envelope"
 	"github.com/sat20-labs/xaplib/txcore"
 	xwire "github.com/sat20-labs/xaplib/wire"
-	btcwire "github.com/btcsuite/btcd/wire"
 )
 
 const devASCENDFullSlottedURL = "http://xap-dev-ascend.invalid/btc-ascend/full-source-slotted/v1"
@@ -129,10 +129,10 @@ func matchesDevASCENDFullBase(host *btcwire.MsgTx, reply *devASCENDFullReply, f 
 				return false
 			}
 			p := uint8(a.Amount.Precision)
-			if old, ok := precisions[a.Name.Ticker]; ok && old != p {
+			if old, ok := precisions[xwire.XAPCode(a.Name)]; ok && old != p {
 				return false
 			}
-			precisions[a.Name.Ticker] = p
+			precisions[xwire.XAPCode(a.Name)] = p
 		}
 	}
 	mixed, err := txcore.ReadBTCFullCreation(host, reply.CarrierIndex, ctx, host.TxHash(),

@@ -2,6 +2,7 @@ package blockchain
 
 import (
 	"bytes"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
@@ -48,7 +49,7 @@ func (m *devBTCNativeMContext) tD3Route() devTD3Route {
 
 type devTD3Record struct {
 	scope, block, parent, host, registration, spend, witness chainhash.Hash
-	rawHash, undoHash                                       chainhash.Hash
+	rawHash, undoHash                                        chainhash.Hash
 }
 
 func devTD3Key(n chainhash.Hash, route devTD3Route) []byte {
@@ -167,7 +168,7 @@ func devTD3RouteOf(tx *wire.MsgTx) (devTD3Route, error) {
 }
 
 func devTD3GasOnlyBasket(assets wire.TxAssets) bool {
-	return len(assets) == 1 && assets[0].Name.Ticker == "gas" && assets[0].BindingSat == 0
+	return len(assets) == 1 && xwire.XAPCode(assets[0].Name) == "gas" && assets[0].BindingSat == 0
 }
 
 // readDevTD3RouteShape shares the literal input, output and target checks.

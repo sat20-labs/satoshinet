@@ -114,7 +114,7 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 				return zero, errDevASCENDUnavailable
 			}
 			basket[j] = wire.AssetInfo{
-				Name:   wire.AssetName{Protocol: "xap", Type: indexer.ASSET_TYPE_FT, Ticker: d.Ticker},
+				Name:   xwire.XAPName(d.Ticker),
 				Amount: indexer.Decimal{Precision: int(d.Precision), Value: units},
 			}
 		}
@@ -176,8 +176,8 @@ func prepareDevBTCNativeTInbound(ctx context.Context, client *devASCENDClient,
 			d, found := deployments[a.Ticker]
 			units, ok := new(big.Int).SetString(a.Amount, 10)
 			got := actual.Assets[j]
-			if !found || !ok || got.Name.Protocol != "xap" || got.Name.Type != indexer.ASSET_TYPE_FT ||
-				got.Name.Ticker != a.Ticker || got.Amount.Precision != int(d.Precision) ||
+			if !found || !ok || xwire.XAPCode(got.Name) == "" ||
+				xwire.XAPCode(got.Name) != a.Ticker || got.Amount.Precision != int(d.Precision) ||
 				got.Amount.Value == nil || got.Amount.Value.Cmp(units) != 0 || got.BindingSat != 0 {
 				return zero, errDevASCENDUnavailable
 			}

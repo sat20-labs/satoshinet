@@ -3,6 +3,7 @@ package blockchain
 import (
 	"bytes"
 	"fmt"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"slices"
 
 	"github.com/sat20-labs/satoshinet/chaincfg"
@@ -94,6 +95,9 @@ func (p *nativeXAPPreparedInputs) FetchPrevOutput(id wire.OutPoint) *wire.TxOut 
 // output and must keep it and its deployment facts stable during signing.
 func nativeXAPSignaturePrevout(out *wire.TxOut, deployments []nativeXAPDeploymentRef) (txscript.NativeXAPPrevout, error) {
 	var zero txscript.NativeXAPPrevout
+	if xwire.OriginalOutput(out) && len(deployments) == 0 {
+		return txscript.NativeXAPPrevout{Output: out}, nil
+	}
 	if out == nil || out.SAssets != nil || len(out.Assets) != len(deployments) {
 		return zero, wire.ErrInvalidNativeXAPFrame
 	}
@@ -240,6 +244,9 @@ func prepareNativeXAPTransparentInput(parent *blockNode, ctx wire.NativeXAPConte
 		}
 		return nativeXAPPreparedInput{id: id, previous: wire.NewTxOut(local.Amount(), nil, bytes.Clone(local.PkScript()))}, nil
 	}
+	if !local.IsNativeXAPTransparent() && !local.IsCoinBase() && xwire.OriginalOutput(nativeSpendEntryOutput(local)) {
+		return nativeXAPPreparedInput{id: id, previous: cloneNativeXAPPrevious(nativeSpendEntryOutput(local))}, nil
+	}
 	if !local.IsNativeXAPTransparent() {
 		return zero, ruleError(ErrBadTxInput, "native XAP asset input lacks the actual native custody flag")
 	}
@@ -370,7 +377,7 @@ func checkNativeXAPParentDeployments(universe [32]byte, record *nativeXAPAccepte
 		if current != d {
 			return fmt.Errorf("actual DEPLOY no longer matches original asset %s", a.Name.String())
 		}
-		precisions[a.Name.Ticker] = d.precision
+		precisions[xwire.XAPCode(a.Name)] = d.precision
 	}
 	return wire.CheckNativeXAPTransparentOutput(&record.output, precisions)
 }

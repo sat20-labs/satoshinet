@@ -397,7 +397,7 @@ func mergeParts(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) (int, i
 // T GAS input is separate only if it pays the exact fee or returns the
 // entire excess to its own lock. The verifier checks the funded leg.
 func MergeCharge(out *wire.TxOut, fee *big.Int, back *wire.TxOut) bool {
-	name := wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}
+	name := xwire.XAPName("gas")
 	if out == nil || out.Value != 0 || out.SAssets != nil || len(out.Assets) != 1 ||
 		!IsPayToTaproot(out.PkScript) || fee == nil || fee.Sign() <= 0 {
 		return false
@@ -605,7 +605,7 @@ func (p *PlanM) FundedCreation(v txcore.View, order [2]wire.OutPoint, prev map[w
 		return z, nil, txcore.ErrProfile
 	}
 	first, gas := prev[order[0]], prev[order[1]]
-	if first.Output == nil || gas.Output == nil || len(gas.Output.Assets) != 1 || gas.Output.Assets[0].Name.Ticker != "gas" || gas.Assets[gas.Output.Assets[0].Name] != p.gas {
+	if first.Output == nil || gas.Output == nil || len(gas.Output.Assets) != 1 || xwire.XAPCode(gas.Output.Assets[0].Name) != "gas" || gas.Assets[gas.Output.Assets[0].Name] != p.gas {
 		return z, nil, txcore.ErrProfile
 	}
 	fee, e := NativeTToFPrevious(v.Context, order[1], gas)
@@ -841,7 +841,7 @@ func fundedCreation(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) boo
 // ExactFCharge only selects the proof. The funded verifier still
 // authenticates the deployment, amount, signatures and tariff.
 func ExactFCharge(p *wire.TxOut, fee *big.Int) bool {
-	return p != nil && p.SAssets == nil && len(p.Assets) == 1 && p.Assets[0].Name.Ticker == "gas" && p.Assets[0].Amount.Value != nil && fee != nil && fee.Sign() > 0 && fee.Cmp(p.Assets[0].Amount.Value) == 0
+	return p != nil && p.SAssets == nil && len(p.Assets) == 1 && xwire.XAPCode(p.Assets[0].Name) == "gas" && p.Assets[0].Amount.Value != nil && fee != nil && fee.Sign() > 0 && fee.Cmp(p.Assets[0].Amount.Value) == 0
 }
 
 func (p *PlanM) checkFAllocation(v txcore.View, tx *wire.MsgTx, raw []byte, prev map[wire.OutPoint]NativeXAPPrevout) (*big.Int, int64, []txcore.DevVerifiedNativeFOutput, error) {
@@ -961,7 +961,7 @@ func (p *PlanM) checkFullAsset(v txcore.View, tx *wire.MsgTx, raw []byte, prev m
 	last := tx.TxOut[len(tx.TxOut)-1]
 	if funded {
 		second := prev[tx.TxIn[1].PreviousOutPoint].Output
-		if second == nil || second.SAssets != nil || second.Value != 0 || len(second.Assets) != 1 || second.Assets[0].Name.Ticker != "gas" || prev[tx.TxIn[1].PreviousOutPoint].Assets[second.Assets[0].Name] != p.gas || !exact && (len(last.Assets) != 1 || last.Assets[0].Name != second.Assets[0].Name) {
+		if second == nil || second.SAssets != nil || second.Value != 0 || len(second.Assets) != 1 || xwire.XAPCode(second.Assets[0].Name) != "gas" || prev[tx.TxIn[1].PreviousOutPoint].Assets[second.Assets[0].Name] != p.gas || !exact && (len(last.Assets) != 1 || last.Assets[0].Name != second.Assets[0].Name) {
 			return nil, nil, txcore.ErrProfile
 		}
 		physical = append(physical, second)

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"math/big"
 
 	btchash "github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -194,7 +195,7 @@ func prepareDevBTCTransparentInbound(ctx context.Context, client *devASCENDClien
 		}
 		precisions[deployment.Ticker] = deployment.Precision
 		basket[i] = wire.AssetInfo{
-			Name:       wire.AssetName{Protocol: "xap", Type: indexer.ASSET_TYPE_FT, Ticker: deployment.Ticker},
+			Name:       xwire.XAPName(deployment.Ticker),
 			Amount:     indexer.Decimal{Precision: int(deployment.Precision), Value: units},
 			BindingSat: 0,
 		}

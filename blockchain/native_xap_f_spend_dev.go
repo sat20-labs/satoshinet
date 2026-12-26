@@ -17,7 +17,6 @@ import (
 	"time"
 
 	btcwire "github.com/btcsuite/btcd/wire"
-	assetcommon "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -27,6 +26,7 @@ import (
 	"github.com/sat20-labs/xaplib/indexapi"
 	"github.com/sat20-labs/xaplib/gas"
 	"github.com/sat20-labs/xaplib/txcore"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 const devNativeFSpendProofPath = "/btc-ascend/native-f-spend-proof/v1"
@@ -384,7 +384,7 @@ func projectDevNativeFSpendFee(ctx wire.NativeXAPContext, height uint64, tx *wir
 	if err != nil || *host == (chainhash.Hash{}) {
 		return zero, nil, errDevBTCNativeMUnavailable
 	}
-	gas := nativeXAPDeploymentRef{name: wire.AssetName{Protocol: "xap", Type: assetcommon.ASSET_TYPE_FT, Ticker: "gas"},
+	gas := nativeXAPDeploymentRef{name: xwire.XAPName(xwire.SatCode),
 		precision: r.GasPrecision, hostChain: [2]byte{0, ctx.ExecChain[1]}, hostTxID: *host}
 	assets, err := checkNativeXAPFullMoveNetworkFee(tx, []*wire.TxOut{prior}, height, gas, debit)
 	if err != nil {

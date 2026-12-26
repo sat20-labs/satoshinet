@@ -160,6 +160,9 @@ func (p *LimitOrderInvokeParam) Check(action string) error {
 type RefundInvokeParam = contractcommon.TemplateRefundInvokeParam
 
 func checkTemplateAssetName(assetName string) error {
+	if assetName == contractcommon.MainnetGasAssetName {
+		return nil
+	}
 	name := wire.NewAssetNameFromString(assetName)
 	if name == nil {
 		return fmt.Errorf("invalid asset name %s", assetName)

@@ -3,6 +3,7 @@ package blockchain
 import (
 	"bytes"
 	"fmt"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/indexer/common"
@@ -102,7 +103,7 @@ func preflightNativeXAPTransparentBTCDescendOutputs(parent *blockNode, tx *wire.
 				return notReady(fmt.Errorf("native XAP BTC D3 asset %s has conflicting deployment evidence", d.name.String()))
 			}
 			registered[d.name] = d
-			precisions[d.name.Ticker] = d.precision
+			precisions[xwire.XAPCode(d.name)] = d.precision
 		}
 	}
 	for _, checked := range outputs {

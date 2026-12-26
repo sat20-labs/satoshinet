@@ -28,12 +28,23 @@ func (b *BlockChain) PlanTemplateView() *UtxoViewpoint {
 	return v
 }
 
+// These are pre-existing enUTXOs. Only the authenticated anchor or a
+// conserving ordinary spend can introduce them into the replay inventory.
+func originalAssets(a wire.TxAssets) bool {
+	for _, v := range a {
+		if xwire.OriginalCode(v.Name) == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func plainOutputs(tx *wire.MsgTx, height int32, params *chaincfg.Params) bool {
 	if tx.IsNativeXAP() || tx.HasSUTXOOutputs() || IsAnchorTx(tx) || IsDeAnchorTx(tx) {
 		return false
 	}
 	for _, out := range tx.TxOut {
-		if len(out.Assets) != 0 || out.SAssets != nil {
+		if !originalAssets(out.Assets) || out.SAssets != nil {
 			return false
 		}
 		switch txscript.GetScriptClass(out.PkScript) {
@@ -87,7 +98,7 @@ func (p planConfig) ordinaryFee(tx *wire.MsgTx, height int32, view *UtxoViewpoin
 	}
 	for _, in := range tx.TxIn {
 		prev := view.LookupEntry(in.PreviousOutPoint)
-		if prev.IsNativeXAPTransparent() || prev.SAssets() != nil || len(prev.TxAssets()) != 0 {
+		if prev.IsNativeXAPTransparent() || prev.SAssets() != nil || !originalAssets(prev.TxAssets()) {
 			return nil
 		}
 	}
@@ -104,20 +115,20 @@ func (p planConfig) ordinaryFee(tx *wire.MsgTx, height int32, view *UtxoViewpoin
 	return nil
 }
 
-// Existing pre-PoS L1 sat funding has no local input. Authenticate the
-// original again against the accepted archive. Asset-bearing or XAP
+// Existing L1 enUTXO funding has no local input. Authenticate the
+// original again against the accepted archive. XAP
 // registrations must go through their own source and deployment checks.
 func (b *BlockChain) historicalSats(tx *wire.MsgTx, height int32) bool {
-	if b.chainParams.POSV2Active(height) || tx.IsNativeXAP() || tx.HasSUTXOOutputs() || !IsAnchorTx(tx) || common.HasXAPDescendD3Hint(tx) || common.HasDevXAPCombinedHint(tx) {
+	if tx.IsNativeXAP() || tx.HasSUTXOOutputs() || !IsAnchorTx(tx) || common.HasXAPDescendD3Hint(tx) || common.HasDevXAPCombinedHint(tx) {
 		return false
 	}
 	for _, out := range tx.TxOut {
-		if out == nil || len(out.Assets) != 0 || out.SAssets != nil {
+		if out == nil || !originalAssets(out.Assets) || out.SAssets != nil {
 			return false
 		}
 	}
-	info, err := anchortx.CheckAnchorTxValid(tx, false, false)
-	return err == nil && info != nil && info.Value > 0 && len(info.TxAssets) == 0
+	info, err := anchortx.CheckAnchorTxValid(tx, false, b.chainParams.POSV2Active(height))
+	return err == nil && info != nil && info.Value > 0 && originalAssets(info.TxAssets)
 }
 
 // Older ordinary sat payments can carry a zero-value data output.
@@ -148,7 +159,7 @@ func historicalPlain(tx *wire.MsgTx, height int32, params *chaincfg.Params) bool
 
 // PlanOrdinary reads the accepted spend journal, in transaction and input
 // order. The caller pins the block on the canonical branch before and after
-// replay. Only plain sat movements whose fees are accounted for here can
+// replay. Only ordinary enUTXO movements whose fees are accounted for here can
 // advance without a separate asset, registration or withdrawal verifier.
 func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 	if b.plan.XAPPlan == nil || block == nil || block.Height() < 1 {
@@ -171,7 +182,7 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 			continue
 		}
 		for _, out := range tx.TxOut {
-			if out == nil || i != 0 && len(out.Assets) != 0 || out.SAssets != nil {
+			if out == nil || i != 0 && !originalAssets(out.Assets) || out.SAssets != nil {
 				return false, nil
 			}
 		}
@@ -284,8 +295,9 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 			continue
 		}
 		var paid int64
+		var from, to wire.TxAssets
 		for _, prev := range rows {
-			if prev.NativeT || prev.SAssets != nil || len(prev.Assets) != 0 {
+			if prev.NativeT || prev.SAssets != nil || !originalAssets(prev.Assets) || from.Merge(prev.Assets) != nil {
 				return false, nil
 			}
 			value, ok := addNativeXAPSatValue(paid, prev.Amount)
@@ -295,10 +307,13 @@ func (b *BlockChain) PlanOrdinary(block *btcutil.Block) (bool, error) {
 			paid = value
 		}
 		for _, out := range tx.TxOut {
-			if out.Value < 0 || out.Value > paid {
+			if out.Value < 0 || out.Value > paid || to.Merge(out.Assets) != nil {
 				return false, nil
 			}
 			paid -= out.Value
+		}
+		if !from.Equal(to) {
+			return false, chainview.ErrHistory
 		}
 		if b.plan.active(block.Height()) {
 			if err := checkPlainFee(tx, block.Height(), paid); err != nil {

@@ -27,7 +27,7 @@ func MarketOutput(view txcore.View, slot byte, id wire.OutPoint, out *wire.TxOut
 		return nil, z, nil
 	}
 	for _, a := range out.Assets {
-		fact, ok := view.NativeAssets[a.Name.Ticker]
+		fact, ok := view.NativeAssets[xwire.XAPCode(a.Name)]
 		if !wire.MarketAsset(a.Name.String()) || !ok || a.BindingSat != 0 || a.Amount.Value == nil || a.Amount.Value.Sign() <= 0 || a.Amount.Value.BitLen() > 128 || a.Amount.Precision != int(fact.Precision) {
 			return nil, z, wire.ErrMarketRoute
 		}

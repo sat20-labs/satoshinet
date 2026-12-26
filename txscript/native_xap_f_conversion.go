@@ -16,7 +16,7 @@ import (
 // establish exactly one actual F predecessor at the F authorization vin.
 func NativeFConversionKind(tx *wire.MsgTx) txcore.EthereumLocalFullProofKind {
 	if _, back, ok := fundedSplitWidths(tx); ok {
-		if len(tx.TxIn) == 2 && len(tx.TxOut) == 2 && tx.TxOut[1].SAssets == nil && len(tx.TxOut[1].Assets) == 1 && tx.TxOut[1].Assets[0].Name.Ticker == "gas" {
+		if len(tx.TxIn) == 2 && len(tx.TxOut) == 2 && tx.TxOut[1].SAssets == nil && len(tx.TxOut[1].Assets) == 1 && xwire.XAPCode(tx.TxOut[1].Assets[0].Name) == "gas" {
 			// The actual GAS input distinguishes a refund from a payment.
 			return txcore.FundedFKind(back)
 		}
@@ -89,7 +89,7 @@ func fundedSplitWidths(tx *wire.MsgTx) (int, int, bool) {
 	}
 	if len(tx.TxOut) == 3 {
 		change := tx.TxOut[2]
-		if change == nil || change.Value != 0 || change.SAssets != nil || len(change.Assets) != 1 || change.Assets[0].Name.Ticker != "gas" || !IsPayToTaproot(change.PkScript) {
+		if change == nil || change.Value != 0 || change.SAssets != nil || len(change.Assets) != 1 || xwire.XAPCode(change.Assets[0].Name) != "gas" || !IsPayToTaproot(change.PkScript) {
 			return 0, 0, false
 		}
 	} else if tx.TxOut[1] == nil || tx.TxOut[1].SAssets != nil && tx.TxOut[1].SAssets.Mode != wire.PrivacyModeSemi {
@@ -137,7 +137,7 @@ func nativeFSpendKind(tx *wire.MsgTx, prev map[wire.OutPoint]NativeXAPPrevout) t
 		return kind
 	}
 	payer := prev[tx.TxIn[1].PreviousOutPoint].Output
-	if payer == nil || len(payer.Assets) != 1 || payer.Assets[0].Name.Ticker != "gas" || payer.Assets[0].Amount.Value == nil {
+	if payer == nil || len(payer.Assets) != 1 || xwire.XAPCode(payer.Assets[0].Name) != "gas" || payer.Assets[0].Amount.Value == nil {
 		return 0
 	}
 	_, data, _ := tx.NativeXAPFields()

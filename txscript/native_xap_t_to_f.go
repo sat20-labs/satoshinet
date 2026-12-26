@@ -36,7 +36,7 @@ func nativeTransparentProofInput(ctx envelope.Context, id wire.OutPoint, prev Na
 			a.Amount.Precision != int(d.Precision) || a.Amount.Value == nil {
 			return zero, wire.ErrInvalidNativeXAPFrame
 		}
-		p.Output.PublicAssets = append(p.Output.PublicAssets, txcore.TieredPublicAsset{Ticker: a.Name.Ticker, Precision: d.Precision, Amount: new(big.Int).Set(a.Amount.Value)})
+		p.Output.PublicAssets = append(p.Output.PublicAssets, txcore.TieredPublicAsset{Ticker: xwire.XAPCode(a.Name), Precision: d.Precision, Amount: new(big.Int).Set(a.Amount.Value)})
 		p.Deployments = append(p.Deployments, txcore.NativeDeployment{HostChain: uint32(d.Deployment.Chain[1]), HostTxID: d.Deployment.HostTxID})
 	}
 	return p, nil

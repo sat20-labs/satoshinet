@@ -127,7 +127,7 @@ func (cfg planConfig) marketBirth(tx *wire.MsgTx, id wire.OutPoint, entry *UtxoE
 		!bytes.Equal(ref[:], s.Recovery) || !bytes.Equal(route[1:], s.Disclosure[1:33]) {
 		return false
 	}
-	return route[0] == 'C' && s.NativeTicker() == out.Assets[0].Name.Ticker || route[0] == 'M' && len(s.Disclosure) == 33
+	return route[0] == 'C' && s.NativeTicker() == xwire.XAPCode(out.Assets[0].Name) || route[0] == 'M' && len(s.Disclosure) == 33
 }
 
 // Reconcile physical contract UTXOs consumed by a result (including

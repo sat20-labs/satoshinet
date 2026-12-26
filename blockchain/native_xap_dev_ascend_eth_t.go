@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"io"
 	"math/big"
 	"mime"
@@ -66,23 +67,23 @@ type devETHNativeTSourceAsset struct {
 }
 
 type devETHNativeTSourceOutput struct {
-	TxID      string                     `json:"txid"`
-	Vout      uint32                     `json:"vout"`
-	PayScript []byte                     `json:"pay_script"`
+	TxID      string                      `json:"txid"`
+	Vout      uint32                      `json:"vout"`
+	PayScript []byte                      `json:"pay_script"`
 	Assets    [2]devETHNativeTSourceAsset `json:"assets"`
 }
 
 type devETHNativeTSourceReply struct {
-	Version    uint32                             `json:"version"`
-	RequestSHA string                             `json:"request_sha256"`
-	Parent     devASCENDPoint                     `json:"parent"`
-	Original   devETHNativeTSourceOriginal        `json:"original"`
-	Antecedent devETHNativeTAntecedent             `json:"antecedent"`
+	Version    uint32                            `json:"version"`
+	RequestSHA string                            `json:"request_sha256"`
+	Parent     devASCENDPoint                    `json:"parent"`
+	Original   devETHNativeTSourceOriginal       `json:"original"`
+	Antecedent devETHNativeTAntecedent           `json:"antecedent"`
 	Inputs     [2]DevBTCNativeMRegistrationSpend `json:"inputs"`
-	Output     devETHNativeTSourceOutput          `json:"output"`
-	Fee        string                             `json:"fee"`
-	ExtraFee   string                             `json:"extra_fee"`
-	Fence      devASCENDFence                     `json:"fence"`
+	Output     devETHNativeTSourceOutput         `json:"output"`
+	Fee        string                            `json:"fee"`
+	ExtraFee   string                            `json:"extra_fee"`
+	Fence      devASCENDFence                    `json:"fence"`
 }
 
 func (c *devASCENDClient) readETHNativeTSource(ctx context.Context, q devETHNativeTSourceRequest) (devETHNativeTSourceReply, error) {
@@ -186,12 +187,12 @@ func devETHNativeTCalldata(universe [32]byte, spends []wire.OutPoint, lock []byt
 	fee, extra *big.Int) ([]byte, error) {
 	t := txcore.TieredTransfer{
 		Context: envelope.Context{Universe: universe, Chain: devASCENDETH},
-		Fee: fee, ExtraFee: extra,
+		Fee:     fee, ExtraFee: extra,
 	}
 	for _, prev := range spends {
 		t.Inputs = append(t.Inputs, envelope.TxIn{
 			PreviousOutPoint: envelope.OutPoint{Hash: envelope.TxID(prev.Hash), Index: prev.Index},
-			Sequence: ^uint32(0),
+			Sequence:         ^uint32(0),
 		})
 	}
 	out := txcore.TieredTransferOutput{
@@ -200,7 +201,7 @@ func devETHNativeTCalldata(universe [32]byte, spends []wire.OutPoint, lock []byt
 	}
 	for _, a := range assets {
 		out.PublicAssets = append(out.PublicAssets, txcore.TieredPublicAsset{
-			Ticker: a.Name.Ticker, Amount: a.Amount.Value, Precision: uint8(a.Amount.Precision),
+			Ticker: xwire.XAPCode(a.Name), Amount: a.Amount.Value, Precision: uint8(a.Amount.Precision),
 		})
 	}
 	t.Outputs = append(t.Outputs, out)
@@ -347,7 +348,7 @@ func prepareDevETHNativeTInbound(ctx context.Context, c *devASCENDClient, cfg De
 			i != 0 && (asset.Ticker <= r.Output.Assets[0].Ticker || asset.DeploymentTxID == r.Output.Assets[0].DeploymentTxID) {
 			return zero, errDevASCENDUnavailable
 		}
-		basket[i] = wire.AssetInfo{Name: wire.AssetName{Protocol: "xap", Type: indexer.ASSET_TYPE_FT, Ticker: asset.Ticker},
+		basket[i] = wire.AssetInfo{Name: xwire.XAPName(asset.Ticker),
 			Amount: indexer.Decimal{Precision: int(asset.Precision), Value: n}}
 		precisions[asset.Ticker] = asset.Precision
 	}

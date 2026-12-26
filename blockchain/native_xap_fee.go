@@ -31,6 +31,15 @@ func nativeXAPSatDelta(tx *wire.MsgTx, prepared *nativeXAPPreparedInputs) (int64
 		return 0, ruleError(ErrNoTxOutputs, "native XAP transaction has no outputs")
 	}
 
+	local := make([]*wire.TxOut, len(prepared.ordered))
+	for j, p := range prepared.ordered {
+		local[j] = p.previous
+	}
+	if d, convert, err := txscript.LocalConversion(tx, local); err != nil {
+		return 0, err
+	} else if convert {
+		return d.Sats, nil
+	}
 	var inputTotal int64
 	for i, in := range tx.TxIn {
 		p := &prepared.ordered[i]
@@ -234,7 +243,7 @@ func checkNativeXAPFullMoveNetworkFee(tx *wire.MsgTx, previous []*wire.TxOut, he
 	ctx, data, native := tx.NativeXAPFields()
 	if !native || ctx.Universe == ([32]byte{}) || ctx.ExecChain[0] != 1 ||
 		gas.hostChain != ([2]byte{0, ctx.ExecChain[1]}) || gas.id().hash == ([32]byte{}) ||
-		gas.name != (wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}) ||
+		gas.name != xwire.XAPName(xwire.SatCode) ||
 		gas.precision > 38 || debit == nil || debit.Sign() < 0 || debit.BitLen() > 128 {
 		return nil, ruleError(ErrBadFees, "invalid authenticated native F GAS debit")
 	}

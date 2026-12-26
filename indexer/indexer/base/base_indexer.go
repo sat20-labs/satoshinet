@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"reflect"
 	"sync"
 	"time"
@@ -1545,7 +1546,7 @@ func (b *BaseIndexer) nativeMLocalProjection(block *common.Block, slot int) bool
 	}
 	change := msg.TxOut[last]
 	return change != nil && change.SAssets == nil && len(change.Assets) == 1 &&
-		change.Assets[0].Name == (wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"})
+		change.Assets[0].Name == xwire.XAPName(xwire.SatCode)
 }
 
 func isLegacyPrivateM(out *wire.TxOut) bool {

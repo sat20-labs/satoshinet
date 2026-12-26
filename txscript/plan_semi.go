@@ -123,11 +123,11 @@ func (p *PlanM) View(height uint64, facts map[wire.AssetName]NativeXAPRegistered
 	}
 	for name, f := range facts {
 		id, e := chainhash.NewHashFromStr(f.Deployment.HostTxID)
-		if name.Protocol != "xap" || name.Type != "f" || asset.ValidateTicker(name.Ticker) != nil ||
+		if xwire.XAPCode(name) == "" || asset.ValidateTicker(xwire.XAPCode(name)) != nil ||
 			f.Deployment.Chain != p.gas.Deployment.Chain || f.Precision > 18 || e != nil || id.String() != f.Deployment.HostTxID || *id == (chainhash.Hash{}) {
 			return z, txcore.ErrUnavailable
 		}
-		if name.Ticker == "gas" {
+		if xwire.XAPCode(name) == "gas" {
 			if f != p.gas {
 				return z, txcore.ErrUnavailable
 			}
@@ -136,8 +136,8 @@ func (p *PlanM) View(height uint64, facts map[wire.AssetName]NativeXAPRegistered
 		if f.Deployment.HostTxID == p.gas.Deployment.HostTxID {
 			return z, txcore.ErrUnavailable
 		}
-		v.NativeAssets[name.Ticker] = txcore.Asset{Precision: f.Precision}
-		v.NativeDeployments[name.Ticker] = txcore.NativeDeployment{HostChain: p.bitcoin.Chain, HostTxID: f.Deployment.HostTxID}
+		v.NativeAssets[xwire.XAPCode(name)] = txcore.Asset{Precision: f.Precision}
+		v.NativeDeployments[xwire.XAPCode(name)] = txcore.NativeDeployment{HostChain: p.bitcoin.Chain, HostTxID: f.Deployment.HostTxID}
 	}
 	return v, nil
 }
@@ -175,10 +175,10 @@ func (p *PlanM) Previous(v txcore.View, op wire.OutPoint, row NativeXAPPrevout) 
 	for _, a := range out.Assets {
 		f, ok := row.Assets[a.Name]
 		if !ok || a.BindingSat != 0 || a.Amount.Value == nil || a.Amount.Value.Sign() <= 0 || a.Amount.Precision != int(f.Precision) ||
-			v.NativeDeployments[a.Name.Ticker].HostTxID != f.Deployment.HostTxID || v.NativeAssets[a.Name.Ticker].Precision != f.Precision {
+			v.NativeDeployments[xwire.XAPCode(a.Name)].HostTxID != f.Deployment.HostTxID || v.NativeAssets[xwire.XAPCode(a.Name)].Precision != f.Precision {
 			return z, txcore.ErrProfile
 		}
-		result.Output.PublicAssets = append(result.Output.PublicAssets, txcore.TieredPublicAsset{Ticker: a.Name.Ticker, Precision: f.Precision, Amount: a.Amount.Value})
+		result.Output.PublicAssets = append(result.Output.PublicAssets, txcore.TieredPublicAsset{Ticker: xwire.XAPCode(a.Name), Precision: f.Precision, Amount: a.Amount.Value})
 	}
 	return result, nil
 }

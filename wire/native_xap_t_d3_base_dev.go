@@ -14,7 +14,7 @@ func NewDevNativeTBTCBase(expected NativeXAPContext, registration OutPoint,
 	maxBytes = min(maxBytes, MaxBlockPayload)
 	if maxBytes <= nativeXAPBaseHeaderSize || !expected.regtest() || registration.Index != 0 ||
 		registration.Hash == ([32]byte{}) || out == nil || out.Value != 0 || out.SAssets != nil ||
-		len(out.Assets) != 1 || out.Assets[0].Name.Ticker != "gas" || len(out.PkScript) == 0 ||
+		len(out.Assets) != 1 || out.Assets[0].Name != (AssetName{Protocol: "xap"}) || len(out.PkScript) == 0 ||
 		len(out.PkScript) > maxBytes || out.PkScript[0] != 0x6a || !bytes.Equal(txData, []byte{0, 0, 0}) {
 		return nil, ErrInvalidNativeXAPFrame
 	}

@@ -267,7 +267,7 @@ func checkNativeXAPSpendShape(prefix NativeXAPBasePrefix, outputs []*TxOut, synt
 		}
 		assetBearing = assetBearing || len(out.Assets) != 0
 	}
-	if !assetBearing {
+	if !assetBearing && !xwire.NativeCEnabled {
 		return ErrInvalidNativeXAPFrame
 	}
 	return nil

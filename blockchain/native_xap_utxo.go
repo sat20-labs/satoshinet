@@ -74,7 +74,7 @@ func checkNativeSpendShape(tx *btcutil.Tx, slots map[byte]uint32) (nativeSpendSh
 			continue
 		}
 		id := wire.OutPoint{Hash: *tx.Hash(), Index: uint32(i)}
-		if !(call != 0 && i == 0) && !validNativeSpendLocalOutput(ctx, slots, id, out, len(out.Assets) != 0, false) {
+		if !(call != 0 && i == 0) && !validNativeSpendLocalOutput(ctx, slots, id, out, len(out.Assets) != 0 && !xwire.OriginalOutput(out), false) {
 			return nativeSpendShape{}, wire.ErrInvalidNativeXAPFrame
 		}
 		shape.local[i] = true
@@ -94,6 +94,10 @@ func validNativeSpendLocalOutput(ctx wire.NativeXAPContext, slots map[byte]uint3
 		return false
 	}
 	if out.SAssets == nil {
+		if xwire.OriginalOutput(out) {
+			_, err := xwire.FreeSats(out)
+			return !nativeT && !coinbase && err == nil && txscript.IsPayToTaproot(out.PkScript)
+		}
 		if nativeT != (len(out.Assets) != 0) {
 			return false
 		}
@@ -285,7 +289,7 @@ func checkNativeXAPBlockEffects(block *btcutil.Block, view *UtxoViewpoint,
 				nativeT = coin.SAssets == nil
 			} else if checked {
 				local = shape.local[j]
-				nativeT = len(out.Assets) != 0 && !xwire.TemplateFunding(out)
+				nativeT = len(out.Assets) != 0 && !xwire.OriginalOutput(out) && !xwire.TemplateFunding(out)
 			} else if arrival != nil {
 				local = j < len(arrival.outputs)
 				nativeT = local && isDevNativeTArrival(nativeArrivalUTXOMode(arrival.receipt.mode, out))
@@ -385,7 +389,7 @@ func (view *UtxoViewpoint) connectCheckedNativeSpend(tx *btcutil.Tx, height int3
 			out := *msg.TxOut[i]
 			out.PkScript = bytes.Clone(out.PkScript)
 			view.addTxOut(id, &out, false, height)
-			if len(msg.TxOut[i].Assets) != 0 && !xwire.TemplateFunding(msg.TxOut[i]) {
+			if len(msg.TxOut[i].Assets) != 0 && !xwire.OriginalOutput(msg.TxOut[i]) && !xwire.TemplateFunding(msg.TxOut[i]) {
 				view.LookupEntry(id).markNativeXAPTransparent()
 			}
 		}
@@ -474,7 +478,7 @@ func (view *UtxoViewpoint) disconnectCheckedNativeSpend(tx *btcutil.Tx, height i
 		}
 		out := msg.TxOut[i]
 		if current := view.LookupEntry(id); current != nil &&
-			(current.IsSpent() || !matches(current, out, height, false, len(out.Assets) != 0 && !xwire.TemplateFunding(out))) {
+			(current.IsSpent() || !matches(current, out, height, false, len(out.Assets) != 0 && !xwire.OriginalOutput(out) && !xwire.TemplateFunding(out))) {
 			return AssertError("native rollback output differs from canonical transaction")
 		}
 	}
@@ -487,7 +491,7 @@ func (view *UtxoViewpoint) disconnectCheckedNativeSpend(tx *btcutil.Tx, height i
 			out := *msg.TxOut[i]
 			out.PkScript = bytes.Clone(out.PkScript)
 			view.addTxOut(id, &out, false, height)
-			if len(msg.TxOut[i].Assets) != 0 && !xwire.TemplateFunding(msg.TxOut[i]) {
+			if len(msg.TxOut[i].Assets) != 0 && !xwire.OriginalOutput(msg.TxOut[i]) && !xwire.TemplateFunding(msg.TxOut[i]) {
 				view.LookupEntry(id).markNativeXAPTransparent()
 			}
 		}

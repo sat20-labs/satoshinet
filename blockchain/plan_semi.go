@@ -5,6 +5,7 @@ package blockchain
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"maps"
 	"slices"
 
@@ -118,7 +119,7 @@ func planMSlot(tx database.Tx) (byte, bool) {
 	return 0, false
 }
 
-var planGasName = wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}
+var planGasName = xwire.XAPName("gas")
 
 // A private input need not expose the name of any asset. Authenticate
 // newly visible T outputs against registrations at this exact parent.
@@ -141,7 +142,7 @@ func (s *PlanSource) semiView(tx *wire.MsgTx, point chainview.Point, head indexa
 		}
 	}
 	if txscript.NativeCD3(tx) {
-		name := wire.AssetName{Protocol: "xap", Type: "f", Ticker: tx.TxOut[0].SAssets.NativeTicker()}
+		name := xwire.XAPName(tx.TxOut[0].SAssets.NativeTicker())
 		f, err := s.Registered(point, head, name)
 		if err != nil {
 			return z, nil, err

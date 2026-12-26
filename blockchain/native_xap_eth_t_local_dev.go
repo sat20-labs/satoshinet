@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"io"
 	"mime"
 	"net/http"
@@ -87,16 +88,16 @@ type devETHNativeTLocalReply struct {
 // A future block caller still needs the stock context/sequence/contract
 // checks, a live rebind under the writer and its own atomic spend journal.
 type devETHNativeTLocalPrepared struct {
-	profile  *devBTCNativeMContext
-	parent   *blockNode
-	origin   devBTCNativeMReceipt
-	tx       *wire.MsgTx
-	frame    *wire.NativeXAPFrame
-	previous [2]*wire.TxOut
-	parentView *UtxoViewpoint // owned copies of the exact DB/cache rows
+	profile    *devBTCNativeMContext
+	parent     *blockNode
+	origin     devBTCNativeMReceipt
+	tx         *wire.MsgTx
+	frame      *wire.NativeXAPFrame
+	previous   [2]*wire.TxOut
+	parentView *UtxoViewpoint           // owned copies of the exact DB/cache rows
 	inputs     *nativeXAPPreparedInputs // verified, immutable ordered predecessors
-	satsFee  int64
-	undo     []byte
+	satsFee    int64
+	undo       []byte
 }
 
 func (b *BlockChain) readDevETHNativeTLocalParent(ctx context.Context, P, N chainhash.Hash,
@@ -207,7 +208,7 @@ func (p *devETHNativeTLocalPrepared) sourceRequest(nonce [32]byte, sn *chainhash
 	return devETHNativeTLocalRequest{Version: 1, Nonce: hex.EncodeToString(nonce[:]), Instance: m.instance,
 		Universe: hex.EncodeToString(m.target.Universe[:]), BTCGenesis: m.btcGenesis,
 		SNGenesis: sn.String(), ETHGenesis: m.ethSourceGenesis, HostTxID: p.origin.origin.host.String(),
-		Parent: devASCENDPoint{Chain: devASCENDSN, Height: uint64(p.parent.height), BlockHash: p.parent.hash.String()},
+		Parent:         devASCENDPoint{Chain: devASCENDSN, Height: uint64(p.parent.height), BlockHash: p.parent.hash.String()},
 		RegistrationID: p.origin.id.String(), Full: p.frame.FullBytes()}
 }
 
@@ -301,7 +302,7 @@ func (p *devETHNativeTLocalPrepared) checkDevETHNativeTLocalTerms(q devETHNative
 	var deployments [2]nativeXAPDeploymentRef
 	for i, d := range r.Deployments {
 		a := p.previous[0].Assets[i]
-		if d.Ticker != a.Name.Ticker || d.Chain != devASCENDBTC || int(d.Precision) != a.Amount.Precision ||
+		if d.Ticker != xwire.XAPCode(a.Name) || d.Chain != devASCENDBTC || int(d.Precision) != a.Amount.Precision ||
 			d.Height == 0 || d.Height > devASCENDMaxHeight || !devASCENDID(d.HostTxID) || !devASCENDID(d.BlockHash) ||
 			!cover(f.Chains[0].Mature, d.Height, d.BlockHash) ||
 			i == 1 && (d.HostTxID == r.Deployments[0].HostTxID || d.Ticker == r.Deployments[0].Ticker) {

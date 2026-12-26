@@ -10,6 +10,7 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 	"github.com/sat20-labs/xaplib/chainview"
 	"github.com/sat20-labs/xaplib/indexapi"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"slices"
 )
 
@@ -40,6 +41,7 @@ type PlanSource struct {
 	Registered func(chainview.Point, indexapi.Frontier, wire.AssetName) (txscript.NativeXAPRegisteredAsset, error)
 	// Previous returns a detached T or M output from the same verified prefix.
 	// No wallet or pending transaction is a source of deployment facts.
+	Backing  func(chainview.Point, indexapi.Frontier, wire.AssetName) (xwire.Backing, error)
 	Previous func(chainview.Point, indexapi.Frontier, wire.OutPoint) (txscript.NativeXAPPrevout, indexapi.PlanReceipt, error)
 }
 

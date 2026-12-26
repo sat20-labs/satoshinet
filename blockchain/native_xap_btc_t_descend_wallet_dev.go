@@ -4,6 +4,7 @@ package blockchain
 
 import (
 	"encoding/binary"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"math/big"
 
 	"github.com/sat20-labs/satoshinet/btcec"
@@ -52,7 +53,7 @@ func prepareDevNativeTBTCOrdinaryDraft(expected wire.NativeXAPContext, registrat
 		return nil, nil, wire.ErrInvalidNativeXAPFrame
 	}
 	for _, asset := range tx.TxOut[0].Assets {
-		if asset.Name.Ticker != "gas" {
+		if xwire.XAPCode(asset.Name) != "gas" {
 			return base, tx.TxOut[0], nil
 		}
 	}
@@ -96,7 +97,7 @@ func checkDevNativeTBTCOrdinaryBalance(expected wire.NativeXAPContext, registrat
 			return wire.ErrInvalidNativeXAPFrame
 		}
 		ref := nativeXAPDeploymentRef{name: asset.Name, precision: r.Precision, hostChain: r.Deployment.Chain, hostTxID: *hash}
-		refs[asset.Name], precisions[asset.Name.Ticker] = ref, ref.precision
+		refs[asset.Name], precisions[xwire.XAPCode(asset.Name)] = ref, ref.precision
 	}
 	project := func(o *wire.TxOut) ([]nativeXAPTransparentBasketEntry, error) {
 		if err := wire.CheckNativeXAPTransparentOutput(o, precisions); err != nil {

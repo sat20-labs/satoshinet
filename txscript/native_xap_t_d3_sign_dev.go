@@ -4,6 +4,7 @@ package txscript
 
 import (
 	"bytes"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	"github.com/sat20-labs/satoshinet/btcec"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -20,7 +21,7 @@ func SignDevNativeTBTC(base []byte, expected wire.NativeXAPContext,
 	maxBytes = min(maxBytes, wire.MaxBlockPayload)
 	if registration.Index != 0 || registration.Hash == ([32]byte{}) || previous.Output == nil ||
 		previous.Output.Value != 0 || previous.Output.SAssets != nil || len(previous.Output.Assets) != 1 ||
-		previous.Output.Assets[0].Name.Ticker != "gas" || len(previous.Assets) != 1 ||
+		xwire.XAPCode(previous.Output.Assets[0].Name) != "gas" || len(previous.Assets) != 1 ||
 		hashType != SigHashDefault && hashType != SigHashAll {
 		return nil, wire.ErrInvalidNativeXAPFrame
 	}
@@ -31,7 +32,7 @@ func SignDevNativeTBTC(base []byte, expected wire.NativeXAPContext,
 	_, data, _ := tx.NativeXAPFields()
 	if len(tx.TxIn) != 1 || tx.TxIn[0].PreviousOutPoint != registration || tx.LockTime != 0 ||
 		len(tx.TxOut) != 1 || tx.TxOut[0].Value != 0 || tx.TxOut[0].SAssets != nil ||
-		len(tx.TxOut[0].Assets) != 1 || tx.TxOut[0].Assets[0].Name.Ticker != "gas" ||
+		len(tx.TxOut[0].Assets) != 1 || xwire.XAPCode(tx.TxOut[0].Assets[0].Name) != "gas" ||
 		!IsUnspendable(tx.TxOut[0].PkScript) || !bytes.Equal(data, []byte{0, 0, 0}) ||
 		!tx.TxOut[0].Assets.Equal(previous.Output.Assets) {
 		return nil, wire.ErrInvalidNativeXAPFrame

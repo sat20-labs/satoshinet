@@ -559,6 +559,9 @@ func (c TemplateAutopayContract) Check() error {
 }
 
 func checkTemplateAssetName(assetName string) error {
+	if assetName == MainnetGasAssetName {
+		return nil
+	}
 	name := wire.NewAssetNameFromString(assetName)
 	if name == nil {
 		return fmt.Errorf("invalid asset name %s", assetName)
@@ -573,7 +576,7 @@ func checkTemplateAssetName(assetName string) error {
 }
 
 func checkTemplatePayableAssetName(assetName string) error {
-	if assetName == SatoshiAssetName {
+	if assetName == SatoshiAssetName || assetName == MainnetGasAssetName {
 		return nil
 	}
 	name := wire.NewAssetNameFromString(assetName)

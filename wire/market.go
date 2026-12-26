@@ -18,7 +18,7 @@ const marketPrefix byte = 0xff
 var ErrMarketRoute = errors.New("invalid XAP market payment condition")
 
 func MarketAsset(name string) bool {
-	return xwire.NativeCEnabled && strings.HasPrefix(name, "xap:f:") && xwire.NativeXAPTickerValid(name[6:])
+	return xwire.NativeCEnabled && (name == xwire.SatName || strings.HasPrefix(name, "xap:f:") && name[6:] != xwire.SatCode && xwire.NativeXAPTickerValid(name[6:]))
 }
 
 func ValidMarketRoute(route []byte) bool {

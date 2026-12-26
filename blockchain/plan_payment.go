@@ -5,6 +5,7 @@ package blockchain
 import (
 	"bytes"
 	"context"
+	assetcommon "github.com/sat20-labs/indexer/common"
 	"strconv"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
@@ -42,7 +43,7 @@ func planPayment(tx *wire.MsgTx) bool {
 		if i == 0 && txscript.NativeTBurn(tx) {
 			continue
 		}
-		if !txscript.PlanSat(out) && !validNativeTStoredOutput(out) {
+		if !txscript.PlanSat(out) && !xwire.OriginalOutput(out) && !validNativeTStoredOutput(out) {
 			return false
 		}
 	}
@@ -70,6 +71,23 @@ func planReward(tx *wire.MsgTx, fees wire.TxAssets, sats int64) bool {
 // Independently recompute the fee from the actual spent rows on replay.
 // The Indexer also verifies the source, authorization and tariff.
 func addPlanGas(tx *wire.MsgTx, rows []SpentTxOut, fees *wire.TxAssets, reward *int64) error {
+	originals := make([]*wire.TxOut, len(rows))
+	for j, row := range rows {
+		originals[j] = nativeSpendJournalOutput(row)
+	}
+	if d, convert, err := txscript.LocalConversion(tx, originals); err != nil {
+		return err
+	} else if convert {
+		sum, ok := addNativeXAPSatValue(*reward, d.Sats)
+		if !ok {
+			return chainview.ErrHistory
+		}
+		*reward = sum
+		if d.Fee.Sign() == 0 {
+			return nil
+		}
+		return fees.Merge(wire.TxAssets{{Name: xwire.XAPName(xwire.SatCode), Amount: assetcommon.Decimal{Value: d.Fee}}})
+	}
 	var net wire.TxAssets
 	var sats int64
 	for _, row := range rows {
@@ -120,7 +138,7 @@ func addPlanGas(tx *wire.MsgTx, rows []SpentTxOut, fees *wire.TxAssets, reward *
 	if len(net) == 0 && sats > 0 {
 		return nil
 	}
-	if len(net) != 1 || net[0].Name != (wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}) ||
+	if len(net) != 1 || net[0].Name != (xwire.XAPName("gas")) ||
 		net[0].Amount.Value.Sign() <= 0 || fees.Merge(net) != nil {
 		return chainview.ErrHistory
 	}
@@ -186,7 +204,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 			return nil, ruleError(ErrMissingTxOut, "missing native input")
 		}
 		if !local.IsNativeXAPTransparent() && !(local.SAssets() != nil && (full || joint || semi && local.SAssets().Mode == wire.PrivacyModeSemi)) {
-			if !txscript.PlanLocalPay(tx.MsgTx()) || !txscript.PlanSat(nativeSpendEntryOutput(local)) {
+			if !txscript.PlanLocalPay(tx.MsgTx()) || !(txscript.PlanSat(nativeSpendEntryOutput(local)) || txscript.PlanLocalT(tx.MsgTx()) && xwire.OriginalOutput(nativeSpendEntryOutput(local))) {
 				return nil, ruleError(ErrBadTxOutValue, "expected plain local P2TR funding")
 			}
 			// The shared snapshot reads the exact sat UTXO from the parent;
@@ -220,7 +238,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 			} else {
 				registry[a.Name] = d
 				deps = append(deps, d)
-				if d.name.Ticker == "gas" {
+				if xwire.XAPCode(d.name) == "gas" {
 					gas = &d
 				}
 			}
@@ -325,6 +343,39 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		}
 		if err := template.CheckMarketFees(tx.MsgTx(), prev, sats, assets[0].Amount.Value, uint64(p.height), source.M.Gas().Precision); err != nil {
 			return nil, ruleError(ErrBadFees, err.Error())
+		}
+	}
+	if txscript.PlanLocalT(tx.MsgTx()) {
+		inputs := make([]*wire.TxOut, len(prepared.ordered))
+		for j, row := range prepared.ordered {
+			inputs[j] = row.previous
+		}
+		d, convert, e := txscript.LocalConversion(tx.MsgTx(), inputs)
+		if e != nil {
+			return nil, e
+		}
+		if convert {
+			if p.backing == nil {
+				p.backing = make(map[string]xwire.Backing)
+			}
+			for code := range d.Changes {
+				if _, known := p.backing[code]; known {
+					continue
+				}
+				if source.Backing == nil {
+					return nil, chainview.ErrNotReady
+				}
+				row, e := source.Backing(point, head, xwire.XAPName(code))
+				if e != nil {
+					return nil, e
+				}
+				if row.Amount != nil {
+					p.backing[code] = row
+				}
+			}
+			if err := d.Apply(p.backing); err != nil {
+				return nil, ruleError(ErrSpendTooHigh, err.Error())
+			}
 		}
 	}
 	if !b.itemView(p.parent, p.height, head) {

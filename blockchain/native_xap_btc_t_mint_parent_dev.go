@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	xwire "github.com/sat20-labs/xaplib/wire"
 
 	chainidentity "github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/btcec"
@@ -127,7 +128,7 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 		}
 		// Gas-only is the observation profile, not a rule for other T
 		// births. The caller must separately pin the actual Gas deployment.
-		gas := wire.AssetName{Protocol: "xap", Type: chainidentity.ASSET_TYPE_FT, Ticker: "gas"}
+		gas := xwire.XAPName(xwire.SatCode)
 		if len(op.outputs[0].Assets) != 1 || op.outputs[0].Assets[0].Name != gas {
 			return nativeXAPParentNotReady(parent, errDevBTCNativeMUnavailable)
 		}
@@ -164,7 +165,7 @@ func (b *BlockChain) ReadDevBTCNativeTParent(ctx context.Context, universe [32]b
 		}
 		result = &DevBTCNativeTParentRead{
 			OriginWitness: r.origin.witness.String(),
-			XAPTxID: r.origin.point.Hash.String(), XAPVout: r.origin.point.Index,
+			XAPTxID:       r.origin.point.Hash.String(), XAPVout: r.origin.point.Index,
 			RegistrationBlock: r.block.String(), Height: r.height, Output: actual,
 		}
 		return ctx.Err()

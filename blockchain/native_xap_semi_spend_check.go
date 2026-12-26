@@ -94,7 +94,7 @@ func validateIndexedNativeSemiSpend(raw []byte, tx *btcutil.Tx, ctx wire.NativeX
 			if a.Amount.Value == nil || a.Amount.Value.Sign() <= 0 || a.BindingSat != 0 {
 				return nil, 0, nil, wire.ErrInvalidNativeXAPFrame
 			}
-			basket[j] = txcore.TieredPublicAsset{Ticker: a.Name.Ticker, Amount: a.Amount.Value, Precision: p.deployments[j].precision}
+			basket[j] = txcore.TieredPublicAsset{Ticker: xwire.XAPCode(a.Name), Amount: a.Amount.Value, Precision: p.deployments[j].precision}
 		}
 		previous[i] = &txcore.SemiPrevious{ID: id, Context: proofView.Context, Num: p.id.Index,
 			Output: txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: chain,

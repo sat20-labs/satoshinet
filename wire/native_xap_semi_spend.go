@@ -299,7 +299,7 @@ func (tx *MsgTx) IsNativeFundedCreation() bool {
 		return true
 	}
 	pay, back := tx.TxOut[0], tx.TxOut[1]
-	return pay.Value == 0 && len(pay.Assets) == 0 && back.Value == 0 && len(back.Assets) == 1 && back.Assets[0].Name.Ticker == "gas" && xwire.IsNativeXAPP2TRScript(back.PkScript)
+	return pay.Value == 0 && len(pay.Assets) == 0 && back.Value == 0 && len(back.Assets) == 1 && xwire.XAPCode(back.Assets[0].Name) == "gas" && xwire.IsNativeXAPP2TRScript(back.PkScript)
 }
 
 func isNativeXAPSemiSpendStack(stack TxWitness) bool {

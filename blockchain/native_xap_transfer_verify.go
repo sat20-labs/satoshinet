@@ -1,9 +1,8 @@
 package blockchain
 
 import (
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"math/big"
-
-	"github.com/sat20-labs/indexer/common"
 
 	"github.com/sat20-labs/satoshinet/txscript"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -42,12 +41,12 @@ func nativeXAPTransferFeeFacts(tx *wire.MsgTx, previous []*wire.TxOut,
 	}
 	var gas *txscript.NativeXAPRegisteredAsset
 	if fixedGas != nil {
-		if fixedGas.name.Protocol != "xap" || fixedGas.name.Type != common.ASSET_TYPE_FT || fixedGas.name.Ticker != "gas" {
+		if xwire.XAPCode(fixedGas.name) != "gas" {
 			return 0, nil, wire.ErrInvalidNativeXAPFrame
 		}
 		gas = &txscript.NativeXAPRegisteredAsset{
 			Deployment: txscript.NativeXAPDeployment{Chain: fixedGas.hostChain, HostTxID: fixedGas.hostTxID.String()},
-			Precision: fixedGas.precision,
+			Precision:  fixedGas.precision,
 		}
 	}
 	return txscript.CheckNativeXAPTransparentTransferBalance(tx, facts, gas, height)

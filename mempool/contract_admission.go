@@ -8,6 +8,7 @@ import (
 	contract "github.com/sat20-labs/satoshinet/contract"
 	framework "github.com/sat20-labs/satoshinet/contract/framework"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // Stateless admission is independent of AcceptNonStd and also runs for
@@ -15,14 +16,22 @@ import (
 // consulted here. Execution-dependent failures remain the runtime's job.
 func checkMempoolContractAndAssetEnvelope(tx *wire.MsgTx) error {
 	if tx == nil { return txRuleError(wire.RejectInvalid, "missing transaction") }
+	native := xwire.NativeCEnabled && (tx.IsNativeXAP() || planLocator(tx))
 	for i, output := range tx.TxOut {
 		if output == nil { return txRuleError(wire.RejectInvalid, "nil transaction output") }
 		for _, asset := range output.Assets {
 			if asset.Name == (wire.AssetName{}) {
 				return txRuleError(wire.RejectInvalid, fmt.Sprintf("output %d: satoshi (::) must use value, not TxAssets", i))
 			}
-			if asset.Name.Protocol == "" || asset.Name.Type == "" || asset.Name.Ticker == "" ||
-				strings.ContainsAny(asset.Name.Protocol+asset.Name.Type+asset.Name.Ticker, ":") {
+			// Only the canonical XAP representation and its original legs can
+			// use the reserved name or a positional Rune ID.
+			if native && asset.Name.Protocol == "xap" {
+				code := xwire.XAPCode(asset.Name)
+				if !xwire.PublicCode(code) || asset.BindingSat != 0 || code == xwire.SatCode && asset.Amount.Precision != 0 {
+					return txRuleError(wire.RejectInvalid, fmt.Sprintf("output %d: invalid XAP asset %q", i, asset.Name.String()))
+				}
+			} else if !(native && xwire.OriginalCode(asset.Name) != "") && (asset.Name.Protocol == "" || asset.Name.Type == "" || asset.Name.Ticker == "" ||
+				strings.ContainsAny(asset.Name.Protocol+asset.Name.Type+asset.Name.Ticker, ":")) {
 				return txRuleError(wire.RejectInvalid, fmt.Sprintf("output %d: invalid asset name %q", i, asset.Name.String()))
 			}
 			if err := asset.Amount.Validate(); err != nil {

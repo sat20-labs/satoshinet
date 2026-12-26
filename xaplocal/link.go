@@ -30,12 +30,11 @@ import (
 
 // Pins are public. The node never reads the Bitcoin RPC configuration.
 type Pins struct {
-	Instance    string
-	Genesis     string
-	PoolOwner   string
-	Proofs      string `json:",omitempty"`
-	Gas         string `json:",omitempty"`
-	Precision   uint8  `json:",omitempty"`
+	Instance  string
+	Genesis   string
+	PoolOwner string
+	Proofs    string `json:",omitempty"`
+
 	Start       uint64
 	ETHStart    uint64
 	NativeStart uint64
@@ -54,7 +53,7 @@ func (p Pins) Accounts(dir string) (indexapi.AccountStatus, *txscript.PlanM, err
 		return indexapi.AccountStatus{}, nil, err
 	}
 	s := indexapi.AccountStatus{HostQuery: indexapi.HostQuery{Instance: p.Instance, Chain: btc, Genesis: envelope.PlanBTCParams().GenesisHash.String()}, StartHeight: p.Start, MaxActionBytes: 10000,
-		Rules: account.Rules{Bitcoin: envelope.Context{Chain: btc, Universe: u}, Enabled: map[uint32]bool{btc: true, accounteth.Chain: true}, TickerRule: asset.TickerRule{Version: 1, Height: p.Start}, GasTxID: p.Gas, GasPrecision: p.Precision}}
+		Rules: account.Rules{Bitcoin: envelope.Context{Chain: btc, Universe: u}, Enabled: map[uint32]bool{btc: true, accounteth.Chain: true}, TickerRule: asset.TickerRule{Version: 1, Height: p.Start}, GasTxID: account.SatID(btc)}}
 	if p.Start == 0 || p.Start > chainindex.MaxHeight || envelope.PlanNetwork == envelope.Testnet && p.Genesis != envelope.SepoliaGenesis {
 		return s, nil, indexapi.ErrInstance
 	}

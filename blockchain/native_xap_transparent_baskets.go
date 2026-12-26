@@ -3,6 +3,7 @@ package blockchain
 import (
 	"bytes"
 	"fmt"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"math/big"
 	"slices"
 
@@ -89,7 +90,7 @@ func projectNativeXAPTransparentBaskets(parent *blockNode, ctx wire.NativeXAPCon
 		if old, ok := names[key]; ok && old != name {
 			return fmt.Errorf("native XAP deployment %s is aliased", key.hash)
 		}
-		registered[name], names[key], precisions[name.Ticker] = d, name, d.precision
+		registered[name], names[key], precisions[xwire.XAPCode(name)] = d, name, d.precision
 		return nil
 	}
 	basket := func(out *wire.TxOut) ([]nativeXAPTransparentBasketEntry, error) {

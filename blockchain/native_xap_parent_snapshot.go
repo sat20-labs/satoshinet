@@ -3,6 +3,8 @@ package blockchain
 import (
 	"bytes"
 	"fmt"
+	"github.com/sat20-labs/xaplib/envelope"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"slices"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
@@ -37,7 +39,7 @@ func newNativeXAPParentSnapshotWithSlots(parent *blockNode, context wire.NativeX
 		return nil, nativeXAPParentNotReady(parent, fmt.Errorf("%s", msg))
 	}
 	if parent == nil || parent.height < 0 || parent.hash == (chainhash.Hash{}) ||
-		context.Universe == ([32]byte{}) || context.ExecChain != ([2]byte{1, 2}) {
+		context.Universe == ([32]byte{}) || context.ExecChain != ([2]byte{envelope.SatoshiNet, envelope.PlanNetwork}) {
 		return fail("invalid native XAP snapshot context")
 	}
 	s := &nativeXAPParentSnapshot{height: parent.height, hash: parent.hash, context: context,
@@ -136,7 +138,7 @@ func (b *BlockChain) nativeXAPParentSnapshotFromView(dbTx database.Tx, parent *b
 			return fail("native XAP predecessor missing from parent UTXOs")
 		}
 		if !entry.IsNativeXAPTransparent() && entry.SAssets() == nil {
-			if len(entry.TxAssets()) != 0 {
+			if len(entry.TxAssets()) != 0 && !xwire.OriginalOutput(nativeSpendEntryOutput(entry)) {
 				return fail("native XAP predecessor lacks native asset custody")
 			}
 			continue // ordinary local sats; the input verifier checks its lock and maturity

@@ -24,6 +24,7 @@ import (
 // Prepared outside the chain lock, bound to one block and one source view.
 // Only the existing Anchor index and native T UTXO are persisted.
 type planItems struct {
+	backing          map[string]xwire.Backing
 	payouts          map[wire.OutPoint]*wire.TxOut
 	items            map[int]AnchorTxInfo
 	historical       bool // enabled only at the signed block import entry

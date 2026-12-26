@@ -4,6 +4,7 @@ package xaplocal
 
 import (
 	"context"
+	xwire "github.com/sat20-labs/xaplib/wire"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 // No indexer database or implementation is linked into the node.
 type Ledger interface {
 	NodeView(context.Context) View
+	NativeBacking(chainview.Point, indexapi.Frontier, wire.AssetName) (xwire.Backing, error)
 	NativeRegistered(chainview.Point, indexapi.Frontier, wire.AssetName) (txscript.NativeXAPRegisteredAsset, error)
 	PlanExport(context.Context, uint32, string) (indexapi.ExportSource, error)
 	NativePrevious(chainview.Point, indexapi.Frontier, wire.OutPoint) (txscript.NativeXAPPrevout, indexapi.PlanReceipt, error)
@@ -82,6 +84,9 @@ func FactsHandler(l Ledger) http.Handler {
 	})
 	handle(m, "history", func(ctx context.Context, q cut) (indexapi.CutFacts, error) {
 		return l.HistoricalFeeCut(ctx, q.BTC, q.ETH, q.Query)
+	})
+	handle(m, "backing", func(_ context.Context, q assetQuery) (xwire.Backing, error) {
+		return l.NativeBacking(q.Point, q.Head, q.Name)
 	})
 	handle(m, "registered", func(_ context.Context, q assetQuery) (txscript.NativeXAPRegisteredAsset, error) {
 		return l.NativeRegistered(q.Point, q.Head, q.Name)
@@ -202,6 +207,11 @@ func (r *Reader) Source(l *Link) *blockchain.PlanSource {
 	s := &blockchain.PlanSource{
 		ConfigID: id,
 		Chains:   l.Chains(), PoolOwner: owner, Current: r.current, Previous: r.previous,
+		Backing: func(p chainview.Point, h indexapi.Frontier, n wire.AssetName) (xwire.Backing, error) {
+			var out xwire.Backing
+			err := r.peer.call(context.Background(), "backing", assetQuery{p, h, n}, &out)
+			return out, err
+		},
 		Origin:    func() (chainview.Point, indexapi.Frontier, error) { return r.last().BTC.get() },
 		ETHOrigin: func() (chainview.Point, indexapi.Frontier, error) { return r.last().ETH.get() },
 		Export: func(ctx context.Context, c uint32, id string) (indexapi.ExportSource, error) {

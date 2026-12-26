@@ -155,7 +155,7 @@ func checkPreparedNativeXAPTransparentSpend(tx *wire.MsgTx, frame *wire.NativeXA
 		in := tx.TxIn[i]
 		index, found := prepared.byID[p.id]
 		if in == nil || p.id != in.PreviousOutPoint || !found || index != i || p.previous == nil ||
-			len(p.deployments) != len(p.previous.Assets) {
+			len(p.deployments) != len(p.previous.Assets) && !xwire.OriginalOutput(p.previous) {
 			return 0, nil, nativeXAPParentNotReady(parent, fmt.Errorf("native XAP input %d has inconsistent prepared facts", i))
 		}
 		out, err := nativeXAPSignaturePrevout(p.previous, p.deployments)
@@ -171,6 +171,25 @@ func checkPreparedNativeXAPTransparentSpend(tx *wire.MsgTx, frame *wire.NativeXA
 			return 0, nil, ruleError(ErrScriptValidation, fmt.Sprintf("native XAP spend: %v", err))
 		}
 		return 0, nil, fmt.Errorf("recheck native XAP spend with prepared parent facts: %w", err)
+	}
+	local := make([]*wire.TxOut, len(prepared.ordered))
+	for j, p := range prepared.ordered {
+		local[j] = p.previous
+	}
+	if d, convert, e := txscript.LocalConversion(tx, local); e != nil {
+		return 0, nil, e
+	} else if convert {
+		var fixed *txscript.NativeXAPRegisteredAsset
+		if fixedGas != nil {
+			fixed = &txscript.NativeXAPRegisteredAsset{Precision: fixedGas.precision, Deployment: txscript.NativeXAPDeployment{Chain: fixedGas.hostChain, HostTxID: fixedGas.hostTxID.String()}}
+		}
+		if _, _, e := txscript.CheckNativeXAPTransparentTransferBalance(tx, previous, fixed, height); e != nil {
+			return 0, nil, e
+		}
+		if d.Fee.Sign() == 0 {
+			return d.Sats, nil, nil
+		}
+		return d.Sats, wire.TxAssets{{Name: xwire.XAPName(xwire.SatCode), Amount: assetcommon.Decimal{Value: d.Fee}}}, nil
 	}
 	baskets, err := projectNativeXAPTransparentBaskets(parent, expected, tx, prepared, accepted)
 	if err != nil {

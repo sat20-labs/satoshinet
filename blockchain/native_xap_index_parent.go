@@ -275,7 +275,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 				return nil, indexapi.ErrInstance
 			}
 		}
-		names[wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}] = struct{}{}
+		names[xwire.XAPName("gas")] = struct{}{}
 	}
 	if creation != nil {
 		v := creation
@@ -283,7 +283,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 		if err != nil || !hasNativeProofPin(status.Identity.Relations, v.Relation(), fp) {
 			return nil, indexapi.ErrInstance
 		}
-		names[wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}] = struct{}{}
+		names[xwire.XAPName("gas")] = struct{}{}
 	} else if fullMove {
 		v := storage.nativeFVerifier(msg)
 		if v == nil || v.Budget() != budget {
@@ -292,7 +292,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 		if !hasNativeProofPin(status.Identity.Relations, v.Relation(), v.Fingerprint()) {
 			return nil, indexapi.ErrInstance
 		}
-		names[wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}] = struct{}{}
+		names[xwire.XAPName("gas")] = struct{}{}
 	}
 	var convert *txcore.NativeFConversion
 	if conversion {
@@ -304,7 +304,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 		if err != nil || !hasNativeProofPin(status.Identity.Relations, convert.Relation(), fp) {
 			return nil, indexapi.ErrInstance
 		}
-		names[wire.AssetName{Protocol: "xap", Type: "f", Ticker: "gas"}] = struct{}{}
+		names[xwire.XAPName("gas")] = struct{}{}
 	}
 	var named map[string]indexapi.ParentName
 	var historical map[string]indexapi.ParentAction
@@ -387,7 +387,7 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 	for name := range names {
 		var precision uint8
 		var origin indexapi.ActionOriginResponse
-		if name.String() == "xap:f:gas" {
+		if name.String() == "xap::" {
 			var reg asset.Registration
 			var ref asset.Ref
 			var e error
@@ -437,14 +437,14 @@ func (b *BlockChain) prepareIndexedNativeTransparentSpend(work context.Context, 
 		registry[name] = d
 		deployments = append(deployments, d)
 		if semi || creation != nil || conversion {
-			proofView.NativeDeployments[name.Ticker] = txcore.NativeDeployment{HostChain: btcChain, HostTxID: origin.HostTxID}
-			if name.String() == "xap:f:gas" {
-				proofView.NativeAssets[name.Ticker] = proofView.Policy.Gas
+			proofView.NativeDeployments[xwire.XAPCode(name)] = txcore.NativeDeployment{HostChain: btcChain, HostTxID: origin.HostTxID}
+			if name.String() == "xap::" {
+				proofView.NativeAssets[xwire.XAPCode(name)] = proofView.Policy.Gas
 			} else {
-				proofView.NativeAssets[name.Ticker] = txcore.Asset{Precision: precision}
+				proofView.NativeAssets[xwire.XAPCode(name)] = txcore.Asset{Precision: precision}
 			}
 		}
-		if name.String() == "xap:f:gas" {
+		if name.String() == "xap::" {
 			fixed := d
 			gas = &fixed
 		}

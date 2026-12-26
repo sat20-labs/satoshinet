@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	sindexer "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -438,7 +437,7 @@ func matchesIndexedETHOutput(out *wire.TxOut, desc txcore.TieredTransferOutput) 
 	}
 	for i, want := range desc.PublicAssets {
 		have := out.Assets[i]
-		if have.Name != (wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: want.Ticker}) ||
+		if have.Name != (xwire.XAPName(want.Ticker)) ||
 			have.BindingSat != 0 || have.Amount.Value == nil || want.Amount == nil ||
 			have.Amount.Precision != int(want.Precision) || have.Amount.Value.Cmp(want.Amount) != 0 {
 			return false

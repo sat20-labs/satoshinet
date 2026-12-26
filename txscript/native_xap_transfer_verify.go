@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/sat20-labs/indexer/common"
 	"github.com/sat20-labs/satoshinet/btcutil"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -333,7 +332,7 @@ func NativeTPrivateInput(tx *wire.MsgTx, prev *wire.TxOut) bool {
 	}
 	ticker := tx.TxOut[0].SAssets.NativeTicker()
 	for _, a := range prev.Assets {
-		if ticker == "" || a.Name.Ticker == ticker {
+		if ticker == "" || xwire.XAPCode(a.Name) == ticker {
 			return true
 		}
 	}
@@ -507,6 +506,35 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 	if err := CheckNativeXAPPrevouts(tx, ctx, prevouts); err != nil {
 		return 0, nil, err
 	}
+	for i, in := range tx.TxIn {
+		ordered[i] = previous[in.PreviousOutPoint].Output
+	}
+	if d, convert, err := LocalConversion(tx, ordered); err != nil {
+		return 0, nil, err
+	} else if convert {
+		for _, in := range tx.TxIn {
+			p := previous[in.PreviousOutPoint]
+			if in.PreviousOutPoint.Hash == tx.TxHash() {
+				return fail()
+			}
+			if xwire.OriginalOutput(p.Output) {
+				if len(p.Assets) != 0 {
+					return fail()
+				}
+				continue
+			}
+			if len(p.Assets) != len(p.Output.Assets) {
+				return fail()
+			}
+			for _, a := range p.Output.Assets {
+				f, ok := p.Assets[a.Name]
+				if !ok || int(f.Precision) != a.Amount.Precision || xwire.XAPCode(a.Name) == xwire.SatCode && (fixedGas == nil || f != *fixedGas) {
+					return fail()
+				}
+			}
+		}
+		return d.Sats, d.Fee, ConversionFee(tx, ordered, d, height)
+	}
 	registered := make(map[wire.AssetName]NativeXAPRegisteredAsset)
 	names := make(map[NativeXAPDeployment]wire.AssetName)
 	precisions := make(map[string]uint8)
@@ -542,7 +570,7 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 			if old, exists := names[fact.Deployment]; exists && old != a.Name {
 				return fail()
 			}
-			registered[a.Name], names[fact.Deployment], precisions[a.Name.Ticker] = fact, a.Name, fact.Precision
+			registered[a.Name], names[fact.Deployment], precisions[xwire.XAPCode(a.Name)] = fact, a.Name, fact.Precision
 		}
 		var ok bool
 		inputTotal, ok = addValue(inputTotal, p.Output.Value)
@@ -615,7 +643,7 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 	var gasKey NativeXAPDeployment
 	var precision uint8
 	if fixedGas != nil {
-		name := wire.AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"}
+		name := xwire.XAPName("gas")
 		if !validFact(*fixedGas) {
 			return fail()
 		}

@@ -7,6 +7,7 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 // publishDevNativeBTCD3SatsProjection is called only after the live durable
@@ -62,7 +63,7 @@ func ordinaryDevNativeBTCD3SatsMember(block *btcutil.Block, context wire.NativeX
 	}
 	ordinary := false
 	for _, asset := range tx.TxOut[0].Assets {
-		if asset.Name.Ticker != "gas" {
+		if xwire.XAPCode(asset.Name) != "gas" {
 			ordinary = true
 			break
 		}

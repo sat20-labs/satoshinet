@@ -25,7 +25,7 @@ func (b *BlockChain) PlanUnspent(tip chainview.Point, id wire.OutPoint, height u
 	if entry == nil {
 		return false, nil
 	}
-	if uint64(entry.BlockHeight()) != height || entry.IsCoinBase() != reward || entry.IsNativeXAPTransparent() != (!reward && original.SAssets == nil && !xwire.TemplateFunding(original)) ||
+	if uint64(entry.BlockHeight()) != height || entry.IsCoinBase() != reward || entry.IsNativeXAPTransparent() != (!reward && len(original.Assets) > 0 && !xwire.OriginalOutput(original) && original.SAssets == nil && !xwire.TemplateFunding(original)) ||
 		original.SAssets != nil && (reward || !b.PlanMProfile().LocalPrivate(original)) ||
 		!equalNativeSpendOutput(nativeSpendEntryOutput(entry), original) {
 		return false, chainview.ErrHistory

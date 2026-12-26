@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	MainnetGasAssetName = "xap:f:gas"
+	MainnetGasAssetName = "xap::"
 	TestnetGasAssetName = "brc20:f:sgas"
 
 	DeployBaseGas int64 = 5_000_000
