@@ -74,5 +74,7 @@ func MarketRecipient(script []byte) (lock, route []byte, err error) {
 	return append([]byte{0x51, 0x20}, script[38:70]...), script[5:38], nil
 }
 
-// Use the development GAS denomination only on the isolated fixture.
-func MarketGasEnabled() bool { return xwire.NativeCEnabled && envelope.PlanNetwork == envelope.Regtest }
+// Only XAP-enabled development networks use the built-in sat for market fees.
+func MarketGasEnabled() bool {
+	return xwire.NativeCEnabled && (envelope.PlanNetwork == envelope.Regtest || envelope.PlanNetwork == envelope.Testnet)
+}
