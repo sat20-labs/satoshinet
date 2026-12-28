@@ -25,10 +25,11 @@ import (
 type MarketBook struct {
 	// Calls and States only cover this block and its open orders.
 	// Read them after matching the observed RESULT transactions.
-	Calls   map[string]string
-	States  map[string]string
-	Store   *RuntimeStore
-	custody map[wire.OutPoint]UTXO
+	Settlements []*SettlementPlan
+	Calls       map[string]string
+	States      map[string]string
+	Store       *RuntimeStore
+	custody     map[wire.OutPoint]UTXO
 }
 
 func (b *MarketBook) Holds(id wire.OutPoint) bool {
@@ -123,6 +124,7 @@ func (b *MarketBook) Next(q MarketStep) (*MarketBook, []*wire.MsgTx, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	next.Settlements = exec.SettlementPlans
 	next.Calls = make(map[string]string)
 	for _, r := range exec.Records {
 		if r.TxID == "" || r.CallID == "" {

@@ -329,7 +329,7 @@ func TestNativeXAPCommonTransparentAnchor(t *testing.T) {
 	context := NativeXAPContext{Universe: [32]byte{0x11}, ExecChain: [2]byte{1, 2}}
 	pay := append([]byte{0x51, 32}, bytes.Repeat([]byte{0x13}, 32)...)
 	assets := TxAssets{{
-		Name: AssetName{Protocol: "xap", Type: common.ASSET_TYPE_FT, Ticker: "gas"},
+		Name:   xwire.XAPName("anchorasset"),
 		Amount: common.Decimal{Precision: 2, Value: big.NewInt(12345)},
 	}}
 	for _, family := range []byte{nativeXAPBitcoin, nativeXAPEthereum} {
