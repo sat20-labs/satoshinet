@@ -22,7 +22,7 @@ require (
 	github.com/jessevdk/go-flags v1.6.1
 	github.com/lestrrat-go/file-rotatelogs v2.4.0+incompatible
 	github.com/sat20-labs/indexer v0.3.0-20240926
-	github.com/sat20-labs/rgb11 v1.0.1-0.20261213040230-702ebca66db7
+	github.com/sat20-labs/rgb11 v1.0.1-0.20261226043508-7545c31db616
 	github.com/sirupsen/logrus v1.9.3
 	github.com/stretchr/testify v1.11.1
 	github.com/swaggo/files v1.0.1
