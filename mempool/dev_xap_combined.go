@@ -12,27 +12,6 @@ import (
 	"github.com/sat20-labs/satoshinet/wire"
 )
 
-type devXAPPoolKey struct {
-	family byte
-	host   chainhash.Hash
-}
-
-const planItemFamily = 0xff
-
-func devPoolHost(tx *wire.MsgTx) (devXAPPoolKey, bool) {
-	if host, ok := scommon.DevETHXAPAscendHint(tx); ok {
-		return devXAPPoolKey{family: byte(scommon.DevXAPETHChain >> 8), host: host}, true
-	}
-	if host, ok := scommon.DevETHBTCCombinedHost(tx); ok {
-		return devXAPPoolKey{family: byte(scommon.DevXAPETHChain >> 8), host: host}, true
-	}
-	if !tx.IsNativeXAP() && !scommon.IsDevBTCETHCombinedMetadata(tx) {
-		return devXAPPoolKey{}, false
-	}
-	host, ok := scommon.DevBTCXAPAscendHint(tx)
-	return devXAPPoolKey{host: host}, ok
-}
-
 func (mp *TxPool) isDevXAPCombinedCandidate(tx *btcutil.Tx) bool {
 	// Classification must not depend on whether the development provider
 	// is installed. Otherwise malformed registrations can fall through
@@ -45,11 +24,11 @@ func (mp *TxPool) isDevXAPCombinedCandidate(tx *btcutil.Tx) bool {
 }
 
 // checkOrAcceptDevXAPCombined uses the normal transaction pool and relay APIs,
-// with the authenticated origin chain and host as its registration key.
+// with the authenticated source P:n as its registration key.
 // Source preparation is outside mp.mtx. The proof is used in this call only,
 // never stored in the pool or inherited by the miner.
 func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*MempoolAcceptResult, *TxDesc, error) {
-	if mp.cfg.ChainParams.Net != wire.RegNet || mp.cfg.PrepareDevXAPCombined == nil {
+	if mp.cfg.PrepareDevXAPCombined == nil || !planLocator(tx.MsgTx()) {
 		return nil, nil, txRuleError(wire.RejectNonstandard, blockchain.ErrDevXAPCombinedDisabled.Error())
 	}
 
@@ -58,7 +37,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 	exists := mp.haveTransaction(hash)
 	mp.mtx.RUnlock()
 	if exists {
-		return nil, nil, txRuleError(wire.RejectDuplicate, "development XAP combined transaction already exists in the pool")
+		return nil, nil, txRuleError(wire.RejectDuplicate, "XAP registration already exists in the pool")
 	}
 	p, err := mp.cfg.PrepareDevXAPCombined(tx)
 	if err != nil {
@@ -74,18 +53,8 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 	if err != nil {
 		return nil, nil, err
 	}
-	key, ok := devPoolHost(tx.MsgTx())
-	if planLocator(tx.MsgTx()) {
-		key, ok = devXAPPoolKey{family: planItemFamily, host: host}, true
-	}
-	if !ok || key.host != host {
-		return nil, nil, blockchain.ErrDevXAPCombinedUnavailable
-	}
-	if mp.haveTransaction(hash) || mp.devXAPByHost[key] != (chainhash.Hash{}) {
-		if key.family == planItemFamily {
-			return nil, nil, txRuleError(wire.RejectDuplicate, "source P:n already has a pending XAP registration")
-		}
-		return nil, nil, txRuleError(wire.RejectDuplicate, "host already has a pending XAP registration")
+	if mp.haveTransaction(hash) || mp.devXAPByHost[host] != (chainhash.Hash{}) {
+		return nil, nil, txRuleError(wire.RejectDuplicate, "source P:n already has a pending XAP registration")
 	}
 	result := &MempoolAcceptResult{TxSize: GetTxVirtualSize(tx), bestHeight: height}
 	if !add {
@@ -105,7 +74,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 	ownedTx.HasWitness()
 	txD := &TxDesc{TxDesc: mining.TxDesc{Tx: ownedTx, Added: time.Now(), Height: height}}
 	mp.pool[*hash] = txD
-	mp.devXAPByHost[key] = *hash
+	mp.devXAPByHost[host] = *hash
 	atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
 	return result, txD, nil
 }
@@ -113,7 +82,7 @@ func (mp *TxPool) checkOrAcceptDevXAPCombined(tx *btcutil.Tx, add bool) (*Mempoo
 // RemoveStaleDevXAPCombined removes only the pool occurrence a template
 // observed, not a newer source-checked admission with the same transaction ID.
 func (mp *TxPool) RemoveStaleDevXAPCombined(observed *wire.MsgTx) {
-	if _, ok := devPoolHost(observed); mp.cfg.PrepareDevXAPCombined == nil || !ok && !planLocator(observed) {
+	if mp.cfg.PrepareDevXAPCombined == nil || !planLocator(observed) {
 		return
 	}
 	id := observed.TxHash()

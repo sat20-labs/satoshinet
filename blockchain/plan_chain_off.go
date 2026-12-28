@@ -19,3 +19,5 @@ func (planConfig) current(*wire.MsgBlock, int32) error        { return nil }
 func (planConfig) ordinaryFee(*wire.MsgTx, int32, *UtxoViewpoint, *chaincfg.Params, int64, *int64) error {
 	return nil
 }
+
+func (b *BlockChain) XAPEnabled() bool { return false }

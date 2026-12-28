@@ -14,7 +14,7 @@ import (
 
 func (vm *ValidatorManager) generatePOSBlock() error {
 	vm.posCandidateMutex.Lock()
-	devXAP := vm.cfg.Chain.DevXAPCombinedEnabled() || vm.cfg.Chain.IndexedNativeSpendEnabled() || vm.cfg.Chain.PrivateBTCAnchorEnabled()
+	devXAP := vm.cfg.Chain.XAPEnabled()
 	if devXAP {
 		if vm.posCandidateBusy {
 			vm.posCandidateMutex.Unlock()

@@ -210,9 +210,6 @@ var rpcHandlersBeforeInit = map[string]commandHandler{
 	"getblockstats":          handleGetBlockStats,
 	"estimatesmartfee":       handleEstimateSmartFee,
 	"getanchortxinfo":        handleGetAnchorTxInfo,
-
-	"getxapcombinedregistration":   handleGetXAPCombinedRegistration,
-	"getxapbtcnativemregistration": handleGetXAPBTCNativeMRegistration,
 }
 
 // list of commands that we recognize, but for which btcd has no support because
@@ -317,9 +314,6 @@ var rpcLimited = map[string]struct{}{
 	"validateaddress":       {},
 	"verifymessage":         {},
 	"version":               {},
-
-	"getxapcombinedregistration":   {},
-	"getxapbtcnativemregistration": {},
 }
 
 // builderScript is a convenience function which is used for hard-coded scripts
@@ -822,31 +816,9 @@ func createTxRawResult(chainParams *chaincfg.Params, mtx *wire.MsgTx,
 		Version:  uint32(mtx.Version),
 		LockTime: mtx.LockTime,
 	}
-	if chainParams.Net == wire.RegNet && scommon.IsNativeMAnchorForLegacyIndex(mtx) {
-		// The native input is an external Anchor and the output carries a
-		// typed asset. Leave vin/vout explicitly null instead of presenting
-		// them as an ordinary local prevout and a zero-sat asset-free output.
-		txReply.NativeXAP = "btc-inbound-m"
-	} else if chainParams.Net == wire.RegNet && scommon.IsNativeFAnchorForLegacyIndex(mtx) {
-		// The complete F frame is witnessless; its actual TxID and
-		// WitnessHash must agree. Do not project its fixed lock or ASCEND.
-		if txReply.Txid != txReply.Hash {
-			return nil, internalRPCError("native BTC inbound F transaction ID mismatch", "Failed to map native XAP transaction")
-		}
-		txReply.NativeXAP = "btc-inbound-f"
-	} else if chainParams.Net == wire.RegNet && scommon.IsDevBTCNativeTAnchorForLegacyIndex(mtx) {
-		// Keep the actual frame and both IDs without projecting the external
-		// input and transparent asset output as an ordinary local transfer.
-		if txReply.Txid != txReply.Hash {
-			return nil, internalRPCError("native BTC inbound T transaction ID mismatch", "Failed to map native XAP transaction")
-		}
-		txReply.NativeXAP = "btc-inbound-t"
-	} else if chainParams.Net == wire.RegNet && scommon.IsDevETHNativeTAnchorForLegacyIndex(mtx) {
-		// Keep the literal Ethereum Anchor and both IDs without ordinary vin/vout.
-		if txReply.Txid != txReply.Hash {
-			return nil, internalRPCError("native ETH inbound T transaction ID mismatch", "Failed to map native XAP transaction")
-		}
-		txReply.NativeXAP = "eth-inbound-t"
+	if blockchain.IsPlanAnchor(mtx) {
+		// The locator identifies an external item, not a local prevout.
+		txReply.NativeXAP = "anchor"
 	} else {
 		txReply.Vin = createVinList(mtx)
 		txReply.Vout = createVoutList(mtx, chainParams, nil)
@@ -934,7 +906,7 @@ func handleDecodeRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	}
 	var mtx wire.MsgTx
 	err = mtx.DeserializeBytes(serializedTx)
-	if err == nil && mtx.IsNativeXAP() {
+	if err == nil && !s.cfg.Chain.SupportsNativeRelay(&mtx) {
 		err = wire.ErrNativeXAPWireDisabled
 	}
 	if err != nil {
@@ -2136,40 +2108,6 @@ func handleGetBlockHash(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	return hash.String(), nil
 }
 
-// handleGetXAPCombinedRegistration reads only the receipt atomically
-// committed with canonical chain state. It does not look in the txindex.
-func handleGetXAPCombinedRegistration(s *rpcServer, cmd interface{}, _ <-chan struct{}) (interface{}, error) {
-	c := cmd.(*btcjson.GetXAPCombinedRegistrationCmd)
-	h, err := chainhash.NewHashFromStr(c.HostTxID)
-	if err != nil || h.String() != c.HostTxID || *h == (chainhash.Hash{}) {
-		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: "expected a lowercase Bitcoin host txid"}
-	}
-	result, err := s.cfg.Chain.ReadDevXAPCombinedRegistration(*h)
-	if err != nil {
-		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: err.Error()}
-	}
-	return result, nil
-}
-
-// handleGetXAPBTCNativeMRegistration exposes only the read-only development
-// snapshot to the existing authenticated RPC clients. No native admission
-// or production startup policy is changed by registering this handler.
-func handleGetXAPBTCNativeMRegistration(s *rpcServer, cmd interface{}, _ <-chan struct{}) (interface{}, error) {
-	c := cmd.(*btcjson.GetXAPBTCNativeMRegistrationCmd)
-	h, err := chainhash.NewHashFromStr(c.HostTxID)
-	if err != nil || h.String() != c.HostTxID || *h == (chainhash.Hash{}) {
-		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: "expected a lowercase Bitcoin host txid"}
-	}
-	result, err := s.cfg.Chain.ReadDevBTCNativeMRegistration(*h)
-	if err == blockchain.ErrDevBTCNativeMRegistrationDisabled {
-		return nil, btcjson.ErrRPCMethodNotFound
-	}
-	if err != nil {
-		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "development native M canonical registration unavailable"}
-	}
-	return result, nil
-}
-
 // handleGetBlockHeader implements the getblockheader command.
 func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockHeaderCmd)
@@ -2405,11 +2343,11 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	var targetDifficulty string
 	latestHash := &s.cfg.Chain.BestSnapshot().Hash
 	template := state.template
-	devXAP := s.cfg.Chain.DevXAPCombinedEnabled() || s.cfg.Chain.IndexedNativeSpendEnabled()
+	devXAP := s.cfg.Chain.XAPEnabled()
 	refreshDevXAP := false
 	if devXAP && template != nil && time.Since(state.lastGenerated) >= gbtRegenerateSeconds*time.Second {
 		for _, tx := range template.Block.Transactions {
-			if scommon.IsDevBTCETHCombinedMetadata(tx) || scommon.IsDevETHBTCCombinedMetadata(tx) || tx.IsNativeXAP() {
+			if blockchain.IsPlanAnchor(tx) || tx.IsNativeXAP() {
 				refreshDevXAP = true
 				break
 			}
@@ -3707,8 +3645,7 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 	if err != nil {
 		return nil, err
 	}
-	devPureXAP := rawTxn.NativeXAP != "" || (s.cfg.ChainParams.Net == wire.RegNet &&
-		(scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevETHBTCCombinedMetadata(mtx)))
+	devPureXAP := blockchain.IsPlanAnchor(mtx)
 	if blockchain.IsAnchorTx(mtx) && !devPureXAP {
 		ascendInfo, err := anchortx.ParseAnchorScript(mtx.TxIn[0].SignatureScript)
 		if err != nil {
@@ -3744,7 +3681,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	var isCoinbase bool
 	var address string
 	var nativeM bool
-	regtest := s.cfg.ChainParams.Net == wire.RegNet
+	xap := s.cfg.Chain.XAPEnabled()
 	includeMempool := true
 	if c.IncludeMempool != nil {
 		includeMempool = *c.IncludeMempool
@@ -3758,7 +3695,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 
 		mtx := tx.MsgTx()
-		if regtest && (scommon.IsDevBTCETHCombinedMetadata(mtx) || scommon.IsDevETHBTCCombinedMetadata(mtx)) {
+		if blockchain.IsPlanAnchor(mtx) && scommon.HasXAPDescendD3Hint(mtx) {
 			return nil, nil // R:0 is metadata, never an unspent output
 		}
 		if c.Vout > uint32(len(mtx.TxOut)-1) {
@@ -3770,10 +3707,6 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 
 		txOut := mtx.TxOut[c.Vout]
-		if regtest && c.Vout == uint32(len(mtx.TxOut)-1) && wire.IsEmptyBTCXAPD3(txOut) &&
-			scommon.IsDevETHBTCCombined(mtx) {
-			return nil, nil
-		}
 		if txOut == nil {
 			errStr := fmt.Sprintf("Output index: %d for txid: %s "+
 				"does not exist", c.Vout, txHash)
@@ -3787,7 +3720,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		assets = txOut.Assets
 		pkScript = txOut.PkScript
 		isCoinbase = blockchain.IsCoinBaseTx(mtx)
-		nativeM = regtest && txOut.SAssets != nil
+		nativeM = xap && txOut.SAssets != nil
 	} else {
 		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
 		entry, best, err := s.cfg.Chain.FetchUtxoEntrySnapshot(out)
@@ -3810,7 +3743,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		assets = entry.TxAssets()
 		pkScript = entry.PkScript()
 		isCoinbase = entry.IsCoinBase()
-		nativeM = regtest && (entry.IsNativeXAPTransparent() || entry.SAssets() != nil)
+		nativeM = xap && (entry.IsNativeXAPTransparent() || entry.SAssets() != nil)
 	}
 	if nativeM {
 		// Legacy gettxout must not present a native output as an ordinary
@@ -5690,8 +5623,6 @@ func (s *rpcServer) Start() {
 		// Read and respond to the request.
 		s.jsonRPCRead(w, r, isAdmin)
 	})
-
-	s.mountDevBTCNativeFRegistration(rpcServeMux)
 
 	// Websocket endpoint.
 	rpcServeMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {

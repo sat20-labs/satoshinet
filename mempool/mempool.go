@@ -202,7 +202,7 @@ type TxPool struct {
 	orphansByPrev   map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
 	outpoints       map[wire.OutPoint]*btcutil.Tx
 	anchorOutpoints map[string]*btcutil.Tx
-	devXAPByHost    map[devXAPPoolKey]chainhash.Hash
+	devXAPByHost    map[chainhash.Hash]chainhash.Hash
 	pennyTotal      float64 // exponentially decaying total for penny spends.
 	lastPennyUnix   int64   // unix time of last ``penny spend''
 
@@ -1066,12 +1066,14 @@ func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) 
 	if err != nil {
 		return nil, nil, err
 	}
-		if mp.isDevXAPCombinedCandidate(tx) {
+	if mp.isDevXAPCombinedCandidate(tx) {
 		_, desc, err := mp.checkOrAcceptDevXAPCombined(tx, true)
 		return nil, desc, err
 	}
 	install, err := mp.prepareNativeAcceptance(tx)
-	if err != nil { return nil, nil, err }
+	if err != nil {
+		return nil, nil, err
+	}
 	// Protect concurrent access.
 	mp.mtx.Lock()
 	hashes, txD, err := mp.maybeAcceptTransaction(tx, isNew, rateLimit, true, install, lucky)
@@ -1208,7 +1210,9 @@ func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool
 		return []*TxDesc{desc}, nil // R cannot have ordinary redeemers or orphans
 	}
 	install, err := mp.prepareNativeAcceptance(tx)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	// Protect concurrent access.
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()
@@ -1429,7 +1433,9 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 		return result, err
 	}
 	install, err := mp.prepareNativeAcceptance(tx)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	mp.mtx.RLock()
 	defer mp.mtx.RUnlock()
 
@@ -1637,7 +1643,9 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 
 	// Exit early if this transaction is missing parents.
 	if len(missingParents) > 0 {
-		if tx.MsgTx().IsNativeXAP() { return nil, txRuleError(wire.RejectInvalid, "native spend requires confirmed parent inputs") }
+		if tx.MsgTx().IsNativeXAP() {
+			return nil, txRuleError(wire.RejectInvalid, "native spend requires confirmed parent inputs")
+		}
 		log.Debugf("Tx %v is an orphan with missing parents: %v",
 			txHash, missingParents)
 
@@ -1647,9 +1655,15 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 	}
 
 	if tx.MsgTx().IsNativeXAP() {
-		if install == nil { return nil, txRuleError(wire.RejectInvalid, wire.ErrNativeXAPWireDisabled.Error()) }
-		if !blockchain.IsFinalizedTransaction(tx, nextBlockHeight, medianTimePast) { return nil, txRuleError(wire.RejectNonstandard, "native spend is not finalized") }
-		if err := install(utxoView, nextBlockHeight); err != nil { return nil, err }
+		if install == nil {
+			return nil, txRuleError(wire.RejectInvalid, wire.ErrNativeXAPWireDisabled.Error())
+		}
+		if !blockchain.IsFinalizedTransaction(tx, nextBlockHeight, medianTimePast) {
+			return nil, txRuleError(wire.RejectNonstandard, "native spend is not finalized")
+		}
+		if err := install(utxoView, nextBlockHeight); err != nil {
+			return nil, err
+		}
 	}
 	// Native XAP conservation and output metadata are authenticated by
 	// the exact checked spend installed above and rebound below by
@@ -2078,16 +2092,22 @@ func New(cfg *Config) *TxPool {
 		nextExpireScan:  time.Now().Add(orphanExpireScanInterval),
 		outpoints:       make(map[wire.OutPoint]*btcutil.Tx),
 		anchorOutpoints: make(map[string]*btcutil.Tx),
-		devXAPByHost:    make(map[devXAPPoolKey]chainhash.Hash),
+		devXAPByHost:    make(map[chainhash.Hash]chainhash.Hash),
 	}
 }
 
 // No Indexer query is allowed from the internal orphan walk or while the
 // pool mutex is held. The returned installer rebinds to the locked pool's
 // fresh UTXO view and the current chain parent before admission.
-func (mp *TxPool) prepareNativeAcceptance(tx *btcutil.Tx) (func(*blockchain.UtxoViewpoint,int32) error,error) {
- if tx==nil || tx.MsgTx()==nil {return nil,txRuleError(wire.RejectInvalid,"missing transaction")}
- if !tx.MsgTx().IsNativeXAP(){return nil,nil}
- if mp.cfg.PrepareNativeSpend==nil{return nil,txRuleError(wire.RejectNonstandard,wire.ErrNativeXAPWireDisabled.Error())}
- return mp.cfg.PrepareNativeSpend(tx)
+func (mp *TxPool) prepareNativeAcceptance(tx *btcutil.Tx) (func(*blockchain.UtxoViewpoint, int32) error, error) {
+	if tx == nil || tx.MsgTx() == nil {
+		return nil, txRuleError(wire.RejectInvalid, "missing transaction")
+	}
+	if !tx.MsgTx().IsNativeXAP() {
+		return nil, nil
+	}
+	if mp.cfg.PrepareNativeSpend == nil {
+		return nil, txRuleError(wire.RejectNonstandard, wire.ErrNativeXAPWireDisabled.Error())
+	}
+	return mp.cfg.PrepareNativeSpend(tx)
 }

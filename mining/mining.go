@@ -645,19 +645,10 @@ mempoolLoop:
 		// non-finalized transactions.
 		tx := txDesc.Tx
 		if planLocator(tx.MsgTx()) {
-			if includeDevXAP && g.chainParams.Net == wire.RegNet {
+			if includeDevXAP && g.chain.XAPEnabled() {
 				devXAPRegistrations = append(devXAPRegistrations, tx)
 			}
 			continue
-		}
-		_, ethAnchor := common.DevETHXAPAscendHint(tx.MsgTx())
-		_, btcAnchor := common.DevBTCXAPAscendHint(tx.MsgTx())
-		nativeAnchor := ethAnchor || btcAnchor && tx.MsgTx().IsNativeXAP()
-		if g.chainParams.Net == wire.RegNet && (nativeAnchor || common.IsDevBTCETHCombinedMetadata(tx.MsgTx()) || common.IsDevETHBTCCombinedMetadata(tx.MsgTx())) {
-			if includeDevXAP && (nativeAnchor || g.chain.DevXAPCombinedEnabled()) && g.chainParams.POSV2Active(nextBlockHeight) {
-				devXAPRegistrations = append(devXAPRegistrations, tx)
-			}
-			continue // never use legacy Anchor parsing or fee policy
 		}
 		// Reject unprepared XAP registration candidates before invoking
 		// legacy Anchor source lookup, dependency selection or fee policy.
@@ -1088,11 +1079,9 @@ mempoolLoop:
 	}
 
 	// The account relay returns a conflict key per verified source P:n.
-	// Independent registrations can share a block. Keep the old host
-	// registration path separate, including its single-candidate policy.
+	// Independent registrations can share a block.
 	var selectedDevXAP *btcutil.Tx
 	var selectedItems map[chainhash.Hash]bool
-	devProbes := 0
 	for _, tx := range devXAPRegistrations {
 		txWeight := uint32(blockchain.GetTransactionWeight(tx))
 		sigOpCost := int64(blockchain.CountSigOps(tx)) * blockchain.WitnessScaleFactor
@@ -1101,13 +1090,6 @@ mempoolLoop:
 			blockSigOpCost+sigOpCost > blockchain.MaxBlockSigOpsCost {
 			continue
 		}
-		item := planLocator(tx.MsgTx())
-		if !item {
-			if len(selectedItems) != 0 || devProbes == 2 {
-				continue
-			}
-			devProbes++
-		}
 		p, err := g.chain.PrepareDevXAPCombinedRelay(tx)
 		if g.chain.BestSnapshot().Hash != best.Hash {
 			return nil, blockchain.ErrDevXAPCombinedUnavailable
@@ -1115,7 +1097,7 @@ mempoolLoop:
 		var key chainhash.Hash
 		if err == nil {
 			key, _, err = p.Check(tx)
-			if err == nil && (planWaiting(p) || item && selectedItems[key]) {
+			if err == nil && (planWaiting(p) || selectedItems[key]) {
 				continue
 			}
 		}
@@ -1152,9 +1134,6 @@ mempoolLoop:
 		blockSigOpCost += sigOpCost
 		txFees = slices.Insert(txFees, slot, 0)
 		txSigOpCosts = slices.Insert(txSigOpCosts, slot, sigOpCost)
-		if !item {
-			break
-		}
 		if selectedItems == nil {
 			selectedItems = make(map[chainhash.Hash]bool)
 		}
@@ -1266,10 +1245,7 @@ func (g *BlkTmplGenerator) DiscardDevXAPTemplateRegistrations(block *wire.MsgBlo
 	}
 	discarded := false
 	for _, tx := range block.Transactions {
-		_, ethAnchor := common.DevETHXAPAscendHint(tx)
-		_, btcAnchor := common.DevBTCXAPAscendHint(tx)
-		if planLocator(tx) || ethAnchor || btcAnchor && tx.IsNativeXAP() || g.chain.DevXAPCombinedEnabled() &&
-			(common.IsDevBTCETHCombinedMetadata(tx) || common.IsDevETHBTCCombinedMetadata(tx)) {
+		if planLocator(tx) {
 			g.dropDevXAPTemplateTx(btcutil.NewTx(tx))
 			discarded = true
 		}

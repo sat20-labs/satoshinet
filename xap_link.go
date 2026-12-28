@@ -28,7 +28,7 @@ func (p *planLink) configure(c *blockchain.Config) error {
 		return nil
 	}
 	selected := cfg.RegressionTest && envelope.PlanNetwork == envelope.Regtest || cfg.TestNet && envelope.PlanNetwork == envelope.Testnet
-	if !selected || c.ChainParams.Net != chaincfg.XAPParams().Net || c.Prune != 0 || c.DevXAPCombinedRegistration != nil || c.DevBTCNativeM != nil {
+	if !selected || c.ChainParams.Net != chaincfg.XAPParams().Net || c.Prune != 0 {
 		return errors.New("XAP plan requires an unpruned node on the network selected at build time")
 	}
 	l, err := xaplocal.Open(cfg.XAPPlanDir)

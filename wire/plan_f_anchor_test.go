@@ -1,4 +1,4 @@
-//go:build xap_plan_chain && xap_rules_20261216
+//go:build xap_plan_chain
 
 package wire
 

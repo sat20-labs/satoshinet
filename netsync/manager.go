@@ -18,7 +18,6 @@ import (
 	"github.com/sat20-labs/satoshinet/chaincfg"
 	"github.com/sat20-labs/satoshinet/chaincfg/chainhash"
 	"github.com/sat20-labs/satoshinet/database"
-	scommon "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/mempool"
 	peerpkg "github.com/sat20-labs/satoshinet/peer"
 	"github.com/sat20-labs/satoshinet/wire"
@@ -669,7 +668,7 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		// Do not request this transaction again until a new block
 		// has been processed.
 		// A malformed witness for R must not poison the same base TxID.
-		if !tmsg.tx.MsgTx().IsNativeXAP() && (!sm.chain.DevXAPCombinedEnabled() || !scommon.HasDevXAPCombinedHint(tmsg.tx.MsgTx())) {
+		if !tmsg.tx.MsgTx().IsNativeXAP() && !blockchain.IsPlanAnchor(tmsg.tx.MsgTx()) {
 			limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
 		}
 
@@ -1586,8 +1585,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		for _, tx := range block.Transactions()[1:] {
 			// The notification registry is read-locked here. XAP metadata
 			// may be rebroadcast after rollback, with fresh source proof.
-			if tx.MsgTx().IsNativeXAP() || sm.chain.DevXAPCombinedEnabled() &&
-				(scommon.IsDevBTCETHCombinedMetadata(tx.MsgTx()) || scommon.IsDevETHBTCCombinedMetadata(tx.MsgTx())) {
+			if tx.MsgTx().IsNativeXAP() || blockchain.IsPlanAnchor(tx.MsgTx()) {
 				continue
 			}
 			_, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,

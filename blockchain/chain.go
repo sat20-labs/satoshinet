@@ -2677,14 +2677,6 @@ type Config struct {
 	// OnBlockConnected is called after a best-chain block, optional indexes,
 	// SatoshiNet indexer, and UTXO cache flush have completed.
 	OnBlockConnected func(int32)
-
-	// DevXAPCombinedRegistration is nil for normal node startup. An isolated
-	// composition must explicitly supply its pinned development BTC source.
-	DevXAPCombinedRegistration *DevXAPCombinedRegistrationConfig
-
-	// DevBTCNativeM enables only the isolated native M block application.
-	// It is not supplied by ordinary startup or implied by RegNet alone.
-	DevBTCNativeM *DevBTCNativeMConfig
 }
 
 // New returns a BlockChain instance using the provided configuration details.
@@ -2722,41 +2714,6 @@ func New(config *Config) (*BlockChain, error) {
 	}
 
 	params := config.ChainParams
-	indexedETH := config.DevBTCNativeM != nil && config.DevBTCNativeM.ArrivalMode == DevETHNativeArrivalT &&
-		config.DevBTCNativeM.IndexerEndpoint != ""
-	if config.DevBTCNativeM != nil && (config.Prune != 0 ||
-		config.DevXAPCombinedRegistration != nil && (!indexedETH || config.DevXAPCombinedRegistration.BTCETHFull != nil)) {
-		return nil, fmt.Errorf("native M development requires its own unpruned database and admission profile")
-	}
-	if indexedETH && config.DevXAPCombinedRegistration != nil {
-		a, c := config.DevBTCNativeM, config.DevXAPCombinedRegistration
-		if a.Instance != c.Instance || a.Universe != c.Universe || a.BitcoinGenesis != c.BitcoinGenesis {
-			return nil, fmt.Errorf("ETH inbound and BTC registration require the same XAP instance")
-		}
-	}
-	if config.DevXAPCombinedRegistration != nil && config.DevXAPCombinedRegistration.BTCETHFull != nil && config.Prune != 0 {
-		return nil, fmt.Errorf("BTC to ETH combined F development requires an unpruned database")
-	}
-	devXAP, err := newDevXAPCombinedContext(config.DevXAPCombinedRegistration, params)
-	if err != nil {
-		return nil, err
-	}
-	devM, err := newDevBTCNativeMContext(config.DevBTCNativeM, params)
-	if err != nil {
-		return nil, err
-	}
-	if indexedETH && config.DevXAPCombinedRegistration != nil {
-		cfg := config.DevBTCNativeM
-		source := DevBTCNativeMConfig{
-			ArrivalMode: DevBTCNativeArrivalT, Socket: config.DevXAPCombinedRegistration.Socket,
-			Instance: cfg.Instance, BitcoinGenesis: cfg.BitcoinGenesis, Universe: cfg.Universe,
-			TxVersion: cfg.TxVersion, FirstHeight: cfg.FirstHeight,
-		}
-		devM.source, err = openDevBTCNativeMSource(source)
-		if err != nil {
-			return nil, err
-		}
-	}
 	targetTimespan := int64(params.TargetTimespan / time.Second)
 	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
 	adjustmentFactor := params.RetargetAdjustmentFactor
@@ -2779,8 +2736,6 @@ func New(config *Config) (*BlockChain, error) {
 		contractStateManager:   config.ContractStateManager,
 		interrupt:              config.Interrupt,
 		validationCache:        newBlockValidationCache(),
-		devXAPCombined:         devXAP,
-		devBTCNativeM:          devM,
 		minRetargetTimespan:    targetTimespan / adjustmentFactor,
 		maxRetargetTimespan:    targetTimespan * adjustmentFactor,
 		blocksPerRetarget:      int32(targetTimespan / targetTimePerBlock),
@@ -2793,9 +2748,6 @@ func New(config *Config) (*BlockChain, error) {
 		prevOrphans:            make(map[chainhash.Hash][]*orphanBlock),
 		deploymentCaches:       newThresholdCaches(chaincfg.DefinedDeployments),
 		pruneTarget:            config.Prune,
-	}
-	if devM.hasDevBTCNativeMStorage() || devM != nil && devM.fManifest != nil {
-		b.utxoCache.nativeStorage = devM
 	}
 	if b.assetIndexReadiness == nil && b.assetIndexerMgr != nil {
 		b.assetIndexReadiness = b.assetIndexerMgr

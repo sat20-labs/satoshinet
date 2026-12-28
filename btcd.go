@@ -64,14 +64,6 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		return err
 	}
 	cfg = tcfg
-	devM, err := devBTCNativeEarlyRPCTestConfig(activeNetParams.Params, cfg.Prune != 0)
-	if err != nil {
-		return err
-	}
-	nativeMDevelopment, err := preflightNativeMExplicitSlot(devM, cfg)
-	if err != nil {
-		return err
-	}
 
 	// Get a channel that will be closed when a shutdown signal has been
 	// triggered either from an OS signal such as SIGINT (Ctrl+C) or from
@@ -124,13 +116,9 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		defer runtime.GC()
 	}
 
-	// The native M development fixture never imports a legacy database.
-	// All other starts retain the regular upgrade flow.
-	if !nativeMDevelopment {
-		if err := doUpgrades(); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
+	if err := doUpgrades(); err != nil {
+		btcdLog.Errorf("%v", err)
+		return err
 	}
 
 	// Return now if an interrupt signal was triggered.
@@ -138,20 +126,7 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		return nil
 	}
 
-	if devM == nil {
-		indexer.CHAIN = activeNetParams.Name
-		devM, err = devBTCNativeMRPCTestConfig(activeNetParams.Params, cfg.Prune != 0)
-		if err != nil {
-			return err
-		}
-	}
-	nativeMControl, err := loadNativeMRPCTestControl(devM, cfg)
-	if err != nil {
-		return err
-	}
-	if nativeMControl != nil {
-		defer nativeMControl.closeTransport()
-	}
+	indexer.CHAIN = activeNetParams.Name
 
 	// initialize anchor config
 	anchorCfg := &anchortx.AnchorConfig{
@@ -421,7 +396,6 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		btcdLog.Fatalf("security init failed: %v", err)
 	}
 
-
 	// The config file is already created if it did not exist and the log
 	// file has already been opened by now so we only need to allow
 	// creating rpc cert and key files if they don't exist.
@@ -432,13 +406,9 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 	// drop unveil and tty
 	pledgex("stdio rpath wpath cpath flock dns inet")
 
-	devXAP, err := devXAPCombinedRPCTestConfig(activeNetParams.Params)
-	if err != nil {
-		return err
-	}
 	// Create server and start it.
 	server, err := newServer(cfg.Listeners, cfg.AgentBlacklist,
-		cfg.AgentWhitelist, cfg.AddPeers, db, activeNetParams.Params, cfg.DataDir, interrupt, devXAP, devM, nativeMControl)
+		cfg.AgentWhitelist, cfg.AddPeers, db, activeNetParams.Params, cfg.DataDir, interrupt)
 	if err != nil {
 		// TODO: this logging could do with some beautifying.
 		btcdLog.Errorf("Unable to start server on %v: %v",
@@ -471,18 +441,10 @@ func btcdMain(serverChan chan<- *server) (returnErr error) {
 		serverChan <- server
 	}
 
-	// An owned private control ending also ends its isolated child; never
-	// fall back to scheduled mining after loss of the controlling fixture.
-	var nativeMOutcome <-chan error
-	if nativeMControl != nil {
-		nativeMOutcome = nativeMControl.outcome()
-	}
 	select {
 	case <-interrupt:
 		return nil
 	case err := <-server.planLink.failure():
-		return err
-	case err := <-nativeMOutcome:
 		return err
 	}
 }

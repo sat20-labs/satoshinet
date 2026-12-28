@@ -146,7 +146,7 @@ func (m *POSMiner) submitBlock(block *btcutil.Block) bool {
 	// The development validator may prepare BTC evidence. It rechecks
 	// the exact parent itself; do not wait for it under submitBlockLock.
 	chain := m.g.BlockChain()
-	if chain.DevXAPCombinedEnabled() || chain.IndexedNativeSpendEnabled() || chain.PrivateBTCAnchorEnabled() {
+	if chain.XAPEnabled() {
 		m.submitBlockLock.Unlock()
 		locked = false
 	}
@@ -619,7 +619,7 @@ func (m *POSMiner) GenerateNewBlock() (*wire.MsgBlock, error) {
 	// include in the block.
 	utils.Log.Tracef("NewBlockTemplate...")
 	chain := m.g.BlockChain()
-	unlocked := chain.DevXAPCombinedEnabled() || chain.IndexedNativeSpendEnabled() || chain.PrivateBTCAnchorEnabled()
+	unlocked := chain.XAPEnabled()
 	if unlocked {
 		m.submitBlockLock.Unlock()
 	}

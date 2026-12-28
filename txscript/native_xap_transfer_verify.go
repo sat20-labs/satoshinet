@@ -469,7 +469,9 @@ func NativeSemiD3(tx *wire.MsgTx) bool {
 			return false
 		}
 		parse := xwire.ParsePaymentD3Script
-		if out.SAssets != nil {
+		// A C sweep has no return but still targets the recipient script.
+		// Only an M basket names a physical Bitcoin outpoint.
+		if out.SAssets != nil && !out.SAssets.IsNativeC() {
 			parse = xwire.ParseSemiD3Script
 		}
 		dest, _, err := parse(out.PkScript)

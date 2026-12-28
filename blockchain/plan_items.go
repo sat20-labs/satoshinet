@@ -77,9 +77,6 @@ func (cfg planConfig) supportsItem(tx *wire.MsgTx) bool {
 }
 
 func (b *BlockChain) prepareItemRelay(tx *btcutil.Tx) (*DevXAPCombinedRelay, error) {
-	if b.devXAPCombined != nil || b.devBTCNativeM != nil {
-		return nil, ErrDevXAPCombinedDisabled
-	}
 	best := b.BestSnapshot()
 	height := best.Height + 1
 	if !b.plan.active(height) {
@@ -102,8 +99,7 @@ func (b *BlockChain) prepareItemRelay(tx *btcutil.Tx) (*DevXAPCombinedRelay, err
 	if err := p.checkItem(1, tx); err != nil {
 		return nil, err
 	}
-	// Reuse the development pool's fixed-width conflict key, scoped
-	// separately from legacy host identities. Only P:n is persisted.
+	// The pool keys conflicts by the same source P:n used for settlement.
 	key := sha256.Sum256([]byte(p.items[1].LockedUtxo))
 	relay := &DevXAPCombinedRelay{chain: b, parentHash: best.Hash, parentHeight: best.Height,
 		host: key, txid: tx.MsgTx().TxHash(), wtxid: tx.MsgTx().WitnessHash(), validUntil: p.validUntil,
@@ -178,7 +174,7 @@ func (b *BlockChain) prepareItems(block *wire.MsgBlock, historical bool) (*devXA
 		return nil, nil
 	}
 	source := b.plan.XAPPlan
-	if source == nil || source.Export == nil || b.devXAPCombined != nil || b.devBTCNativeM != nil {
+	if source == nil || source.Export == nil {
 		return nil, ErrDevXAPCombinedDisabled
 	}
 	best := b.BestSnapshot()
@@ -475,3 +471,5 @@ func (b *BlockChain) commitItems(tx database.Tx, block *btcutil.Block, p *devXAP
 	}
 	return nil
 }
+
+func IsPlanAnchor(tx *wire.MsgTx) bool { _, ok := common.PlanLocator(tx); return ok }

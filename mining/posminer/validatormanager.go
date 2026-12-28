@@ -575,7 +575,7 @@ func (vm *ValidatorManager) OnBlockGenerated(peer *peerpkg.Peer, msg *wire.MsgMi
 	if vm.cfg.ChainParams.POSV2Height > 0 {
 		var decoded wire.MsgBlock
 		var err error
-		if vm.cfg.ChainParams.Net == wire.RegNet && vm.cfg.Chain.IndexedNativeSpendEnabled() {
+		if vm.cfg.Chain.XAPEnabled() {
 			err = decoded.DeserializeBytes(msg.Payload)
 		} else {
 			err = decoded.BtcDecodeLegacy(bytes.NewReader(msg.Payload), 0, wire.WitnessEncoding)

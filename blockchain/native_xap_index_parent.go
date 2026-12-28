@@ -1014,66 +1014,13 @@ func (b *BlockChain) checkCommittedIndexedNativeBlock(dbTx database.Tx, node *bl
 	return nil
 }
 
-// IndexedNativeSpendEnabled reports whether the configured native T admission path is available.
-func (b *BlockChain) IndexedNativeSpendEnabled() bool {
-	return b != nil && b.devBTCNativeM.indexedNativeSpendEnabled()
-}
-
 // PrepareIndexedNativeSpend authenticates a candidate outside pool and miner locks.
 // The returned installer is bound to the exact parent, transaction and inputs.
 func (b *BlockChain) PrepareIndexedNativeSpend(tx *btcutil.Tx) (func(*UtxoViewpoint, int32) error, error) {
 	if tx != nil && b.plan.pays(tx.MsgTx()) {
 		return b.planSpendRelay(tx)
 	}
-	m := b.devBTCNativeM
-	if !m.indexedNativeSpendEnabled() || tx == nil || tx.MsgTx() == nil ||
-		!tx.MsgTx().IsNativeXAP() || IsAnchorTx(tx.MsgTx()) || (tx.MsgTx().IsNativeXAPSemiSpend() && m.semiVerifiers == nil) ||
-		(tx.MsgTx().IsNativeXAPFullMove() && m.fullMoveVerifier == nil) || m.unsupportedNativeD3(tx.MsgTx()) {
-		return nil, errDevBTCNativeMUnavailable
-	}
-	if _, mint := txscript.NativeXAPPublicMintTicker(tx.MsgTx()); mint {
-		return nil, ruleError(ErrBadTxOutValue, nativeMintDisabled)
-	}
-	// Do not classify private outputs against an empty slot table.
-	// The authenticated shape check is performed by the parent preparation
-	// before returning the checked result to the pool or miner.
-	if len(tx.MsgTx().TxIn) == 0 || len(tx.MsgTx().TxOut) == 0 {
-		return nil, wire.ErrInvalidNativeXAPFrame
-	}
-	for _, in := range tx.MsgTx().TxIn {
-		if in == nil {
-			return nil, wire.ErrInvalidNativeXAPFrame
-		}
-	}
-	for _, out := range tx.MsgTx().TxOut {
-		if out == nil {
-			return nil, wire.ErrInvalidNativeXAPFrame
-		}
-	}
-	if tx.MsgTx().SerializeSizeStripped() <= 0 || tx.MsgTx().SerializeSizeStripped() > MaxBlockBaseSize || GetTransactionWeight(tx) > MaxBlockWeight {
-		return nil, ruleError(ErrTxTooBig, "native transaction exceeds block limits")
-	}
-	best := b.BestSnapshot()
-	if best == nil || best.Height == 1<<31-1 || best.Height+1 < m.firstHeight {
-		return nil, errDevBTCNativeMUnavailable
-	}
-	work, cancel := context.WithTimeout(context.Background(), devXAPCombinedPreparationTimeout)
-	defer cancel()
-	status, err := m.indexClient.Status(work)
-	if err != nil {
-		return nil, err
-	}
-	checked, err := b.prepareIndexedNativeTransparentSpend(work, tx, best.Hash, best.Height, m.indexClient, &status.LiveView)
-	if err != nil {
-		return nil, err
-	}
-	return func(view *UtxoViewpoint, height int32) error {
-		current := b.BestSnapshot()
-		if current == nil || current.Hash != checked.parent || current.Height != height-1 {
-			return errDevBTCNativeMUnavailable
-		}
-		return view.installCheckedNativeXAPSpend(tx, height, checked)
-	}, nil
+	return nil, errDevBTCNativeMDisabled
 }
 
 // ConnectIndexedNativeTemplateSpend consumes the already verified result in

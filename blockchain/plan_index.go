@@ -22,7 +22,7 @@ func (b *BlockChain) PlanPrivateInputs(msg *wire.MsgBlock, height int) (map[wire
 	var rows []SpentTxOut
 	err := b.db.View(func(dbTx database.Tx) error {
 		var err error
-		rows, err = dbFetchSpendJournalEntryScoped(dbTx, block, b.devBTCNativeM)
+		rows, err = dbFetchSpendJournalEntry(dbTx, block)
 		return err
 	})
 	if err != nil {

@@ -164,3 +164,5 @@ func (b *BlockChain) CheckPlanCandidate(block *wire.MsgBlock) error {
 	}
 	return b.plan.current(block, best.Height+1)
 }
+
+func (b *BlockChain) XAPEnabled() bool { return b != nil && b.plan.XAPPlan != nil }

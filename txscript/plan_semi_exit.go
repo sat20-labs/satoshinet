@@ -98,54 +98,6 @@ func (p *PlanM) ExitChain(tx *wire.MsgTx) (uint32, error) {
 		coin, err := p.FullExit(tx)
 		return coin.Previous.Output.SpendChain, err
 	}
-	if p.UsesBaskets() {
-		coin, err := p.BasketExit(tx)
-		return coin.Previous.Output.SpendChain, err
-	}
-	dest, _, err := p.AccountExit(tx)
-	return dest, err
-}
-
-// AccountExit extracts the destination of the sole hidden D3. Signatures
-// of the spent UTXO and the conservation proof are checked independently.
-func (p *PlanM) AccountExit(tx *wire.MsgTx) (uint32, account.MIntent, error) {
-	var z account.MIntent
-	if p == nil || p.basket || p.remote == ([32]byte{}) || !NativeSemiD3(tx) || len(tx.TxIn) != 1 || len(tx.TxOut) != 1 || tx.LockTime != 0 {
-		return 0, z, txcore.ErrProfile
-	}
-	ctx, data, _ := tx.NativeXAPFields()
-	if ctx.Universe != p.bitcoin.Universe || len(data) <= 3 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
-		return 0, z, txcore.ErrProfile
-	}
-	out := tx.TxOut[0]
-	dest, lock, err := xwire.ParsePaymentD3Script(out.PkScript)
-	if err != nil {
-		return 0, z, err
-	}
-	slot, err := xwire.ResolveChainSlot(p.slots, dest)
-	s := out.SAssets
-	if err != nil || s == nil || s.SpendChain != uint32(slot) || len(s.Disclosure) != 33 || s.Disclosure[0] != 1 {
-		return 0, z, txcore.ErrProfile
-	}
-	x := envelope.Context{Universe: ctx.Universe, Chain: dest}
-	i := account.MIntent{Mode: account.SendM, Count: 1, Delta: s.Commitment, Recipient: [32]byte(s.Disclosure[1:])}
-	switch dest {
-	case envelope.PlanBTC:
-		if err := txcore.CheckBTCInvoice(x, lock, i.Recipient, data[3:]); err != nil {
-			return 0, z, err
-		}
-		i.To = account.BTCRoute(lock)
-	case accounteth.Chain:
-		to, ok := xwire.EthereumSemiAddress(lock)
-		if !ok {
-			return 0, z, txcore.ErrProfile
-		}
-		if err := accounteth.CheckInvoice(x, p.remote, to, i.Recipient, data[3:]); err != nil {
-			return 0, z, err
-		}
-		i.To = account.ETHRoute(p.remote, to)
-	default:
-		return 0, z, txcore.ErrProfile
-	}
-	return dest, i, nil
+	coin, err := p.BasketExit(tx)
+	return coin.Previous.Output.SpendChain, err
 }

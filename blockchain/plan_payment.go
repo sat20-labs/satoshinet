@@ -147,7 +147,7 @@ func addPlanGas(tx *wire.MsgTx, rows []SpentTxOut, fees *wire.TxAssets, reward *
 
 func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []chainview.Observation) (*nativeXAPCheckedSpend, error) {
 	if p == nil || !b.chainParams.POSV2Active(p.height) || !b.plan.active(p.height) ||
-		b.devBTCNativeM != nil || b.devXAPCombined != nil || !b.plan.pays(tx.MsgTx()) {
+		!b.plan.pays(tx.MsgTx()) {
 		return nil, ErrDevXAPCombinedDisabled
 	}
 	if xwire.MarketCall(tx.MsgTx().TxOut) > 0 && (b.contractBlockValidator == nil || !b.chainParams.ContractsActive(p.height) || b.plan.XAPPlan.M == nil) {

@@ -51,7 +51,7 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 	// authenticates that slot against the signed to before projection.
 	isBasket := e.Result.HasBaskets() || len(e.Result.Departed) != 0
 	localFirst := len(e.Result.CExtras) > 0 && e.Result.Confidential != nil && e.Result.Confidential.Transfer.Destination == 0
-	if from != *signed.To() && !localFirst && (!isBasket || e.Result.Confidential != nil || e.Result.Private != nil) {
+	if from != *signed.To() && !localFirst && (!isBasket || e.Result.Confidential != nil) {
 		return z, 0, indexapi.ErrChanged
 	}
 	// Preserve the signed opcode. The source reader below verifies
@@ -80,7 +80,7 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 	}
 	if isBasket {
 		domain, domainErr := accounteth.HistoryDomain(s.Status.Instance, rules.ETHGenesis)
-		if domainErr != nil || rules.BasketKey == "" || e.Result.Private != nil {
+		if domainErr != nil || rules.BasketKey == "" {
 			return z, 0, indexapi.ErrChanged
 		}
 		fact, resolveErr := accounteth.ResolveHost(x, domain, signed.Data(), from, *signed.To(), signed.Nonce(), signed.Hash(), e.Height, limit)
@@ -89,19 +89,6 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 		}
 		basket = fact.Basket
 		t, err = accounteth.BasketExport(fact, e.Result, signed.Data(), rules.GasPrecision, limit)
-	} else if e.Result.Private != nil {
-		domain, domainErr := accounteth.HistoryDomain(s.Status.Instance, rules.ETHGenesis)
-		if domainErr != nil {
-			return z, 0, indexapi.ErrChanged
-		}
-		fact, resolveErr := accounteth.ResolveHost(x, domain, signed.Data(), from, *signed.To(), signed.Nonce(), signed.Hash(), e.Height, limit)
-		if resolveErr != nil || !fact.MatchIntent(&e.Result.Private.Statement.Intent) || !s.Status.MatchMExport(fact, e.Result) {
-			return z, 0, indexapi.ErrChanged
-		}
-		t, err = accounteth.ReadMExport(fact, signed.Data(), signed.Hash(), rules.GasPrecision, limit)
-		if err == nil {
-			err = s.Status.ProjectRecovery(&t, *fact.Private)
-		}
 	} else {
 		t, err = accounteth.ReadExport(x, signed.Data(), signed.Hash(), e.Height, rules.GasPrecision, limit)
 	}

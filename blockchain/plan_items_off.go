@@ -47,3 +47,5 @@ func (planConfig) marketBirth(*wire.MsgTx, wire.OutPoint, *UtxoEntry, wire.Nativ
 
 func marketParent(*wire.MsgTx) bool                                                    { return false }
 func marketSigops(view *UtxoViewpoint, _ map[*btcutil.Tx]bool, _ int32) *UtxoViewpoint { return view }
+
+func IsPlanAnchor(tx *wire.MsgTx) bool { return false }

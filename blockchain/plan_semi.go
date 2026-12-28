@@ -81,9 +81,6 @@ func (b *BlockChain) pinPlanM() error {
 	if b.plan.XAPPlan == nil || b.plan.XAPPlan.Export == nil {
 		return nil
 	}
-	if b.devBTCNativeM != nil || b.devXAPCombined != nil {
-		return ErrDevXAPCombinedDisabled
-	}
 	if b.assetIndexerMgr != nil {
 		b.assetIndexerMgr.SetPlanInputs(b.PlanPrivateInputs)
 	}
