@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"github.com/sat20-labs/satoshinet/contract"
 
 	"github.com/sat20-labs/satoshinet/btcutil"
@@ -209,6 +210,31 @@ func (b *BlockChain) itemView(parent chainhash.Hash, height int32, head indexapi
 	return err == nil && point.Height == uint64(height-1) && point.Hash == parent && actual == head
 }
 
+// The shared anchor index uses outpoint-sized keys. Derive a stable
+// global key from the canonical name only. Neither host nor arrival
+// order can create a second key for the same ticker.
+func nameKey(name string) string {
+	digest := sha256.Sum256([]byte(name))
+	return "xap:name:" + hex.EncodeToString(digest[:])
+}
+
+func disconnectName(db database.Tx, tx *wire.MsgTx) (bool, error) {
+	name, ok := common.RegistrationName(tx)
+	if !ok {
+		return false, nil
+	}
+	key := nameKey(name)
+	prev, err := dbFetchAnchorTxInfo(db, key)
+	if err != nil {
+		return true, err
+	}
+	id := tx.TxHash().String()
+	if prev == nil || prev.AnchorTxid != id || prev.LockedUtxo != key || !bytes.Equal(prev.WitnessScript, tx.TxIn[0].SignatureScript) {
+		return true, chainview.ErrHistory
+	}
+	return true, dbDeleteAnchorTxInfo(db, key, id)
+}
+
 func planItemKey(chain uint32, out string) string {
 	if chain == uint32(common.DevXAPETHChain) {
 		return "xap:eth:" + out
@@ -263,6 +289,7 @@ func (b *BlockChain) resolveItems(p *devXAPCombinedBlock, tips []chainview.Obser
 	}
 	verified := make(map[sourceID]accountbtc.ExportTerms)
 	seen := make(map[xwire.OutPoint]bool)
+	names := make(map[string]bool)
 	withdrawn := make(map[uint32]bool)
 	for i, tx := range members {
 		slot := i + 1
@@ -312,6 +339,33 @@ func (b *BlockChain) resolveItems(p *devXAPCombinedBlock, tips []chainview.Obser
 			depth, err := chainview.Depth(byte(ref.Chain >> 8))
 			if !enabled || err != nil {
 				return nil, chainview.ErrNotReady
+			}
+			if name, isName := common.RegistrationName(tx); isName {
+				a, err := common.ResolveName(ref.Chain, ref.Hash.String(), name, e)
+				if err != nil || names[name] {
+					return nil, rejectDevXAPCombined("invalid or repeated ticker registration")
+				}
+				if ref.Chain == envelope.PlanETH {
+					if err := p.bindETH(e.ETHHead); err != nil {
+						return nil, err
+					}
+				}
+				// Test the earliest possible window for a queued candidate.
+				// Mining and block validation replace it with the actual observation.
+				if a.Height > ^uint64(0)-depth {
+					return nil, rejectDevXAPCombined("invalid deployment height")
+				}
+				if tip < a.Height+depth {
+					p.wait = true
+				}
+				id := tx.TxHash().String()
+				a.Listing.Height, a.Listing.TxID, a.Listing.Tip = uint64(p.height), id, max(tip, a.Height+depth)
+				if _, err := a.OpensAt(); err != nil {
+					return nil, rejectDevXAPCombined("invalid ticker opening")
+				}
+				names[name] = true
+				p.items[slot] = AnchorTxInfo{LockedUtxo: nameKey(name), AnchorTxid: id, WitnessScript: bytes.Clone(tx.TxIn[0].SignatureScript)}
+				continue
 			}
 			var at uint64
 			terms, at, err = common.ResolvePlanSource(ref.Chain, ref.Hash.String(), e)
@@ -425,7 +479,7 @@ func (b *BlockChain) checkUnusedItems(p *devXAPCombinedBlock) error {
 				return err
 			}
 			if prev != nil {
-				return rejectDevXAPCombined("source P:n already registered")
+				return rejectDevXAPCombined("registration already exists")
 			}
 		}
 		return nil

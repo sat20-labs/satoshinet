@@ -1154,6 +1154,11 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 			if !IsAnchorTx(tx.MsgTx()) {
 				continue
 			}
+			if handled, err := disconnectName(dbTx, tx.MsgTx()); err != nil {
+				return err
+			} else if handled {
+				continue
+			}
 			lockedInfo, err := anchortx.GetLockedTxInfo(tx.MsgTx(), false, b.chainParams.POSV2Active(block.Height()))
 			if err != nil {
 				return err

@@ -542,7 +542,7 @@ func CheckNativeXAPTransparentTransferBalance(tx *wire.MsgTx, previous map[wire.
 	precisions := make(map[string]uint8)
 	validFact := func(a NativeXAPRegisteredAsset) bool {
 		_, err := a.Deployment.rawHostHash(ctx.ExecChain[1])
-		return err == nil && a.Deployment.Chain == ([2]byte{0, ctx.ExecChain[1]}) && a.Precision <= 38
+		return err == nil && xwire.IssuerChain(a.Deployment.Chain, ctx.ExecChain[1]) && a.Precision <= 38
 	}
 	addValue := func(total, value int64) (int64, bool) {
 		if total < 0 || total > btcutil.MaxSatoshi || value < 0 || value > btcutil.MaxSatoshi-total {

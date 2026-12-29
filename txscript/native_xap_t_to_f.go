@@ -32,12 +32,12 @@ func nativeTransparentProofInput(ctx envelope.Context, id wire.OutPoint, prev Na
 		Output: txcore.TieredTransferOutput{Tier: txcore.TierTransparent, SpendChain: ctx.Chain, PublicCondition: bytes.Clone(out.PkScript)}}
 	for _, a := range out.Assets {
 		d, ok := prev.Assets[a.Name]
-		if !ok || d.Deployment.Chain != ([2]byte{0, byte(ctx.Chain)}) || a.BindingSat != 0 ||
+		if !ok || !xwire.IssuerChain(d.Deployment.Chain, byte(ctx.Chain)) || a.BindingSat != 0 ||
 			a.Amount.Precision != int(d.Precision) || a.Amount.Value == nil {
 			return zero, wire.ErrInvalidNativeXAPFrame
 		}
 		p.Output.PublicAssets = append(p.Output.PublicAssets, txcore.TieredPublicAsset{Ticker: xwire.XAPCode(a.Name), Precision: d.Precision, Amount: new(big.Int).Set(a.Amount.Value)})
-		p.Deployments = append(p.Deployments, txcore.NativeDeployment{HostChain: uint32(d.Deployment.Chain[1]), HostTxID: d.Deployment.HostTxID})
+		p.Deployments = append(p.Deployments, txcore.NativeDeployment{HostChain: uint32(d.Deployment.Chain[0])<<8 | uint32(d.Deployment.Chain[1]), HostTxID: d.Deployment.HostTxID})
 	}
 	return p, nil
 }

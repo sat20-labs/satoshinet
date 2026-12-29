@@ -226,7 +226,7 @@ func (b *BlockChain) planSpend(tx *btcutil.Tx, p *devXAPCombinedBlock, tips []ch
 		for _, a := range row.Output.Assets {
 			fact, ok := row.Assets[a.Name]
 			hash, err := chainhash.NewHashFromStr(fact.Deployment.HostTxID)
-			if !ok || err != nil || hash.String() != fact.Deployment.HostTxID || fact.Deployment.Chain != ([2]byte{envelope.Bitcoin, envelope.PlanNetwork}) ||
+			if !ok || err != nil || hash.String() != fact.Deployment.HostTxID || !validNativeXAPDeploymentChain(fact.Deployment.Chain, envelope.PlanNetwork) ||
 				int(fact.Precision) != a.Amount.Precision {
 				return nil, chainview.ErrHistory
 			}

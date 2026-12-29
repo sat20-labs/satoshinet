@@ -49,3 +49,5 @@ func marketParent(*wire.MsgTx) bool                                             
 func marketSigops(view *UtxoViewpoint, _ map[*btcutil.Tx]bool, _ int32) *UtxoViewpoint { return view }
 
 func IsPlanAnchor(tx *wire.MsgTx) bool { return false }
+
+func disconnectName(database.Tx, *wire.MsgTx) (bool, error) { return false, nil }

@@ -124,7 +124,7 @@ func (p *PlanM) View(height uint64, facts map[wire.AssetName]NativeXAPRegistered
 	for name, f := range facts {
 		id, e := chainhash.NewHashFromStr(f.Deployment.HostTxID)
 		if xwire.XAPCode(name) == "" || asset.ValidateTicker(xwire.XAPCode(name)) != nil ||
-			f.Deployment.Chain != p.gas.Deployment.Chain || f.Precision > 18 || e != nil || id.String() != f.Deployment.HostTxID || *id == (chainhash.Hash{}) {
+			!xwire.IssuerChain(f.Deployment.Chain, p.gas.Deployment.Chain[1]) || f.Precision > 18 || e != nil || id.String() != f.Deployment.HostTxID || *id == (chainhash.Hash{}) {
 			return z, txcore.ErrUnavailable
 		}
 		if xwire.XAPCode(name) == "gas" {
@@ -137,7 +137,7 @@ func (p *PlanM) View(height uint64, facts map[wire.AssetName]NativeXAPRegistered
 			return z, txcore.ErrUnavailable
 		}
 		v.NativeAssets[xwire.XAPCode(name)] = txcore.Asset{Precision: f.Precision}
-		v.NativeDeployments[xwire.XAPCode(name)] = txcore.NativeDeployment{HostChain: p.bitcoin.Chain, HostTxID: f.Deployment.HostTxID}
+		v.NativeDeployments[xwire.XAPCode(name)] = txcore.NativeDeployment{HostChain: uint32(f.Deployment.Chain[0])<<8 | uint32(f.Deployment.Chain[1]), HostTxID: f.Deployment.HostTxID}
 	}
 	return v, nil
 }

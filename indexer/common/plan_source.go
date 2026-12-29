@@ -28,25 +28,14 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 	}
 	var z accountbtc.ExportTerms
 	e, rules, limit := s.ETH, s.Status.Rules, s.Status.MaxActionBytes
-	if chain != accounteth.Chain || !rules.Enabled[chain] || e == nil || e.Reverted || e.Invalid != "" ||
-		e.TxID != host || !e.Operation.IsTransfer() || !e.Result.Accepted() ||
-		e.Result.Registration != nil || e.Result.GasNonce != nil ||
-		e.Result.Minimum == nil || e.Result.Fee == nil || e.Height == 0 ||
-		!chainindex.ValidHash(e.BlockHash) || e.GasUsed == 0 || s.ETHHead.Height < int64(e.Height) ||
-		s.ETHHead.Height == int64(e.Height) && s.ETHHead.Hash != e.BlockHash || !chainindex.ValidHash(s.ETHHead.Hash) ||
-		indexapi.CheckRegOriginal(host, s.Original.Signed) != nil {
+	if e == nil || !e.Operation.IsTransfer() || e.Result.Registration != nil {
 		return z, 0, indexapi.ErrChanged
 	}
-	var signed types.Transaction
-	id := big.NewInt(envelope.PlanETHID)
-	if signed.UnmarshalBinary(s.Original.Signed) != nil || signed.Type() != types.DynamicFeeTxType ||
-		signed.ChainId().Cmp(id) != 0 || signed.To() == nil || signed.Value().Sign() != 0 || signed.Gas() < e.GasUsed {
-		return z, 0, indexapi.ErrChanged
+	signed, err := signedSource(chain, host, s)
+	if err != nil {
+		return z, 0, err
 	}
-	from, err := types.Sender(types.NewLondonSigner(id), &signed)
-	if err != nil || hex.EncodeToString(from[:]) != e.From || hex.EncodeToString(signed.To().Bytes()) != e.To {
-		return z, 0, indexapi.ErrChanged
-	}
+	from := signed.from
 	// Baskets and C lists can start with a local receipt. ResolveHost
 	// authenticates that slot against the signed to before projection.
 	isBasket := e.Result.HasBaskets() || len(e.Result.Departed) != 0
@@ -127,4 +116,33 @@ func ResolvePlanSource(chain uint32, host string, s indexapi.ExportSource) (acco
 		return z, 0, indexapi.ErrChanged
 	}
 	return t, e.Height, nil
+}
+
+type ethSource struct {
+	*types.Transaction
+	from [20]byte
+}
+
+func signedSource(chain uint32, host string, s indexapi.ExportSource) (*ethSource, error) {
+	e := s.ETH
+	if chain != accounteth.Chain || !s.Status.Rules.Enabled[chain] || e == nil || e.Reverted || e.Invalid != "" ||
+		e.TxID != host || !e.Result.Accepted() ||
+		e.Result.GasNonce != nil ||
+		e.Result.Minimum == nil || e.Result.Fee == nil || e.Height == 0 ||
+		!chainindex.ValidHash(e.BlockHash) || e.GasUsed == 0 || s.ETHHead.Height < int64(e.Height) ||
+		s.ETHHead.Height == int64(e.Height) && s.ETHHead.Hash != e.BlockHash || !chainindex.ValidHash(s.ETHHead.Hash) ||
+		indexapi.CheckRegOriginal(host, s.Original.Signed) != nil {
+		return nil, indexapi.ErrChanged
+	}
+	var signed types.Transaction
+	id := big.NewInt(envelope.PlanETHID)
+	if signed.UnmarshalBinary(s.Original.Signed) != nil || signed.Type() != types.DynamicFeeTxType ||
+		signed.ChainId().Cmp(id) != 0 || signed.To() == nil || signed.Value().Sign() != 0 || signed.Gas() < e.GasUsed {
+		return nil, indexapi.ErrChanged
+	}
+	from, err := types.Sender(types.NewLondonSigner(id), &signed)
+	if err != nil || hex.EncodeToString(from[:]) != e.From || hex.EncodeToString(signed.To().Bytes()) != e.To {
+		return nil, indexapi.ErrChanged
+	}
+	return &ethSource{&signed, from}, nil
 }

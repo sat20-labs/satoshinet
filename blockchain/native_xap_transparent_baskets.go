@@ -38,7 +38,7 @@ type nativeXAPDeploymentID struct {
 // network, independently of their MintChain and later spend domain.
 // The accepted parent registry must also authenticate the deployment H.
 func validNativeXAPDeploymentChain(chain [2]byte, network byte) bool {
-	return chain == ([2]byte{0, network})
+	return xwire.IssuerChain(chain, network)
 }
 
 func (d nativeXAPDeploymentRef) id() nativeXAPDeploymentID {
