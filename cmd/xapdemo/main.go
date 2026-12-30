@@ -20,6 +20,7 @@ import (
 	"time"
 
 	l1 "github.com/sat20-labs/indexer/common"
+	indexdb "github.com/sat20-labs/indexer/indexer/db"
 	"github.com/sat20-labs/satoshinet/anchortx"
 	sn "github.com/sat20-labs/satoshinet/blockchain"
 	"github.com/sat20-labs/satoshinet/btcec"
@@ -30,6 +31,8 @@ import (
 	"github.com/sat20-labs/satoshinet/database"
 	_ "github.com/sat20-labs/satoshinet/database/ffldb"
 	sncommon "github.com/sat20-labs/satoshinet/indexer/common"
+	"github.com/sat20-labs/satoshinet/indexer/indexer/base"
+	history "github.com/sat20-labs/satoshinet/indexer/indexer/contract"
 	"github.com/sat20-labs/satoshinet/mempool"
 	"github.com/sat20-labs/satoshinet/mining"
 	"github.com/sat20-labs/satoshinet/txscript"
@@ -41,6 +44,7 @@ import (
 type miner struct {
 	mu     sync.RWMutex
 	seq    *sncommon.MiningSequenceMgr
+	index  *base.BaseIndexer
 	key    *btcec.PrivateKey
 	pub    string
 	height int
@@ -93,6 +97,9 @@ func (p *miner) follow(node *sn.BlockChain, h int32) error {
 	if err := p.seq.MoveMiningAddr(int(h), sncommon.GetMiningAddress(msg, params)); err != nil {
 		return err
 	}
+	if err := p.index.SyncPlanBlock(msg, int(h), int(h), node.PlanPrivateInputs); err != nil {
+		return err
+	}
 	p.height, p.hash = int(h), *b.Hash()
 	return nil
 }
@@ -132,6 +139,37 @@ func run(ctx context.Context) error {
 	source := reader.Source(link)
 	cfg := &sn.Config{DB: db, ChainParams: &params, TimeSource: sn.NewMedianTime(), SigCache: txscript.NewSigCache(64), AssetIndexReadiness: &p}
 	cfg.XAPPlan = source
+	// The accepted chain and its spend journal are authoritative. Rebuild
+	// the template custody index on every isolated demo startup.
+	dir, err := os.MkdirTemp(".", "market-index-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	kv := indexdb.NewKVDBWithCache(dir, 32)
+	defer kv.Close()
+	p.index = base.NewBaseIndexer(kv, &params, 0, 100)
+	p.index.Init()
+	p.index.SetBlockCallback(history.NewIndexer(kv, &params).ProcessBlock)
+	if err = p.index.SyncBlock(params.GenesisBlock, 0, 0, false); err != nil {
+		return err
+	}
+	// Settlement uses the same regtest recipient as MarketBook.Next.
+	// The ephemeral block signing key is independent of that address.
+	keyBytes, err := hex.DecodeString(l1.GetBootstrapPubKeyForChain(l1.ChainRegtest))
+	if err != nil {
+		return err
+	}
+	bootstrap, err := sncommon.PubKeyBytesToP2TRAddress(keyBytes, &params)
+	if err != nil {
+		return err
+	}
+	services, err := demoContracts(cfg, p.index, bootstrap)
+	if err != nil {
+		return err
+	}
+	cfg.ContractBlockValidator = services.BlockValidator
+	cfg.ContractStateManager = services.ContractStateManager
 	node, err := sn.New(cfg)
 	if err != nil {
 		return err
@@ -155,7 +193,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	gen, err := mining.NewPlanTestGenerator(node, pool, p.sign)
+	gen, err := mining.NewPlanTestGenerator(node, pool, p.sign, services.ResultBuilder)
 	if err != nil {
 		return err
 	}

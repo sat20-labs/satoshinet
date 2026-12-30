@@ -8,6 +8,7 @@ import (
 	contract "github.com/sat20-labs/satoshinet/contract"
 	l2common "github.com/sat20-labs/satoshinet/indexer/common"
 	"github.com/sat20-labs/satoshinet/wire"
+	xwire "github.com/sat20-labs/xaplib/wire"
 )
 
 type ContractScriptResolver func(pkScript []byte) (contract.ContractAddress, bool, error)
@@ -142,10 +143,18 @@ func indexerTxOutputFromWire(outpoint OutPoint, txOut *wire.TxOut) *l2common.TxO
 	if txOut == nil {
 		return nil
 	}
+	out := cloneWireTxOut(txOut)
+	// XAP market funding encodes the token and sat in ticker order.
+	// TxAssets.Find and Subtract require physical name order. Normalize
+	// only the contract's copy, never the signed transaction.
+	a := out.Assets
+	if len(a) == 2 && xwire.TemplateFunding(txOut) && a[1].Name == xwire.XAPName(xwire.SatCode) && a[0].Name.Protocol == "xap" && a[0].Name.Type == "f" {
+		a[0], a[1] = a[1], a[0]
+	}
 	return &l2common.TxOutput{
 		UtxoId:      scommon.INVALID_ID,
 		OutPointStr: outpoint.String(),
-		OutValue:    *cloneWireTxOut(txOut),
+		OutValue:    *out,
 	}
 }
 

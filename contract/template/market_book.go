@@ -282,7 +282,11 @@ func CheckMarketFees(tx *wire.MsgTx, previous []*wire.TxOut, sats int64, gas *bi
 	if err != nil {
 		return err
 	}
-	row, err := tx.TxOut[0].Assets.Find(wire.NewAssetNameFromString(contract.MainnetGasAssetName))
+	funds := tx.TxOut[0].Assets
+	if parsed.Invoke != nil {
+		funds = parsed.ContractOutputs[0].TxAssets()
+	}
+	row, err := funds.Find(wire.NewAssetNameFromString(contract.MainnetGasAssetName))
 	if err != nil || row == nil || row.Amount.Precision != int(precision) || row.Amount.Value == nil || row.Amount.Value.Cmp(deposit) < 0 || parsed.Deploy != nil && row.Amount.Value.Cmp(deposit) != 0 {
 		return wire.ErrMarketRoute
 	}
